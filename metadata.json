@@ -1,0 +1,6 @@
+{
+  "name": "Kuroji ASCII 3D Engine",
+  "description": "Isometric 3D WebGL2 engine with real-time GLSL ASCII post-processing shader and F1 raw 3D debug inspection.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

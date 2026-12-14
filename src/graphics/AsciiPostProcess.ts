@@ -1,0 +1,733 @@
+import * as THREE from 'three';
+import asciiVertShader from './shaders/ascii.vert.glsl';
+import asciiFragShader from './shaders/ascii.frag.glsl';
+import { GlyphAtlasGenerator } from './GlyphAtlasGenerator';
+import {
+  AsciiCalibrationConfig,
+  AsciiCharsetId,
+  AsciiColorMode,
+  DEFAULT_ASCII_CALIBRATION,
+  SEMANTIC_ATLAS_ROWS,
+} from './asciiMath';
+
+export interface AsciiPostProcessOptions {
+  width: number;
+  height: number;
+  pixelRatio: number;
+  backgroundHex?: number;
+  calibration?: Partial<AsciiCalibrationConfig>;
+  useHalfFloat?: boolean;
+  isSoftwareGl?: boolean;
+}
+
+// Pre-allocated scratch helpers (zero per-frame GC)
+const _viewUpNormal = new THREE.Vector3();
+const _worldUp = new THREE.Vector3(0, 1, 0);
+const _normalMat3 = new THREE.Matrix3();
+const _noOpRender = (): void => {};
+
+function colorModeToInt(mode: AsciiColorMode): number {
+  switch (mode) {
+    case 'teal-amber':
+      return 1;
+    case 'matrix':
+      return 2;
+    case 'mono':
+      return 3;
+    case 'true-color':
+    default:
+      return 0;
+  }
+}
+
+const COMPOSITE_GRADE_FRAG = /* glsl */ `
+precision highp float;
+
+uniform sampler2D uCompositeTexture;
+uniform sampler2D uGlyphAtlas;
+uniform vec2 uResolution;
+uniform vec2 uCellSize;
+uniform float uGlyphCols;
+uniform float uGlyphRows;
+uniform vec3 uBackgroundColor;
+uniform float uColorMode;
+uniform float uSaturation;
+uniform float uMatrixMix;
+uniform float uGlitchIntensity;
+uniform float uScanlineIntensity;
+uniform float uGrainIntensity;
+uniform float uTime;
+
+varying vec2 vUv;
+
+float hash12(vec2 p) {
+  vec3 p3 = fract(vec3(p.xyx) * 0.1031);
+  p3 += dot(p3, p3.yzx + 33.33);
+  return fract((p3.x + p3.y) * p3.z);
+}
+
+vec3 linearToSrgb(vec3 c) {
+  return pow(max(c, vec3(0.0)), vec3(1.0 / 2.2));
+}
+
+vec3 srgbToLinear(vec3 c) {
+  return pow(max(c, vec3(0.0)), vec3(2.2));
+}
+
+float sampleMatrixGlyph(float colIdx, float rowIdx, vec2 localUv) {
+  vec2 safeUv = mix(vec2(0.04), vec2(0.96), localUv);
+  float u = (floor(colIdx) + safeUv.x) / max(uGlyphCols, 1.0);
+  float flippedRow = (uGlyphRows - 1.0) - floor(rowIdx);
+  float v = (flippedRow + safeUv.y) / max(uGlyphRows, 1.0);
+  float raw = texture2D(uGlyphAtlas, vec2(u, v)).r;
+  return smoothstep(0.30, 0.56, raw);
+}
+
+void main() {
+  vec2 sampleUv = vUv;
+  float glitchSplit = 0.0;
+
+  // 1. Unified Glitch / Matrix Transition Tearing across Layer 1 + Layer 2
+  if (uGlitchIntensity > 0.001) {
+    float sliceRow = floor(vUv.y * 28.0);
+    float sliceRand = hash12(vec2(sliceRow, floor(uTime * 30.0)));
+    float sliceActive = step(1.0 - uGlitchIntensity * 0.65, sliceRand);
+    float sliceShift = (sliceRand - 0.5) * 0.075 * uGlitchIntensity * sliceActive;
+    sampleUv.x = clamp(sampleUv.x + sliceShift, 0.001, 0.999);
+    glitchSplit = (0.0025 + 0.009 * sliceActive) * uGlitchIntensity;
+  }
+
+  vec3 linearHdr = texture2D(uCompositeTexture, sampleUv).rgb;
+  if (glitchSplit > 0.0001) {
+    float rCh = texture2D(uCompositeTexture, clamp(sampleUv + vec2(glitchSplit, 0.0), 0.001, 0.999)).r;
+    float bCh = texture2D(uCompositeTexture, clamp(sampleUv - vec2(glitchSplit, 0.0), 0.001, 0.999)).b;
+    linearHdr = vec3(rCh, linearHdr.g, bCh);
+  }
+
+  // Separate base sRGB tone from HDR emissive energy so Bloom stays accurate in every Color Mode
+  float peakHdr = max(linearHdr.r, max(linearHdr.g, linearHdr.b));
+  float hdrScale = peakHdr > 1.0 ? peakHdr : 1.0;
+  vec3 normLinear = linearHdr / hdrScale;
+  vec3 srgb = linearToSrgb(clamp(normLinear, 0.0, 1.0));
+  float luma = dot(srgb, vec3(0.2126, 0.7152, 0.0722));
+
+  // Void mask distinguishes illuminated characters (Layer 1 & 2) from dark background
+  vec3 aboveBgLinear = max(linearHdr - uBackgroundColor, vec3(0.0));
+  float aboveBgPeak = max(aboveBgLinear.r, max(aboveBgLinear.g, aboveBgLinear.b));
+  float inkPresence = smoothstep(0.0025, 0.012, aboveBgPeak);
+
+  // 2. Saturation adjustment (preserving void purity)
+  vec3 satSrgb = mix(vec3(luma), srgb, mix(1.0, uSaturation, inkPresence));
+  satSrgb = clamp(satSrgb, 0.0, 1.0);
+
+  // 3. Color Mode Grading (0: True Color, 1: Teal & Amber, 2: Matrix, 3: Mono)
+  vec3 gradedSrgb = satSrgb;
+
+  if (uColorMode > 0.5 && uColorMode < 1.5) {
+    // Teal & Amber cinematic dual-tone (warm lanterns/shoji/crimson stay glowing amber/red)
+    float warmth = clamp((satSrgb.r - satSrgb.b) * 1.65 + (hdrScale - 1.0) * 0.45, 0.0, 1.0);
+    vec3 tealTone = vec3(0.16, 0.76, 0.84) * (0.28 + luma * 0.92);
+    vec3 amberTone = vec3(1.0, 0.68, 0.28) * (0.36 + luma * 0.82);
+    vec3 dualTone = mix(tealTone, amberTone, smoothstep(0.14, 0.62, warmth));
+    gradedSrgb = mix(satSrgb, clamp(dualTone, 0.0, 1.0), inkPresence * 0.90);
+  } else if (uColorMode > 2.5) {
+    // Crisp high-contrast monochrome silver-ice phosphor
+    vec3 monoTone = vec3(0.84, 0.91, 0.98) * pow(luma, 0.92);
+    gradedSrgb = mix(satSrgb, clamp(monoTone, 0.0, 1.0), inkPresence);
+  }
+
+  vec3 gradedLinear = srgbToLinear(gradedSrgb) * hdrScale;
+
+  // 4. Unified Matrix Vision (applies to Layer 1 + Layer 2 + digital void rain)
+  float effectiveMatrix = max(uMatrixMix, (uColorMode > 1.5 && uColorMode < 2.5) ? 1.0 : 0.0);
+  if (effectiveMatrix > 0.001) {
+    vec3 matrixVoidLinear = vec3(0.0, 0.00045, 0.00018); // #000402
+    vec3 matrixDarkGreen = vec3(0.039, 0.302, 0.118);   // #0a4d1e
+    vec3 matrixBrightGreen = vec3(0.176, 1.0, 0.431);   // #2dff6e
+
+    vec3 matrixCharSrgb = mix(matrixDarkGreen, matrixBrightGreen, clamp(pow(luma, 0.78) * 1.15, 0.0, 1.0));
+    float emissiveLift = smoothstep(0.95, 1.9, peakHdr);
+    vec3 matrixCharLinear = srgbToLinear(matrixCharSrgb) * mix(1.0, 1.65, emissiveLift);
+    matrixCharLinear = mix(matrixVoidLinear, matrixCharLinear, inkPresence);
+
+    // Subtle animated digital rain ONLY in empty dark void regions
+    vec2 safeCell = max(uCellSize, vec2(4.0, 5.5));
+    vec2 rainCellSize = max(safeCell * 1.4, vec2(7.0, 10.0));
+    vec2 pixelCoord = vUv * uResolution;
+    vec2 rainCell = floor(pixelCoord / rainCellSize);
+    vec2 rainLocalUv = fract(pixelCoord / rainCellSize);
+
+    float colSeed = hash12(vec2(rainCell.x, 19.7));
+    float colSpeed = 4.2 + colSeed * 9.5;
+    float headPos = fract(colSeed * 7.13 + uTime * colSpeed * 0.055) * 44.0;
+    float trailDist = mod(headPos - rainCell.y, 44.0);
+    float trailMask = exp(-trailDist * 0.24) * step(trailDist, 14.0) * step(0.42, colSeed);
+
+    if (trailMask > 0.05 && inkPresence < 0.25) {
+      float rainColIdx = floor(hash12(rainCell + floor(uTime * 6.5)) * (uGlyphCols - 1.0)) + 1.0;
+      float rainGlyph = sampleMatrixGlyph(rainColIdx, 3.0, rainLocalUv);
+      float isHead = step(trailDist, 1.2);
+      vec3 rainColor = mix(srgbToLinear(matrixDarkGreen) * 0.65, srgbToLinear(matrixBrightGreen) * 1.08, isHead);
+      matrixCharLinear = mix(matrixCharLinear, rainColor, rainGlyph * trailMask * (1.0 - inkPresence) * 0.42);
+    }
+
+    gradedLinear = mix(gradedLinear, matrixCharLinear, effectiveMatrix);
+  }
+
+  // 5. Optional CRT Scanlines (gentle, crisp on illuminated strokes)
+  if (uScanlineIntensity > 0.001) {
+    float scanWave = 0.5 + 0.5 * sin(gl_FragCoord.y * 3.14159265);
+    float scanFactor = 1.0 - uScanlineIntensity * 0.42 * scanWave * (0.25 + 0.75 * inkPresence);
+    gradedLinear *= scanFactor;
+  }
+
+  // 6. Optional Fine Film Grain (strictly over illuminated characters so void remains clean)
+  if (uGrainIntensity > 0.001) {
+    float n = (hash12(gl_FragCoord.xy + fract(uTime * 19.7) * 100.0) - 0.5) * uGrainIntensity * 0.85;
+    gradedLinear = max(gradedLinear + vec3(n) * inkPresence, vec3(0.0));
+  }
+
+  gl_FragColor = vec4(max(gradedLinear, vec3(0.0)), 1.0);
+}
+`;
+
+function isRenderableLeaf(obj: THREE.Object3D): boolean {
+  const anyObj = obj as {
+    isMesh?: boolean;
+    isPoints?: boolean;
+    isLine?: boolean;
+    isSprite?: boolean;
+  };
+  return Boolean(anyObj.isMesh || anyObj.isPoints || anyObj.isLine || anyObj.isSprite);
+}
+
+/**
+ * 5-Pass Micro-HD Pure-ASCII + Layer-2 Depth-Occluded 3D Character Pipeline:
+ * 1. `sceneColorTarget` (HalfFloat HDR + Hardware DepthTexture, scaled by `renderScale`): Layer-1 structural scene.
+ * 2. `normalTarget` (view-space normals): Layer-1 geometric folds & silhouettes only.
+ * 3. `ascii.frag.glsl` -> `compositeTarget` (full display resolution HalfFloat HDR + depth): Layer-1 Micro-ASCII.
+ * 4. Layer-2 Pass (`compositeTarget`, depth cleared only): Renders 3D overlapping characters (`I` grass, canopy,
+ *    rain, glyph particles) with exact 3D occlusion against `sceneColorTarget`'s `depthTexture`.
+ * 5. `compositeGradeMaterial` -> `outputTarget`: Unified Color Mode, Saturation, Matrix Vision, Glitch, Scanlines & Grain.
+ */
+export class AsciiPostProcess {
+  public readonly sceneColorTarget: THREE.WebGLRenderTarget;
+  public readonly depthTexture: THREE.DepthTexture;
+  public readonly normalTarget: THREE.WebGLRenderTarget;
+  public readonly compositeTarget: THREE.WebGLRenderTarget;
+  public atlas: GlyphAtlasGenerator;
+
+  private readonly atlasCache = new Map<AsciiCharsetId, GlyphAtlasGenerator>();
+  private readonly normalOverrideMaterial: THREE.MeshNormalMaterial;
+
+  private readonly asciiScene: THREE.Scene;
+  private readonly gradeScene: THREE.Scene;
+  private readonly postCamera: THREE.OrthographicCamera;
+  private readonly quadGeometry: THREE.PlaneGeometry;
+  private readonly material: THREE.ShaderMaterial;
+  private readonly compositeGradeMaterial: THREE.ShaderMaterial;
+  private readonly asciiQuadMesh: THREE.Mesh;
+  private readonly gradeQuadMesh: THREE.Mesh;
+
+  // Pre-allocated scratch buffers (zero per-frame GC)
+  private readonly layer2Objects: THREE.Object3D[] = [];
+  private readonly hiddenLayer1Objects: THREE.Object3D[] = [];
+  private readonly hiddenNormalPassObjects: THREE.Object3D[] = [];
+  private readonly mutedReflectors: Array<{
+    obj: THREE.Object3D;
+    originalOnBeforeRender: THREE.Object3D['onBeforeRender'];
+  }> = [];
+  private readonly depthOccludedMaterials: THREE.ShaderMaterial[] = [];
+
+  private calibration: AsciiCalibrationConfig;
+  private pixelRatio: number;
+  private logicalWidth: number;
+  private logicalHeight: number;
+  private readonly isSoftwareGl: boolean;
+  private zoomCellScale = 1.0;
+  private matrixMix = 0.0;
+  private glitchIntensity = 0.0;
+  private disposed = false;
+
+  constructor(options: AsciiPostProcessOptions) {
+    this.logicalWidth = Math.max(1, Math.floor(options.width));
+    this.logicalHeight = Math.max(1, Math.floor(options.height));
+    this.pixelRatio = Math.max(1, options.pixelRatio);
+    this.isSoftwareGl = options.isSoftwareGl ?? false;
+
+    this.calibration = {
+      ...DEFAULT_ASCII_CALIBRATION,
+      ...(options.calibration ?? {}),
+    };
+
+    const targetW = Math.max(1, Math.floor(this.logicalWidth * this.pixelRatio));
+    const targetH = Math.max(1, Math.floor(this.logicalHeight * this.pixelRatio));
+    const sceneW = Math.max(1, Math.floor(targetW * this.calibration.renderScale));
+    const sceneH = Math.max(1, Math.floor(targetH * this.calibration.renderScale));
+    const rtType = options.useHalfFloat ? THREE.HalfFloatType : THREE.UnsignedByteType;
+
+    // Pass 1: HDR Color + Hardware DepthTexture
+    this.depthTexture = new THREE.DepthTexture(sceneW, sceneH);
+    this.depthTexture.format = THREE.DepthFormat;
+    this.depthTexture.type = THREE.UnsignedIntType;
+    this.depthTexture.minFilter = THREE.NearestFilter;
+    this.depthTexture.magFilter = THREE.NearestFilter;
+
+    this.sceneColorTarget = new THREE.WebGLRenderTarget(sceneW, sceneH, {
+      minFilter: THREE.LinearFilter,
+      magFilter: THREE.LinearFilter,
+      format: THREE.RGBAFormat,
+      type: rtType,
+      depthBuffer: true,
+      stencilBuffer: false,
+      depthTexture: this.depthTexture,
+    });
+    this.sceneColorTarget.texture.generateMipmaps = false;
+
+    // Pass 2: View-Space Normals Target (half-res is ample for cell-level silhouette crease detection)
+    const normalScale = 0.5;
+    this.normalTarget = new THREE.WebGLRenderTarget(
+      Math.max(1, Math.floor(sceneW * normalScale)),
+      Math.max(1, Math.floor(sceneH * normalScale)),
+      {
+        minFilter: THREE.LinearFilter,
+        magFilter: THREE.LinearFilter,
+        format: THREE.RGBAFormat,
+        type: THREE.UnsignedByteType,
+        depthBuffer: true,
+        stencilBuffer: false,
+      }
+    );
+    this.normalTarget.texture.generateMipmaps = false;
+
+    this.normalOverrideMaterial = new THREE.MeshNormalMaterial({
+      side: THREE.DoubleSide,
+    });
+
+    // Pass 3 & 4: Full-Resolution HDR Composite Target (Layer-1 Micro-ASCII + Layer-2 3D Characters)
+    this.compositeTarget = new THREE.WebGLRenderTarget(targetW, targetH, {
+      minFilter: THREE.LinearFilter,
+      magFilter: THREE.LinearFilter,
+      format: THREE.RGBAFormat,
+      type: rtType,
+      depthBuffer: true,
+      stencilBuffer: false,
+    });
+    this.compositeTarget.texture.generateMipmaps = false;
+
+    // Active Multi-Semantic High-Res Glyph Atlas
+    this.atlas = this.getOrCreateAtlas(this.calibration.charset);
+
+    const bgColor = new THREE.Color(options.backgroundHex ?? 0x030508);
+
+    // Pass 3 Material: Layer-1 Micro-ASCII Rasterizer
+    this.material = new THREE.ShaderMaterial({
+      vertexShader: asciiVertShader,
+      fragmentShader: asciiFragShader,
+      depthTest: false,
+      depthWrite: false,
+      toneMapped: false,
+      uniforms: {
+        uSceneTexture: { value: this.sceneColorTarget.texture },
+        uDepthTexture: { value: this.depthTexture },
+        uNormalTexture: { value: this.normalTarget.texture },
+        uGlyphAtlas: { value: this.atlas.screenTexture },
+        uResolution: { value: new THREE.Vector2(targetW, targetH) },
+        uCellSize: {
+          value: new THREE.Vector2(
+            this.calibration.cellWidth * this.pixelRatio,
+            this.calibration.cellHeight * this.pixelRatio
+          ),
+        },
+        uGlyphCols: { value: this.atlas.glyphCount },
+        uGlyphRows: { value: SEMANTIC_ATLAS_ROWS },
+        uGlyphSharpness: { value: this.calibration.glyphSharpness },
+        uCameraNear: { value: 0.5 },
+        uCameraFar: { value: 140.0 },
+        uViewUpNormal: { value: new THREE.Vector3(0, 1, 0) },
+        uBackgroundColor: { value: new THREE.Vector3(bgColor.r, bgColor.g, bgColor.b) },
+        uEmissiveBoost: { value: this.calibration.emissiveBoost },
+        uBrightness: { value: this.calibration.brightness },
+        uContrast: { value: this.calibration.contrast },
+        uGamma: { value: this.calibration.gamma },
+        uHighlightSoftClip: { value: this.calibration.highlightSoftClip },
+        uEdgeStrength: { value: this.calibration.edgeStrength },
+        uEdgeThreshold: { value: this.calibration.edgeThreshold },
+      },
+    });
+
+    // Pass 5 Material: Unified Color Mode / Matrix / Glitch / Scanlines / Grain over Layer 1 + Layer 2
+    this.compositeGradeMaterial = new THREE.ShaderMaterial({
+      vertexShader: asciiVertShader,
+      fragmentShader: COMPOSITE_GRADE_FRAG,
+      depthTest: false,
+      depthWrite: false,
+      toneMapped: false,
+      uniforms: {
+        uCompositeTexture: { value: this.compositeTarget.texture },
+        uGlyphAtlas: { value: this.atlas.screenTexture },
+        uResolution: { value: new THREE.Vector2(targetW, targetH) },
+        uCellSize: {
+          value: new THREE.Vector2(
+            this.calibration.cellWidth * this.pixelRatio,
+            this.calibration.cellHeight * this.pixelRatio
+          ),
+        },
+        uGlyphCols: { value: this.atlas.glyphCount },
+        uGlyphRows: { value: SEMANTIC_ATLAS_ROWS },
+        uBackgroundColor: { value: new THREE.Vector3(bgColor.r, bgColor.g, bgColor.b) },
+        uColorMode: { value: colorModeToInt(this.calibration.colorMode) },
+        uSaturation: { value: this.calibration.saturation },
+        uMatrixMix: { value: 0.0 },
+        uGlitchIntensity: { value: 0.0 },
+        uScanlineIntensity: { value: this.calibration.scanlineIntensity },
+        uGrainIntensity: { value: this.calibration.grainIntensity },
+        uTime: { value: 0.0 },
+      },
+    });
+
+    this.postCamera = new THREE.OrthographicCamera(-1, 1, 1, -1, 0, 1);
+    this.quadGeometry = new THREE.PlaneGeometry(2, 2);
+
+    this.asciiScene = new THREE.Scene();
+    this.asciiQuadMesh = new THREE.Mesh(this.quadGeometry, this.material);
+    this.asciiQuadMesh.frustumCulled = false;
+    this.asciiScene.add(this.asciiQuadMesh);
+
+    this.gradeScene = new THREE.Scene();
+    this.gradeQuadMesh = new THREE.Mesh(this.quadGeometry, this.compositeGradeMaterial);
+    this.gradeQuadMesh.frustumCulled = false;
+    this.gradeScene.add(this.gradeQuadMesh);
+  }
+
+  private getOrCreateAtlas(charset: AsciiCharsetId): GlyphAtlasGenerator {
+    let cached = this.atlasCache.get(charset);
+    if (!cached) {
+      cached = GlyphAtlasGenerator.createCharsetAtlas(charset);
+      this.atlasCache.set(charset, cached);
+    }
+    return cached;
+  }
+
+  public getCalibration(): AsciiCalibrationConfig {
+    return { ...this.calibration };
+  }
+
+  public updateCalibration(partial: Partial<AsciiCalibrationConfig>): void {
+    const prevCharset = this.calibration.charset;
+    const prevScale = this.calibration.renderScale;
+
+    this.calibration = {
+      ...this.calibration,
+      ...partial,
+    };
+
+    if (this.calibration.charset !== prevCharset) {
+      this.atlas = this.getOrCreateAtlas(this.calibration.charset);
+      this.material.uniforms.uGlyphAtlas.value = this.atlas.screenTexture;
+      this.material.uniforms.uGlyphCols.value = this.atlas.glyphCount;
+      this.material.uniforms.uGlyphRows.value = this.atlas.rowCount;
+      this.compositeGradeMaterial.uniforms.uGlyphAtlas.value = this.atlas.screenTexture;
+      this.compositeGradeMaterial.uniforms.uGlyphCols.value = this.atlas.glyphCount;
+      this.compositeGradeMaterial.uniforms.uGlyphRows.value = this.atlas.rowCount;
+    }
+
+    if (Math.abs(this.calibration.renderScale - prevScale) > 0.005) {
+      this.resizeSceneTargets();
+    }
+
+    this.syncCellUniforms();
+
+    const u = this.material.uniforms;
+    u.uGlyphSharpness.value = this.calibration.glyphSharpness;
+    u.uEmissiveBoost.value = this.calibration.emissiveBoost;
+    u.uBrightness.value = this.calibration.brightness;
+    u.uContrast.value = this.calibration.contrast;
+    u.uGamma.value = this.calibration.gamma;
+    u.uHighlightSoftClip.value = this.calibration.highlightSoftClip;
+    u.uEdgeStrength.value = this.calibration.edgeStrength;
+    u.uEdgeThreshold.value = this.calibration.edgeThreshold;
+
+    const g = this.compositeGradeMaterial.uniforms;
+    g.uColorMode.value = colorModeToInt(this.calibration.colorMode);
+    g.uSaturation.value = this.calibration.saturation;
+    g.uScanlineIntensity.value = this.calibration.scanlineIntensity;
+    g.uGrainIntensity.value = this.calibration.grainIntensity;
+  }
+
+  public setZoomCellScale(scale: number): void {
+    const clamped = Math.max(0.75, Math.min(1.25, scale));
+    if (Math.abs(clamped - this.zoomCellScale) > 0.002) {
+      this.zoomCellScale = clamped;
+      this.syncCellUniforms();
+    }
+  }
+
+  public setMatrixMix(mix: number): void {
+    this.matrixMix = Math.max(0, Math.min(1, mix));
+    this.compositeGradeMaterial.uniforms.uMatrixMix.value = this.matrixMix;
+  }
+
+  public getMatrixMix(): number {
+    return this.matrixMix;
+  }
+
+  public setGlitchIntensity(intensity: number): void {
+    this.glitchIntensity = Math.max(0, Math.min(1, intensity));
+    this.compositeGradeMaterial.uniforms.uGlitchIntensity.value = this.glitchIntensity;
+  }
+
+  public getGlitchIntensity(): number {
+    return this.glitchIntensity;
+  }
+
+  private syncCellUniforms(): void {
+    const cw = Math.max(2.0, this.calibration.cellWidth * this.zoomCellScale * this.pixelRatio);
+    const ch = Math.max(3.0, this.calibration.cellHeight * this.zoomCellScale * this.pixelRatio);
+    (this.material.uniforms.uCellSize.value as THREE.Vector2).set(cw, ch);
+    (this.compositeGradeMaterial.uniforms.uCellSize.value as THREE.Vector2).set(cw, ch);
+  }
+
+  private resizeSceneTargets(): void {
+    const targetW = Math.max(1, Math.floor(this.logicalWidth * this.pixelRatio));
+    const targetH = Math.max(1, Math.floor(this.logicalHeight * this.pixelRatio));
+    const scale = Math.max(0.5, Math.min(1.5, this.calibration.renderScale));
+    const sceneW = Math.max(1, Math.floor(targetW * scale));
+    const sceneH = Math.max(1, Math.floor(targetH * scale));
+
+    this.sceneColorTarget.setSize(sceneW, sceneH);
+
+    const normalScale = 0.5;
+    this.normalTarget.setSize(
+      Math.max(1, Math.floor(sceneW * normalScale)),
+      Math.max(1, Math.floor(sceneH * normalScale))
+    );
+  }
+
+  public setSize(width: number, height: number, pixelRatio: number): void {
+    this.logicalWidth = Math.max(1, Math.floor(width));
+    this.logicalHeight = Math.max(1, Math.floor(height));
+    this.pixelRatio = Math.max(1, pixelRatio);
+
+    const targetW = Math.max(1, Math.floor(this.logicalWidth * this.pixelRatio));
+    const targetH = Math.max(1, Math.floor(this.logicalHeight * this.pixelRatio));
+
+    this.resizeSceneTargets();
+    this.compositeTarget.setSize(targetW, targetH);
+
+    (this.material.uniforms.uResolution.value as THREE.Vector2).set(targetW, targetH);
+    (this.compositeGradeMaterial.uniforms.uResolution.value as THREE.Vector2).set(targetW, targetH);
+    this.syncCellUniforms();
+  }
+
+  /**
+   * Executes the 5-Pass Micro-ASCII + Layer-2 3D Character Occlusion Pipeline:
+   * - Pass 1: Layer 1 -> `sceneColorTarget` + `depthTexture`
+   * - Pass 2: Layer 1 normals -> `normalTarget`
+   * - Pass 3: `ascii.frag.glsl` -> `compositeTarget`
+   * - Pass 4: Layer 2 (3D overlapping grass `I`, canopy, rain, glyph VFX) -> `compositeTarget` with exact 3D occlusion
+   * - Pass 5: Unified `compositeGradeMaterial` -> `outputTarget`
+   * Returns honest total GPU drawCalls and triangles across the scene passes.
+   */
+  public renderToTarget(
+    renderer: THREE.WebGLRenderer,
+    scene: THREE.Scene,
+    camera: THREE.Camera,
+    outputTarget: THREE.WebGLRenderTarget | null,
+    elapsedTime: number
+  ): { drawCalls: number; triangles: number } {
+    this.layer2Objects.length = 0;
+    this.hiddenLayer1Objects.length = 0;
+    this.hiddenNormalPassObjects.length = 0;
+    this.mutedReflectors.length = 0;
+    this.depthOccludedMaterials.length = 0;
+
+    // Partition visible renderable leaves into Layer 1 (structural) and Layer 2 (3D overlapping characters)
+    scene.traverse((obj) => {
+      if (!obj.visible) return;
+      if (obj.userData.isAsciiOverlayLayer) {
+        this.layer2Objects.push(obj);
+        obj.visible = false;
+        const mat = (obj as THREE.Mesh).material;
+        if (
+          mat instanceof THREE.ShaderMaterial &&
+          mat.userData?.usesSceneDepthOcclusion
+        ) {
+          this.depthOccludedMaterials.push(mat);
+        }
+      } else if (isRenderableLeaf(obj)) {
+        this.hiddenLayer1Objects.push(obj);
+      }
+    });
+
+    // Pass 1: Clean Layer-1 3D HDR Color + Hardware DepthTexture (updates shadowMap once if enabled)
+    renderer.info.reset();
+    renderer.setRenderTarget(this.sceneColorTarget);
+    renderer.setClearColor(0x030508, 1);
+    renderer.clear(true, true, false);
+    renderer.render(scene, camera);
+
+    // Prevent Pass 2 (normals) and Pass 4 (Layer-2 characters with Layer-1 hidden) from
+    // redundantly re-rendering or wiping the shadow map on hardware GPUs.
+    const prevShadowAutoUpdate = renderer.shadowMap.autoUpdate;
+    renderer.shadowMap.autoUpdate = false;
+
+    try {
+      // Pass 2: Layer-1 View-Space Normals (skip transparent particles & mute recursive Reflectors)
+      for (let i = 0; i < this.hiddenLayer1Objects.length; i++) {
+        const obj = this.hiddenLayer1Objects[i];
+        if (obj.userData.skipNormalPass) {
+          obj.visible = false;
+          this.hiddenNormalPassObjects.push(obj);
+        } else if (obj.userData.isReflector) {
+          this.mutedReflectors.push({
+            obj,
+            originalOnBeforeRender: obj.onBeforeRender,
+          });
+          obj.onBeforeRender = _noOpRender;
+        }
+      }
+
+      const prevOverride = scene.overrideMaterial;
+      const prevBg = scene.background;
+      scene.overrideMaterial = this.normalOverrideMaterial;
+      scene.background = null;
+
+      renderer.setRenderTarget(this.normalTarget);
+      renderer.setClearColor(0x8080ff, 1);
+      renderer.clear(true, true, false);
+      renderer.render(scene, camera);
+
+      scene.overrideMaterial = prevOverride;
+      scene.background = prevBg;
+
+      for (let i = 0; i < this.hiddenNormalPassObjects.length; i++) {
+        this.hiddenNormalPassObjects[i].visible = true;
+      }
+      this.hiddenNormalPassObjects.length = 0;
+
+      for (let i = 0; i < this.mutedReflectors.length; i++) {
+        const entry = this.mutedReflectors[i];
+        entry.obj.onBeforeRender = entry.originalOnBeforeRender;
+      }
+      this.mutedReflectors.length = 0;
+
+      // Sync camera near/far and view-space up vector for Pass 3
+      if (camera instanceof THREE.PerspectiveCamera || camera instanceof THREE.OrthographicCamera) {
+        this.material.uniforms.uCameraNear.value = camera.near;
+        this.material.uniforms.uCameraFar.value = camera.far;
+      }
+      _normalMat3.getNormalMatrix(camera.matrixWorldInverse);
+      _viewUpNormal.copy(_worldUp).applyMatrix3(_normalMat3).normalize();
+      (this.material.uniforms.uViewUpNormal.value as THREE.Vector3).copy(_viewUpNormal);
+
+      // Pass 3: Layer-1 Micro-ASCII GPU Rasterization -> `compositeTarget`
+      renderer.setRenderTarget(this.compositeTarget);
+      renderer.setClearColor(0x030508, 1);
+      renderer.clear(true, true, false);
+      renderer.render(this.asciiScene, this.postCamera);
+
+      // Pass 4: Layer-2 3D Overlapping Characters with Exact Hardware Depth Occlusion against Layer 1
+      if (this.layer2Objects.length > 0) {
+        // Hide Layer-1 leaf meshes, reveal ONLY Layer-2 3D character meshes
+        for (let i = 0; i < this.hiddenLayer1Objects.length; i++) {
+          this.hiddenLayer1Objects[i].visible = false;
+        }
+        for (let i = 0; i < this.layer2Objects.length; i++) {
+          this.layer2Objects[i].visible = true;
+        }
+
+        const compW = this.compositeTarget.width;
+        const compH = this.compositeTarget.height;
+        for (let i = 0; i < this.depthOccludedMaterials.length; i++) {
+          const u = this.depthOccludedMaterials[i].uniforms;
+          if (u.uSceneDepthTexture) u.uSceneDepthTexture.value = this.depthTexture;
+          if (u.uCompositeResolution) (u.uCompositeResolution.value as THREE.Vector2).set(compW, compH);
+          if (u.uUseExternalDepth) u.uUseExternalDepth.value = 1.0;
+        }
+
+        const prevSceneBg = scene.background;
+        const prevAutoClear = renderer.autoClear;
+        scene.background = null;
+        renderer.autoClear = false;
+        renderer.setRenderTarget(this.compositeTarget);
+        // Clear depth buffer ONLY so Layer-2 self-sorts while preserving Layer-1 Micro-ASCII color!
+        renderer.clear(false, true, false);
+        renderer.render(scene, camera);
+        renderer.autoClear = prevAutoClear;
+        scene.background = prevSceneBg;
+
+        // Disable external depth occlusion when returning to normal rendering (RAW_3D / Legacy)
+        for (let i = 0; i < this.depthOccludedMaterials.length; i++) {
+          const u = this.depthOccludedMaterials[i].uniforms;
+          if (u.uUseExternalDepth) u.uUseExternalDepth.value = 0.0;
+        }
+        for (let i = 0; i < this.hiddenLayer1Objects.length; i++) {
+          this.hiddenLayer1Objects[i].visible = true;
+        }
+      } else {
+        for (let i = 0; i < this.layer2Objects.length; i++) {
+          this.layer2Objects[i].visible = true;
+        }
+      }
+    } finally {
+      renderer.shadowMap.autoUpdate = prevShadowAutoUpdate;
+      for (let i = 0; i < this.hiddenNormalPassObjects.length; i++) {
+        this.hiddenNormalPassObjects[i].visible = true;
+      }
+      for (let i = 0; i < this.mutedReflectors.length; i++) {
+        const entry = this.mutedReflectors[i];
+        entry.obj.onBeforeRender = entry.originalOnBeforeRender;
+      }
+      for (let i = 0; i < this.hiddenLayer1Objects.length; i++) {
+        this.hiddenLayer1Objects[i].visible = true;
+      }
+      for (let i = 0; i < this.layer2Objects.length; i++) {
+        this.layer2Objects[i].visible = true;
+      }
+      this.hiddenNormalPassObjects.length = 0;
+      this.mutedReflectors.length = 0;
+      this.layer2Objects.length = 0;
+      this.hiddenLayer1Objects.length = 0;
+      this.depthOccludedMaterials.length = 0;
+    }
+
+    // Pass 5: Unified Color Mode / Matrix / Glitch / Scanlines / Grain -> `outputTarget`
+    this.compositeGradeMaterial.uniforms.uTime.value = elapsedTime;
+    renderer.setRenderTarget(outputTarget);
+    renderer.setClearColor(0x030508, 1);
+    renderer.clear(true, false, false);
+    renderer.render(this.gradeScene, this.postCamera);
+
+    return {
+      drawCalls: renderer.info.render.calls,
+      triangles: renderer.info.render.triangles,
+    };
+  }
+
+  public render(
+    renderer: THREE.WebGLRenderer,
+    scene: THREE.Scene,
+    camera: THREE.Camera,
+    elapsedTime: number
+  ): { drawCalls: number; triangles: number } {
+    return this.renderToTarget(renderer, scene, camera, null, elapsedTime);
+  }
+
+  public dispose(): void {
+    if (this.disposed) return;
+    this.disposed = true;
+    this.depthTexture.dispose();
+    this.sceneColorTarget.dispose();
+    this.normalTarget.dispose();
+    this.compositeTarget.dispose();
+    this.normalOverrideMaterial.dispose();
+    this.quadGeometry.dispose();
+    this.material.dispose();
+    this.compositeGradeMaterial.dispose();
+    for (const cachedAtlas of this.atlasCache.values()) {
+      cachedAtlas.dispose();
+    }
+    this.atlasCache.clear();
+  }
+}

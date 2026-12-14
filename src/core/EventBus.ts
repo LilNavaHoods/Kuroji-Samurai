@@ -1,0 +1,121 @@
+import type { NpcActionKind, NpcDialoguePayload } from '../entities/NpcSystem';
+import type { ActiveInteractionPrompt } from '../gameplay/InteractionSystem';
+
+export type DangerLevel = 'SAFE' | 'CAUTION' | 'CRITICAL';
+
+export type PlayerMovementState =
+  | 'IDLE'
+  | 'WALKING'
+  | 'RUNNING'
+  | 'JUMPING'
+  | 'FALLING'
+  | 'LANDING'
+  | 'DASHING'
+  | 'ATTACK_1'
+  | 'ATTACK_2'
+  | 'ATTACK_3'
+  | 'CAST_ABILITY'
+  | 'INTERACT';
+
+export interface VitalsSnapshot {
+  health: number;
+  hunger: number;
+  stamina: number;
+  energy: number;
+  dangerLevel: DangerLevel;
+  dangerReason: string;
+}
+
+export interface CombatTelemetrySnapshot {
+  state: PlayerMovementState;
+  comboStep: 0 | 1 | 2 | 3;
+  dashCooldownRatio: number;
+  dashReady: boolean;
+  cameraFov: number;
+}
+
+export type KurojiEventMap = {
+  'scene:changed': { sceneId: string };
+  'player:stateChanged': { previous: PlayerMovementState; current: PlayerMovementState };
+  'player:interact': { x: number; y: number; z: number };
+  'player:action': { x: number; y: number; z: number };
+  'player:dash': { x: number; y: number; z: number; dirX: number; dirZ: number };
+  'player:attack': { step: 1 | 2 | 3; x: number; y: number; z: number; yaw: number };
+  'player:landed': { x: number; y: number; z: number; impactSpeed: number };
+  'player:footstep': {
+    x: number;
+    y: number;
+    z: number;
+    isRunning: boolean;
+    foot: 'left' | 'right';
+  };
+  'player:combatTelemetry': CombatTelemetrySnapshot;
+  'vitals:changed': VitalsSnapshot;
+  'location:changed': {
+    zoneName: string;
+    x: number;
+    y?: number;
+    z: number;
+    yaw?: number;
+    biomeName?: string;
+    propertyName?: string | null;
+    propertyType?: string | null;
+    minimapAscii?: string;
+    minimapLegend?: string;
+  };
+  'interaction:promptChanged': {
+    prompt: Readonly<ActiveInteractionPrompt> | null;
+  };
+  'dialogue:changed': {
+    dialogue: NpcDialoguePayload | null;
+  };
+  'dialogue:actionRequested': {
+    npcId: string;
+    actionKind: NpcActionKind;
+    propertyId: string | null;
+  };
+  'interaction:feedback': {
+    message: string;
+  };
+};
+
+export type EventHandler<T> = (payload: T) => void;
+
+/**
+ * Lightweight, strongly-typed publish/subscribe EventBus decoupling gameplay rules,
+ * survival systems, scene lifecycle, and DOM HUD views.
+ */
+export class EventBus<Events extends Record<string, unknown> = KurojiEventMap> {
+  private readonly listeners = new Map<keyof Events, Set<EventHandler<unknown>>>();
+
+  public on<K extends keyof Events>(event: K, handler: EventHandler<Events[K]>): () => void {
+    let set = this.listeners.get(event);
+    if (!set) {
+      set = new Set();
+      this.listeners.set(event, set);
+    }
+    set.add(handler as EventHandler<unknown>);
+    return () => this.off(event, handler);
+  }
+
+  public off<K extends keyof Events>(event: K, handler: EventHandler<Events[K]>): void {
+    const set = this.listeners.get(event);
+    if (!set) return;
+    set.delete(handler as EventHandler<unknown>);
+    if (set.size === 0) {
+      this.listeners.delete(event);
+    }
+  }
+
+  public emit<K extends keyof Events>(event: K, payload: Events[K]): void {
+    const set = this.listeners.get(event);
+    if (!set || set.size === 0) return;
+    set.forEach((handler) => {
+      (handler as EventHandler<Events[K]>)(payload);
+    });
+  }
+
+  public clear(): void {
+    this.listeners.clear();
+  }
+}

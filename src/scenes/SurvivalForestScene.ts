@@ -1,0 +1,701 @@
+import * as THREE from 'three';
+import { createNoise2D } from 'simplex-noise';
+import { EventBus, KurojiEventMap } from '../core/EventBus';
+import { GAME_CONFIG, SceneId } from '../core/GameConfig';
+import { InputManager } from '../engine/InputManager';
+import { IGameScene } from '../engine/SceneManager';
+import { ThirdPersonCamera } from '../engine/ThirdPersonCamera';
+import { Player } from '../gameplay/player/Player';
+import { PlayerController } from '../gameplay/player/PlayerController';
+import { CylinderObstacle, PlayerMovement } from '../gameplay/player/PlayerMovement';
+import { PlayerStateMachine } from '../gameplay/player/PlayerStateMachine';
+import { SurvivalManager } from '../gameplay/survival/SurvivalManager';
+import { AsciiMaterialFactory } from '../graphics/AsciiMaterialFactory';
+import { SceneLightRegistry } from '../graphics/AsciiSurfaceMaterial';
+import {
+  AuraPreset,
+  CrimsonAbilityHandle,
+  EmissiveFxBuilder,
+  MergeGeometryEntry,
+  mergeNormalizedGeometries,
+  SlashTrailHandle,
+} from '../graphics/EmissiveFxBuilder';
+import { GlyphAtlasGenerator } from '../graphics/GlyphAtlasGenerator';
+import { AtmosphericParticlesSystem, GlyphParticleSystem } from '../graphics/GlyphParticleSystem';
+import {
+  CanopyPadSpec,
+  CharacterCanopyCloud,
+  CharacterGrassField,
+} from '../graphics/OrganicFoliageSystem';
+import { RenderMode } from '../graphics/Renderer';
+import { CHUNK_SIZE } from '../graphics/TestSceneBuilder';
+import { GrassGlyphMode } from '../graphics/asciiMath';
+
+function createSeededRng(seed: number): () => number {
+  let s = seed >>> 0;
+  return () => {
+    s = (s + 0x6d2b79f5) | 0;
+    let t = Math.imul(s ^ (s >>> 15), 1 | s);
+    t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t;
+    return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
+  };
+}
+
+function createFacetedRockGeometry(seed: number): THREE.BufferGeometry {
+  const rng = createSeededRng(seed);
+  const geo = new THREE.DodecahedronGeometry(1.0, 1);
+  const pos = geo.attributes.position as THREE.BufferAttribute;
+  for (let i = 0; i < pos.count; i++) {
+    const vx = pos.getX(i);
+    const vy = pos.getY(i);
+    const vz = pos.getZ(i);
+    const wobble = 0.8 + (Math.sin(vx * 3.7 + vy * 2.3) * 0.12 + rng() * 0.12);
+    const flattenY = vy < 0 ? 0.55 : 0.85;
+    pos.setXYZ(i, vx * wobble, vy * wobble * flattenY, vz * wobble);
+  }
+  geo.computeVertexNormals();
+  return geo;
+}
+
+// Pre-allocated scratch helpers (zero GC inside update loop)
+const _dummy = new THREE.Object3D();
+const _tmpColor = new THREE.Color();
+
+export interface SurvivalForestSceneOptions {
+  webglRenderer: THREE.WebGLRenderer;
+  isSoftwareGl: boolean;
+  input: InputManager;
+  eventBus: EventBus<KurojiEventMap>;
+}
+
+/**
+ * Nocturnal Micro-HD Pure-ASCII + Layer-2 3D Character Playable Survival Forest Scene (`/?scene=survival`).
+ * Features 6,000+ overlapping 3D `I` grass characters reacting physically to the player's footsteps,
+ * 3D overlapping pine canopy characters across 38 trees, and merged architecture (< 40 total draw calls).
+ */
+export class SurvivalForestScene implements IGameScene {
+  public readonly id: SceneId = 'survival';
+  public readonly scene: THREE.Scene;
+  public readonly camera: THREE.PerspectiveCamera;
+  public readonly survivalManager: SurvivalManager;
+
+  private readonly atlas: GlyphAtlasGenerator;
+  private readonly foliageAtlas: GlyphAtlasGenerator;
+  private readonly lightRegistry: SceneLightRegistry;
+  private readonly materialFactory: AsciiMaterialFactory;
+  private readonly thirdPersonCamera: ThirdPersonCamera;
+  private readonly player: Player;
+  private readonly playerMovement: PlayerMovement;
+  private readonly playerController: PlayerController;
+  private readonly grassField: CharacterGrassField;
+  private readonly canopyCloud: CharacterCanopyCloud;
+  private readonly glyphParticles: GlyphParticleSystem;
+  private readonly atmosphere: AtmosphericParticlesSystem;
+  private readonly emissiveFx: EmissiveFxBuilder;
+  private readonly crimsonAbility: CrimsonAbilityHandle;
+  private readonly slashFx: SlashTrailHandle;
+  private readonly debugGroup: THREE.Group;
+  private readonly fog: THREE.FogExp2;
+
+  private readonly geometries: THREE.BufferGeometry[] = [];
+  private readonly instancedMeshes: THREE.InstancedMesh[] = [];
+  private readonly debugDisposables: Array<{ dispose: () => void }> = [];
+  private readonly lanternLights: Array<{
+    id: string;
+    baseIntensity: number;
+    phase: number;
+  }> = [];
+  private readonly interactUnsub: () => void;
+
+  private auraPreset: AuraPreset = 'GOLDEN_FLAME';
+  private disposed = false;
+
+  constructor(options: SurvivalForestSceneOptions) {
+    const cfg = GAME_CONFIG.forest;
+    const rng = createSeededRng(cfg.seed);
+    const terrainNoise = createNoise2D(createSeededRng(cfg.seed + 101));
+
+    this.scene = new THREE.Scene();
+    this.scene.background = new THREE.Color(0x030508);
+    this.fog = new THREE.FogExp2(0x030508, cfg.fogDensity);
+    this.scene.fog = this.fog;
+
+    const hemiLight = new THREE.HemisphereLight(0x284e6c, 0x090c10, 0.58);
+    this.scene.add(hemiLight);
+
+    const moonLight = new THREE.DirectionalLight(0x9ec5e8, 1.24);
+    moonLight.position.set(-14, 24, 11);
+    this.scene.add(moonLight);
+
+    const maxAnisotropy = Math.min(8, options.webglRenderer.capabilities.getMaxAnisotropy());
+    this.atlas = new GlyphAtlasGenerator({ maxAnisotropy });
+    this.foliageAtlas = GlyphAtlasGenerator.createFoliageGlyphAtlas(maxAnisotropy);
+    this.lightRegistry = new SceneLightRegistry();
+    this.lightRegistry.setDirectionalLight(new THREE.Vector3(-14, 24, 11), 0x9ec5e8, 1.24);
+    this.lightRegistry.setHemisphereLight(0x284e6c, 0x090c10, 0.58);
+    this.lightRegistry.setFog(0x030508, cfg.fogDensity);
+
+    this.materialFactory = new AsciiMaterialFactory(this.atlas, this.lightRegistry);
+
+    const trackGeo = <T extends THREE.BufferGeometry>(geo: T): T => {
+      this.geometries.push(geo);
+      return geo;
+    };
+
+    const getTerrainHeight = (x: number, z: number): number => {
+      const dist = Math.hypot(x, z);
+      const clearingBlend = THREE.MathUtils.smoothstep(dist, 4.5, 13.0);
+      const rolling =
+        terrainNoise(x * 0.055, z * 0.055) * 1.45 +
+        terrainNoise(x * 0.14 + 7.1, z * 0.14 - 3.4) * 0.35;
+      return rolling * clearingBlend;
+    };
+
+    const resolveZoneName = (x: number, z: number): string => {
+      const dist = Math.hypot(x, z);
+      if (dist <= cfg.sanctuaryRadius) return 'CLAREIRA DO SANTUÁRIO';
+      if (z < -10) return 'BOSQUE NORTE';
+      if (z > 10) return 'TRILHA SUL';
+      if (x < -10) return 'MATA OCIDENTAL';
+      if (x > 10) return 'PENHASCO ORIENTAL';
+      return 'FLORESTA NOTURNA';
+    };
+
+    const obstacles: CylinderObstacle[] = [];
+
+    // --- 1. Rolling Forest Terrain (1 DC) ---
+    const groundGeo = trackGeo(
+      new THREE.PlaneGeometry(
+        cfg.terrainSize,
+        cfg.terrainSize,
+        cfg.terrainSegments,
+        cfg.terrainSegments
+      )
+    );
+    groundGeo.rotateX(-Math.PI * 0.5);
+    const gPos = groundGeo.attributes.position as THREE.BufferAttribute;
+    for (let i = 0; i < gPos.count; i++) {
+      const gx = gPos.getX(i);
+      const gz = gPos.getZ(i);
+      gPos.setY(i, getTerrainHeight(gx, gz));
+    }
+    groundGeo.computeVertexNormals();
+
+    const groundMat = this.materialFactory.getOrCreate('GROUND', {
+      primaryColor: 0x162430,
+      secondaryColor: 0x030508,
+      lightIntensity: 0.62,
+      rimStrength: 0.14,
+    });
+    this.scene.add(new THREE.Mesh(groundGeo, groundMat));
+
+    // --- 2. Batched Torii Archway + 5 Stone Lantern Beacons (2 DCs total instead of 25!) ---
+    const structureMat = this.materialFactory.getOrCreate('STRUCTURE');
+    const lanternCoreMat = this.materialFactory.getOrCreate('EFFECT', {
+      primaryColor: 0xffc65e,
+      emissiveLift: 1.35,
+    });
+
+    const structureEntries: MergeGeometryEntry[] = [];
+    const emissiveEntries: MergeGeometryEntry[] = [];
+
+    const toriiY = getTerrainHeight(0, -7.5);
+    const toriiPillarGeo = new THREE.CylinderGeometry(0.24, 0.3, 4.6, 8);
+    const topBeamGeo = new THREE.BoxGeometry(6.4, 0.42, 0.55);
+    const lowerBeamGeo = new THREE.BoxGeometry(5.2, 0.26, 0.36);
+    const tabletGeo = new THREE.BoxGeometry(0.55, 0.8, 0.22);
+
+    structureEntries.push(
+      { geometry: toriiPillarGeo, matrix: new THREE.Matrix4().makeTranslation(-2.3, toriiY + 2.3, -7.5) },
+      { geometry: toriiPillarGeo, matrix: new THREE.Matrix4().makeTranslation(2.3, toriiY + 2.3, -7.5) },
+      { geometry: topBeamGeo, matrix: new THREE.Matrix4().makeTranslation(0, toriiY + 4.55, -7.5) },
+      { geometry: lowerBeamGeo, matrix: new THREE.Matrix4().makeTranslation(0, toriiY + 3.65, -7.5) }
+    );
+    emissiveEntries.push({
+      geometry: tabletGeo,
+      matrix: new THREE.Matrix4().makeTranslation(0, toriiY + 4.1, -7.5),
+    });
+
+    obstacles.push({ x: -2.3, z: -7.5, radius: 0.42 });
+    obstacles.push({ x: 2.3, z: -7.5, radius: 0.42 });
+
+    const lanternCoords: Array<{ id: string; x: number; z: number; color: number }> = [
+      { id: 'forestLanternCenter', x: -3.2, z: -2.4, color: 0xffb347 },
+      { id: 'forestLanternEast', x: 3.6, z: -3.2, color: 0xff9633 },
+      { id: 'forestLanternNorth', x: 0.0, z: -11.5, color: 0xffb347 },
+      { id: 'forestLanternWest', x: -11.5, z: 3.5, color: 0x74c8eb },
+      { id: 'forestLanternSouth', x: 7.5, z: 9.2, color: 0xff9633 },
+    ];
+
+    const lBaseGeo = new THREE.CylinderGeometry(0.32, 0.42, 0.32, 6);
+    const lShaftGeo = new THREE.CylinderGeometry(0.14, 0.18, 1.15, 6);
+    const lCoreGeo = new THREE.BoxGeometry(0.36, 0.44, 0.36);
+    const lRoofGeo = new THREE.ConeGeometry(0.58, 0.38, 6);
+
+    for (let i = 0; i < lanternCoords.length; i++) {
+      const spec = lanternCoords[i];
+      const ly = getTerrainHeight(spec.x, spec.z);
+
+      structureEntries.push(
+        { geometry: lBaseGeo, matrix: new THREE.Matrix4().makeTranslation(spec.x, ly + 0.16, spec.z) },
+        { geometry: lShaftGeo, matrix: new THREE.Matrix4().makeTranslation(spec.x, ly + 0.85, spec.z) },
+        { geometry: lRoofGeo, matrix: new THREE.Matrix4().makeTranslation(spec.x, ly + 2.02, spec.z) }
+      );
+      emissiveEntries.push({
+        geometry: lCoreGeo,
+        matrix: new THREE.Matrix4().makeTranslation(spec.x, ly + 1.62, spec.z),
+      });
+
+      obstacles.push({ x: spec.x, z: spec.z, radius: 0.48 });
+
+      const baseIntensity = i < 3 ? 2.15 : 1.75;
+      this.lightRegistry.registerPointLight({
+        id: spec.id,
+        position: new THREE.Vector3(spec.x, ly + 1.72, spec.z),
+        color: spec.color,
+        intensity: baseIntensity,
+        distance: 15.0,
+        decay: 1.5,
+      });
+      this.lanternLights.push({
+        id: spec.id,
+        baseIntensity,
+        phase: i * 1.9 + 0.3,
+      });
+    }
+
+    const mergedStructures = trackGeo(mergeNormalizedGeometries(structureEntries, false));
+    const mergedEmissives = trackGeo(mergeNormalizedGeometries(emissiveEntries, false));
+    toriiPillarGeo.dispose();
+    topBeamGeo.dispose();
+    lowerBeamGeo.dispose();
+    tabletGeo.dispose();
+    lBaseGeo.dispose();
+    lShaftGeo.dispose();
+    lCoreGeo.dispose();
+    lRoofGeo.dispose();
+
+    this.scene.add(new THREE.Mesh(mergedStructures, structureMat));
+    this.scene.add(new THREE.Mesh(mergedEmissives, lanternCoreMat));
+
+    // --- 3. Forest Pine Trunks (1 InstancedMesh DC, Layer 1) + 3D Character Canopies (1 DC, Layer 2) ---
+    const trunkMat = this.materialFactory.getOrCreate('TREE', {
+      primaryColor: 0x876f5c,
+      secondaryColor: 0x060505,
+      rimColor: 0xb89c84,
+      rimStrength: 0.28,
+      charScale: 0.42,
+      windStrength: 0.0,
+      doubleSided: false,
+    });
+    const trunkGeo = trackGeo(new THREE.CylinderGeometry(0.18, 0.36, 4.4, 7));
+    trunkGeo.translate(0, 2.2, 0);
+
+    const treePositions: Array<{ x: number; y: number; z: number; scale: number; rotY: number }> = [];
+    for (let attempt = 0; attempt < cfg.treeCount * 16 && treePositions.length < cfg.treeCount; attempt++) {
+      const angle = rng() * Math.PI * 2;
+      const radius = 7.2 + Math.sqrt(rng()) * 19.5;
+      const tx = Math.cos(angle) * radius;
+      const tz = Math.sin(angle) * radius;
+
+      if (Math.hypot(tx, tz) < 6.8) continue;
+      if (Math.abs(tx) < 3.4 && tz < 3.0 && tz > -14.5) continue;
+
+      let tooClose = false;
+      for (let j = 0; j < obstacles.length; j++) {
+        if (Math.hypot(tx - obstacles[j].x, tz - obstacles[j].z) < 3.3) {
+          tooClose = true;
+          break;
+        }
+      }
+      if (tooClose) continue;
+
+      const scale = 0.82 + rng() * 0.72;
+      const ty = getTerrainHeight(tx, tz);
+      treePositions.push({ x: tx, y: ty, z: tz, scale, rotY: rng() * Math.PI * 2 });
+      obstacles.push({ x: tx, z: tz, radius: 0.46 * scale });
+    }
+
+    const trunksMesh = new THREE.InstancedMesh(trunkGeo, trunkMat, treePositions.length);
+    const canopyPads: CanopyPadSpec[] = [];
+
+    for (let i = 0; i < treePositions.length; i++) {
+      const tp = treePositions[i];
+      _dummy.position.set(tp.x, tp.y - 0.15, tp.z);
+      _dummy.rotation.set((rng() - 0.5) * 0.08, tp.rotY, (rng() - 0.5) * 0.08);
+      _dummy.scale.set(tp.scale, tp.scale * (0.9 + rng() * 0.25), tp.scale);
+      _dummy.updateMatrix();
+      trunksMesh.setMatrixAt(i, _dummy.matrix);
+
+      const barkShade = 0.8 + rng() * 0.35;
+      _tmpColor.setRGB(barkShade, barkShade * 0.94, barkShade * 0.88);
+      trunksMesh.setColorAt(i, _tmpColor);
+
+      // 3 stacked organic canopy character pads per tree
+      canopyPads.push(
+        { x: tp.x, y: tp.y + 3.1 * tp.scale, z: tp.z, rx: 1.95 * tp.scale, ry: 0.75 * tp.scale, rz: 1.95 * tp.scale },
+        { x: tp.x, y: tp.y + 4.45 * tp.scale, z: tp.z, rx: 1.48 * tp.scale, ry: 0.68 * tp.scale, rz: 1.48 * tp.scale },
+        { x: tp.x, y: tp.y + 5.65 * tp.scale, z: tp.z, rx: 0.95 * tp.scale, ry: 0.58 * tp.scale, rz: 0.95 * tp.scale }
+      );
+    }
+    trunksMesh.instanceMatrix.needsUpdate = true;
+    if (trunksMesh.instanceColor) trunksMesh.instanceColor.needsUpdate = true;
+    trunksMesh.computeBoundingSphere();
+    this.scene.add(trunksMesh);
+    this.instancedMeshes.push(trunksMesh);
+
+    // --- 4. Instanced Faceted Rocks (1 DC) ---
+    const rockGeo = trackGeo(createFacetedRockGeometry(cfg.seed + 511));
+    const rockMat = this.materialFactory.getOrCreate('ROCK');
+    const rockTransforms: Array<{
+      x: number;
+      y: number;
+      z: number;
+      sx: number;
+      sy: number;
+      sz: number;
+      rotY: number;
+    }> = [];
+
+    for (let attempt = 0; attempt < cfg.rockCount * 14 && rockTransforms.length < cfg.rockCount; attempt++) {
+      const angle = rng() * Math.PI * 2;
+      const radius = 5.4 + Math.sqrt(rng()) * 21.5;
+      const rx = Math.cos(angle) * radius;
+      const rz = Math.sin(angle) * radius;
+
+      if (Math.hypot(rx, rz) < 4.8) continue;
+      if (Math.abs(rx) < 2.6 && rz < 2.5 && rz > -12.0) continue;
+
+      let overlap = false;
+      for (let j = 0; j < obstacles.length; j++) {
+        if (Math.hypot(rx - obstacles[j].x, rz - obstacles[j].z) < 2.1) {
+          overlap = true;
+          break;
+        }
+      }
+      if (overlap) continue;
+
+      const baseScale = 0.55 + rng() * 0.95;
+      const sx = baseScale * (0.85 + rng() * 0.45);
+      const sy = baseScale * (0.55 + rng() * 0.45);
+      const sz = baseScale * (0.85 + rng() * 0.45);
+      const ry = getTerrainHeight(rx, rz);
+
+      rockTransforms.push({ x: rx, y: ry, z: rz, sx, sy, sz, rotY: rng() * Math.PI * 2 });
+      obstacles.push({ x: rx, z: rz, radius: Math.max(sx, sz) * 0.78 });
+    }
+
+    const rocksMesh = new THREE.InstancedMesh(rockGeo, rockMat, rockTransforms.length);
+    for (let i = 0; i < rockTransforms.length; i++) {
+      const r = rockTransforms[i];
+      _dummy.position.set(r.x, r.y + r.sy * 0.28, r.z);
+      _dummy.rotation.set((rng() - 0.5) * 0.35, r.rotY, (rng() - 0.5) * 0.35);
+      _dummy.scale.set(r.sx, r.sy, r.sz);
+      _dummy.updateMatrix();
+      rocksMesh.setMatrixAt(i, _dummy.matrix);
+
+      const shade = 0.74 + rng() * 0.36;
+      _tmpColor.setRGB(shade * 0.94, shade * 0.98, shade * 1.05);
+      rocksMesh.setColorAt(i, _tmpColor);
+    }
+    rocksMesh.instanceMatrix.needsUpdate = true;
+    if (rocksMesh.instanceColor) rocksMesh.instanceColor.needsUpdate = true;
+    rocksMesh.computeBoundingSphere();
+    this.scene.add(rocksMesh);
+    this.instancedMeshes.push(rocksMesh);
+
+    // --- 5. Playable Third-Person Protagonist, Afterimage Trail, Camera & Survival Systems ---
+    this.player = new Player(this.materialFactory);
+    this.scene.add(this.player.group);
+    this.scene.add(this.player.afterimageGroup);
+
+    this.emissiveFx = new EmissiveFxBuilder(this.lightRegistry);
+    this.crimsonAbility = this.emissiveFx.createCrimsonAbility(this.scene);
+    this.scene.add(this.crimsonAbility.group);
+    this.slashFx = this.emissiveFx.createSlashTrailFx(this.scene);
+    this.scene.add(this.slashFx.group);
+
+    this.lightRegistry.registerPointLight({
+      id: 'playerCharmLight',
+      position: new THREE.Vector3(0, 2.0, 0),
+      color: 0xffc66e,
+      intensity: 1.55,
+      distance: 10.5,
+      decay: 1.55,
+    });
+    this.lightRegistry.packLights();
+
+    // --- 6. Layer-2 3D Overlapping Character Grass (`I`s with live Player Deflection) & Canopy ---
+    this.grassField = new CharacterGrassField({
+      lightRegistry: this.lightRegistry,
+      foliageAtlas: this.foliageAtlas,
+      grassCount: options.isSoftwareGl ? 1600 : 2400,
+      areaRadius: 25.5,
+      seed: cfg.seed + 733,
+      getHeight: getTerrainHeight,
+      isExcluded: (x: number, z: number): boolean => {
+        if (Math.hypot(x, z) < 2.0) return true;
+        if (Math.abs(x) < 1.25 && z < 1.0 && z > -10.5) return true;
+        return false;
+      },
+    });
+    this.scene.add(this.grassField.mesh);
+
+    this.canopyCloud = new CharacterCanopyCloud({
+      lightRegistry: this.lightRegistry,
+      foliageAtlas: this.foliageAtlas,
+      pads: canopyPads,
+      count: options.isSoftwareGl ? 1100 : 1700,
+      seed: cfg.seed + 811,
+      minHeightY: 2.2,
+      heightSpanY: 4.5,
+      glyphScale: 0.56,
+    });
+    this.scene.add(this.canopyCloud.mesh);
+
+    const spawnY = getTerrainHeight(0, 0);
+    this.playerMovement = new PlayerMovement(
+      { x: 0, y: spawnY, z: 0 },
+      getTerrainHeight,
+      obstacles
+    );
+    this.playerMovement.yaw = Math.PI;
+    this.grassField.setPlayerPosition(0, spawnY, 0);
+
+    const stateMachine = new PlayerStateMachine(options.eventBus);
+    this.thirdPersonCamera = new ThirdPersonCamera(
+      16 / 9,
+      getTerrainHeight,
+      obstacles,
+      options.isSoftwareGl
+    );
+    this.thirdPersonCamera.setOrientation(0, 0.32);
+    this.camera = this.thirdPersonCamera.camera;
+
+    this.survivalManager = new SurvivalManager(options.eventBus);
+    this.playerController = new PlayerController({
+      input: options.input,
+      player: this.player,
+      movement: this.playerMovement,
+      stateMachine,
+      camera: this.thirdPersonCamera,
+      survival: this.survivalManager,
+      eventBus: options.eventBus,
+      groundHeightSampler: getTerrainHeight,
+      slashFx: this.slashFx,
+      zoneResolver: resolveZoneName,
+    });
+
+    this.interactUnsub = options.eventBus.on('player:interact', ({ x, z }) => {
+      this.triggerAbility();
+      if (Math.hypot(x, z) <= cfg.sanctuaryRadius + 2.5) {
+        this.survivalManager.vitals.restoreHunger(12);
+      }
+    });
+
+    // --- 7. Layer-2 Floating Spirit Glyph Particles + Slanted Character Rain & Cyan Spores ---
+    this.glyphParticles = new GlyphParticleSystem({
+      atlas: this.atlas,
+      anchorPosition: new THREE.Vector3(0, spawnY + 0.5, -4.5),
+      robeParticleCount: 110,
+      hatSparkCount: 36,
+      seed: cfg.seed + 909,
+    });
+    this.scene.add(this.glyphParticles.mesh);
+
+    this.atmosphere = new AtmosphericParticlesSystem({
+      foliageAtlas: this.foliageAtlas,
+      rainCount: options.isSoftwareGl ? 180 : 320,
+      rainAreaRadius: 24.0,
+      rainHeight: 16.0,
+      sporeCount: options.isSoftwareGl ? 28 : 54,
+      sporeAnchor: new THREE.Vector3(0, spawnY + 2.4, -6.5),
+      sporeRadius: 8.5,
+      seed: cfg.seed + 1409,
+    });
+    this.scene.add(this.atmosphere.group);
+
+    // --- 8. F1 Debug Overlay Helpers ---
+    this.debugGroup = new THREE.Group();
+    this.debugGroup.visible = false;
+
+    const grid = new THREE.GridHelper(cfg.terrainSize, 32, 0x38bdf8, 0x1e293b);
+    grid.position.y = 0.08;
+    this.debugGroup.add(grid);
+    this.debugDisposables.push(grid);
+
+    const axes = new THREE.AxesHelper(3.0);
+    axes.position.set(0, 0.14, 0);
+    this.debugGroup.add(axes);
+    this.debugDisposables.push(axes);
+
+    this.scene.add(this.debugGroup);
+
+    this.player.syncTransform(
+      this.playerMovement.position,
+      this.playerMovement.yaw,
+      'IDLE',
+      0,
+      0.016,
+      0
+    );
+    this.thirdPersonCamera.update(0.016, this.playerMovement.position);
+    this.setRenderMode('PURE_ASCII');
+  }
+
+  public update(dt: number, elapsedTime: number): void {
+    if (this.disposed) return;
+
+    this.playerController.update(dt, elapsedTime);
+
+    // Live radial deflection of overlapping 3D `I` grass characters around the moving player
+    const pPos = this.playerMovement.position;
+    this.grassField.setPlayerPosition(pPos.x, pPos.y, pPos.z);
+
+    const charmPos = this.player.getLanternLightPosition();
+    const charmFlicker =
+      1.0 +
+      Math.sin(elapsedTime * 5.8) * 0.048 +
+      Math.sin(elapsedTime * 13.4 + 0.7) * 0.024 +
+      Math.sin(elapsedTime * 21.2) * 0.01;
+    this.lightRegistry.updatePointLight('playerCharmLight', charmPos, 1.55 * charmFlicker);
+
+    for (let i = 0; i < this.lanternLights.length; i++) {
+      const l = this.lanternLights[i];
+      const f =
+        1.0 +
+        Math.sin(elapsedTime * 4.9 + l.phase) * 0.062 +
+        Math.sin(elapsedTime * 11.4 + l.phase * 1.6) * 0.032 +
+        Math.sin(elapsedTime * 19.3 + l.phase * 2.1) * 0.014;
+      this.lightRegistry.updatePointLight(l.id, undefined, l.baseIntensity * f);
+    }
+
+    this.emissiveFx.update(dt, elapsedTime);
+    this.lightRegistry.packLights();
+    this.materialFactory.update(dt, elapsedTime);
+    this.grassField.update(dt, elapsedTime);
+    this.canopyCloud.update(dt, elapsedTime);
+    this.glyphParticles.update(dt, elapsedTime);
+    this.atmosphere.update(dt, elapsedTime);
+  }
+
+  public setRenderMode(mode: RenderMode): void {
+    const isDebug = mode === 'RAW_3D' || mode === 'WIREFRAME';
+    const isWire = mode === 'WIREFRAME';
+    const isPureAscii = mode === 'PURE_ASCII' || mode === 'MATRIX';
+    this.debugGroup.visible = isDebug;
+    this.materialFactory.setGlobalRawMode(mode !== 'LEGACY_SURFACE');
+    this.materialFactory.setGlobalWireframe(isWire);
+    this.grassField.setWireframe(isWire);
+    this.canopyCloud.setWireframe(isWire);
+    this.emissiveFx.setWireframe(isWire);
+    this.glyphParticles.setPureAsciiMode(isPureAscii);
+    this.glyphParticles.setWireframe(isWire);
+    this.atmosphere.setWireframe(isWire);
+  }
+
+  public triggerAbility(): void {
+    if (this.disposed) return;
+    const pos = this.playerMovement.position;
+    this.crimsonAbility.trigger({ x: pos.x, y: pos.y, z: pos.z });
+  }
+
+  public setTileDensity(multiplier: number): void {
+    this.materialFactory.setGlobalDensityMultiplier(multiplier);
+  }
+
+  public setAsciiContrastGamma(contrast: number, gamma: number): void {
+    this.materialFactory.setGlobalContrastGamma(contrast, gamma);
+  }
+
+  public setWindIntensity(intensity: number): void {
+    this.materialFactory.setGlobalWindMultiplier(intensity);
+    this.grassField.setWindIntensity(intensity);
+    this.canopyCloud.setWindIntensity(intensity);
+  }
+
+  public setGrassGlyphMode(mode: GrassGlyphMode): void {
+    this.grassField.setGlyphMode(mode);
+  }
+
+  public setGrassOverlapDensity(density: number): void {
+    this.grassField.setOverlapDensity(density);
+  }
+
+  public setFoliageOverlapEnabled(enabled: boolean): void {
+    this.canopyCloud.setVisible(enabled);
+  }
+
+  public setRainIntensity(intensity: number): void {
+    this.atmosphere.setRainIntensity(intensity);
+  }
+
+  public setAuraPreset(preset: AuraPreset): void {
+    this.auraPreset = preset;
+    this.glyphParticles.setAuraPreset(preset);
+    const charmColor = preset === 'GOLDEN_FLAME' ? 0xffc66e : 0x7dd3fc;
+    this.lightRegistry.updatePointLight('playerCharmLight', undefined, undefined, charmColor);
+  }
+
+  public getAuraPreset(): AuraPreset {
+    return this.auraPreset;
+  }
+
+  public setFogDensity(density: number): void {
+    const clamped = Math.max(0.004, Math.min(0.08, density));
+    this.fog.density = clamped;
+    this.lightRegistry.setFog(0x030508, clamped);
+  }
+
+  public resetHeroCamera(): void {
+    this.playerController.resetCameraBehindPlayer();
+  }
+
+  public getFocusPosition(out: THREE.Vector3): THREE.Vector3 {
+    const pos = this.playerController.getPosition();
+    return out.set(pos.x, pos.y, pos.z);
+  }
+
+  public getChunkSize(): number {
+    return CHUNK_SIZE;
+  }
+
+  public resize(width: number, height: number): void {
+    this.thirdPersonCamera.resize(width, height);
+  }
+
+  public dispose(): void {
+    if (this.disposed) return;
+    this.disposed = true;
+
+    this.interactUnsub();
+    this.playerController.dispose();
+    this.player.dispose();
+    this.grassField.dispose();
+    this.canopyCloud.dispose();
+    this.emissiveFx.dispose();
+    this.glyphParticles.dispose();
+    this.atmosphere.dispose();
+
+    for (let i = 0; i < this.instancedMeshes.length; i++) {
+      this.instancedMeshes[i].dispose();
+    }
+    this.instancedMeshes.length = 0;
+
+    for (let i = 0; i < this.debugDisposables.length; i++) {
+      this.debugDisposables[i].dispose();
+    }
+    this.debugDisposables.length = 0;
+
+    for (let i = 0; i < this.geometries.length; i++) {
+      this.geometries[i].dispose();
+    }
+    this.geometries.length = 0;
+
+    this.materialFactory.dispose();
+    this.foliageAtlas.dispose();
+    this.atlas.dispose();
+    this.lightRegistry.dispose();
+    this.scene.clear();
+  }
+}
