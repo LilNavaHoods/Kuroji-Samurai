@@ -61,6 +61,59 @@ export function smoothstep(edge0: number, edge1: number, x: number): number {
   return t * t * (3 - 2 * t);
 }
 
+/**
+ * Zero-allocation C1-continuous monotone cubic Hermite spline evaluator (Minecraft 1.18+ style).
+ * `xs` must be strictly increasing control-point inputs with matching `ys` outputs.
+ */
+export function evaluateSpline(
+  x: number,
+  xs: readonly number[],
+  ys: readonly number[]
+): number {
+  const n = xs.length;
+  if (n === 0) return 0;
+  if (n === 1 || x <= xs[0]) return ys[0];
+  if (x >= xs[n - 1]) return ys[n - 1];
+
+  // Binary / linear scan over small knot tables (zero heap allocations)
+  let i = 0;
+  while (i < n - 2 && x > xs[i + 1]) {
+    i++;
+  }
+
+  const x0 = xs[i];
+  const x1 = xs[i + 1];
+  const y0 = ys[i];
+  const y1 = ys[i + 1];
+  const h = x1 - x0;
+  if (h <= 1e-8) return y0;
+
+  const dCurr = (y1 - y0) / h;
+
+  // Monotone Fritsch-Carlson tangent estimation (prevents overshoot while preserving smooth C1 slopes)
+  let m0 = dCurr;
+  if (i > 0) {
+    const dPrev = (y0 - ys[i - 1]) / Math.max(1e-8, x0 - xs[i - 1]);
+    m0 = dPrev * dCurr <= 0 ? 0 : (2 * dPrev * dCurr) / (dPrev + dCurr);
+  }
+
+  let m1 = dCurr;
+  if (i < n - 2) {
+    const dNext = (ys[i + 2] - y1) / Math.max(1e-8, xs[i + 2] - x1);
+    m1 = dCurr * dNext <= 0 ? 0 : (2 * dCurr * dNext) / (dCurr + dNext);
+  }
+
+  const t = (x - x0) / h;
+  const t2 = t * t;
+  const t3 = t2 * t;
+  const h00 = 2 * t3 - 3 * t2 + 1;
+  const h10 = t3 - 2 * t2 + t;
+  const h01 = -2 * t3 + 3 * t2;
+  const h11 = t3 - t2;
+
+  return h00 * y0 + h10 * h * m0 + h01 * y1 + h11 * h * m1;
+}
+
 function quinticFade(t: number): number {
   return t * t * t * (t * (t * 6 - 15) + 10);
 }

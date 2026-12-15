@@ -379,3 +379,24 @@ test('PlayerStateMachine chains 3-hit combo (ATTACK_1 -> ATTACK_2 -> ATTACK_3), 
   );
 });
 
+test('PlayerMovement setFacingYaw and cursor-aimed attack lunge propel hero along aimYaw', () => {
+  const movement = new PlayerMovement({ x: 0, y: 0, z: 0 }, () => 0);
+  movement.setFacingYaw(Math.PI * 0.5);
+  assert.ok(Math.abs(movement.yaw - Math.PI * 0.5) < 1e-6);
+
+  // Trigger an attack lunge aimed toward -X (-PI/2) while no WASD movement is pressed
+  const res = movement.step(0.016, {
+    forwardAxis: 0,
+    rightAxis: 0,
+    cameraYaw: 0,
+    wantsSprint: false,
+    canSprint: true,
+    wantsJump: false,
+    lungeImpulse: 6.0,
+    aimYaw: -Math.PI * 0.5,
+  });
+  assert.ok(movement.velocity.x < -4.0, `expected negative X lunge velocity, got ${movement.velocity.x}`);
+  assert.ok(Math.abs(movement.velocity.z) < 0.25);
+  assert.ok(res.horizontalSpeed > 4.0);
+});
+

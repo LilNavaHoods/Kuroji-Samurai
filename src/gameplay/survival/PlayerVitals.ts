@@ -109,8 +109,25 @@ export class PlayerVitals {
     return true;
   }
 
+  public takeDamage(amount: number): number {
+    const safeAmount = Math.max(0, Number.isFinite(amount) ? amount : 0);
+    if (safeAmount <= 0) return 0;
+    const prev = this.health;
+    this.health = clampVital(this.health - safeAmount);
+    this.recomputeDanger(this.health <= this.config.cautionThreshold);
+    return prev - this.health;
+  }
+
   public restoreHealth(amount: number): void {
     this.health = clampVital(this.health + Math.max(0, amount));
+    this.recomputeDanger(false);
+  }
+
+  public restoreStamina(amount: number): void {
+    this.stamina = clampVital(this.stamina + Math.max(0, amount));
+    if (this.stamina >= this.config.lowStaminaLockThreshold * 2.2) {
+      this.staminaExhaustedLock = false;
+    }
     this.recomputeDanger(false);
   }
 

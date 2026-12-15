@@ -37,14 +37,15 @@ const PARTICLE_VERT = /* glsl */ `
   attribute vec4 aParams;     // x: radius, y: speed, z: phase, w: heightSpan
   attribute float aSize;
   attribute float aGlyphIdx;
-  attribute float aGroupTag;  // 0.0 = robe spiral, 1.0 = hat sparks
-  attribute float aColorTier; // 0.0 = gold, 1.0 = amber, 2.0 = magenta
+  attribute float aGroupTag;  // 0.0 = coat embers, 1.0 = hat brim flame trail
+  attribute float aColorTier; // 0.0 = #ffe082 gold, 1.0 = #ff8f1f amber, 2.0 = #c83e0b ember
 
   uniform float uTime;
   uniform vec3 uAnchorOffset;
+  uniform vec3 uMoveVelocity;
   uniform vec3 uGoldColor;
   uniform vec3 uAmberColor;
-  uniform vec3 uMagentaColor;
+  uniform vec3 uEmberColor;
 
   varying vec2 vUv;
   varying float vGlyphIdx;
@@ -60,33 +61,38 @@ const PARTICLE_VERT = /* glsl */ `
     float phase = aParams.z;
     float heightSpan = aParams.w;
 
-    float cycle = fract(uTime * speed * 0.21 + phase * 0.1591549);
-    float angle = phase + uTime * speed * (aGroupTag < 0.5 ? 0.82 : 1.18);
+    float cycle = fract(uTime * speed * 0.32 + phase * 0.1591549);
+    float angle = phase + uTime * speed * (aGroupTag < 0.5 ? 0.95 : 1.35);
 
     float radialExpand = aGroupTag < 0.5
-      ? radius * (0.82 + cycle * 0.42)
-      : radius * (0.68 + cycle * 0.58);
+      ? radius * (0.78 + cycle * 0.28)
+      : radius * (0.88 - cycle * 0.18);
+
+    float speedXZ = length(uMoveVelocity.xz);
+    float trailWeight = (0.042 + min(0.055, speedXZ * 0.0055)) * cycle * cycle;
 
     vec3 worldCenter = aOrbitCenter + uAnchorOffset;
-    worldCenter.x += cos(angle) * radialExpand;
-    worldCenter.z += sin(angle) * radialExpand;
-    worldCenter.y += cycle * heightSpan;
+    worldCenter.x += cos(angle) * radialExpand - uMoveVelocity.x * trailWeight;
+    worldCenter.z += sin(angle) * radialExpand - uMoveVelocity.z * trailWeight;
+    worldCenter.y += cycle * heightSpan * (1.0 - min(0.28, speedXZ * 0.025));
 
-    float fadeIn = smoothstep(0.0, 0.22, cycle);
-    float fadeOut = 1.0 - smoothstep(0.62, 1.0, cycle);
-    float env = (fadeIn * fadeIn) * (fadeOut * fadeOut);
-    float shimmer = 0.78 + 0.22 * sin(uTime * 4.2 + phase * 3.1);
+    float fadeIn = smoothstep(0.0, 0.18, cycle);
+    float fadeOut = 1.0 - smoothstep(0.54, 1.0, cycle);
+    float env = fadeIn * (fadeOut * fadeOut);
+    float shimmer = 0.78 + 0.22 * sin(uTime * 6.8 + phase * 3.1);
     vAlpha = env * shimmer;
 
-    vec3 tierCol = aColorTier < 0.5
+    // Color cools smoothly from gold core (#ffe082) -> amber (#ff8f1f) -> ember (#c83e0b) over particle life
+    vec3 baseTier = aColorTier < 0.5
       ? uGoldColor
-      : (aColorTier < 1.5 ? uAmberColor : uMagentaColor);
-    vColor = tierCol;
+      : (aColorTier < 1.5 ? uAmberColor : uEmberColor);
+    vec3 lifeCool = mix(uGoldColor, uEmberColor, smoothstep(0.15, 0.88, cycle));
+    vColor = mix(baseTier, lifeCool, 0.62);
 
     vec3 camRight = vec3(viewMatrix[0][0], viewMatrix[1][0], viewMatrix[2][0]);
     vec3 camUp    = vec3(viewMatrix[0][1], viewMatrix[1][1], viewMatrix[2][1]);
 
-    float dynSize = aSize * (0.76 + 0.34 * sin(cycle * 3.14159));
+    float dynSize = aSize * smoothstep(0.0, 0.14, cycle) * (1.05 - cycle * 0.45);
     vec3 billboardPos = worldCenter
       + camRight * (position.x * dynSize)
       + camUp * (position.y * dynSize);
@@ -130,7 +136,7 @@ const PARTICLE_FRAG = /* glsl */ `
 
 const RAIN_VERT = /* glsl */ `
   attribute vec3 aRainOrigin;
-  attribute vec4 aRainParams; // x: speed, y: phase, z: length, w: glyphIdx
+  attribute vec4 aRainParams; // x: speed, y: phase, z: length, w: widthScale
 
   uniform float uTime;
   uniform float uRainHeight;
@@ -138,14 +144,18 @@ const RAIN_VERT = /* glsl */ `
   uniform float uRainIntensity;
 
   varying vec2 vUv;
-  varying float vGlyphIdx;
   varying float vAlpha;
 
   void main() {
     vUv = uv;
-    vGlyphIdx = aRainParams.w;
 
-    float speedScale = mix(0.75, 1.25, clamp(uRainIntensity * 0.5, 0.0, 1.0));
+    if (uRainIntensity <= 0.005) {
+      vAlpha = 0.0;
+      gl_Position = vec4(2.0, 2.0, 2.0, 1.0);
+      return;
+    }
+
+    float speedScale = mix(1.45, 2.15, clamp(uRainIntensity * 0.5, 0.0, 1.0));
     float fall = fract(aRainParams.y + uTime * aRainParams.x * speedScale);
     float y = uRainHeight * (1.0 - fall);
 
@@ -155,17 +165,24 @@ const RAIN_VERT = /* glsl */ `
       aRainOrigin.z + (uRainHeight - y) * uRainSlant.y
     );
 
-    // Camera-aligned slender slanted rain character streak
+    float camDist = length(cameraPosition - worldCenter);
+    float nearFade = smoothstep(2.4, 5.2, camDist);
+    float farFade = 1.0 - smoothstep(14.0, 24.0, camDist);
+
+    // Ultra-thin 1-1.5px visual width rain fillet aligned to diagonal fall vector
     vec3 camRight = vec3(viewMatrix[0][0], viewMatrix[1][0], viewMatrix[2][0]);
     vec3 streakDir = normalize(vec3(-uRainSlant.x, 1.0, -uRainSlant.y));
+    float thinWorldW = min(0.022, camDist * 0.0020) * aRainParams.w;
+    float streakLen = aRainParams.z * (0.58 + clamp(uRainIntensity, 0.0, 1.5) * 0.22);
 
     vec3 worldPos = worldCenter
-      + camRight * (position.x * 0.115)
-      + streakDir * (position.y * aRainParams.z * 0.58);
+      + camRight * (position.x * thinWorldW)
+      + streakDir * (position.y * streakLen);
 
     float topFade = smoothstep(0.0, 0.14, fall);
-    float botFade = 1.0 - smoothstep(0.86, 1.0, fall);
-    vAlpha = topFade * botFade * clamp(0.28 + uRainIntensity * 0.34, 0.0, 0.85);
+    float botFade = 1.0 - smoothstep(0.84, 1.0, fall);
+    float intensityAlpha = clamp(uRainIntensity / 0.35, 0.0, 1.0) * (0.14 + clamp(uRainIntensity, 0.0, 2.0) * 0.05);
+    vAlpha = min(0.22, topFade * botFade * nearFade * farFade * intensityAlpha);
 
     gl_Position = projectionMatrix * viewMatrix * vec4(worldPos, 1.0);
   }
@@ -174,31 +191,31 @@ const RAIN_VERT = /* glsl */ `
 const RAIN_FRAG = /* glsl */ `
   precision highp float;
 
-  uniform sampler2D uFoliageAtlas;
-  uniform float uAtlasCount;
   uniform sampler2D uSceneDepthTexture;
   uniform vec2 uCompositeResolution;
   uniform float uUseExternalDepth;
 
   varying vec2 vUv;
-  varying float vGlyphIdx;
   varying float vAlpha;
 
   void main() {
+    if (vAlpha < 0.005) discard;
+
     if (uUseExternalDepth > 0.5) {
       vec2 screenUv = gl_FragCoord.xy / max(uCompositeResolution, vec2(1.0));
       float sceneDepth = texture2D(uSceneDepthTexture, screenUv).r;
       if (gl_FragCoord.z > sceneDepth + 0.00025) discard;
     }
 
-    vec2 safeUv = mix(vec2(0.06), vec2(0.94), vUv);
-    float u = (floor(vGlyphIdx) + safeUv.x) / max(uAtlasCount, 1.0);
-    float rawInk = texture2D(uFoliageAtlas, vec2(u, safeUv.y)).r;
-    float glyphMask = smoothstep(0.30, 0.54, rawInk);
-    float alpha = glyphMask * vAlpha;
-    if (alpha < 0.05) discard;
+    // Smooth sub-pixel needle profile across X + tapered raindrop head/tail along Y
+    float xDist = abs(vUv.x - 0.5) * 2.0;
+    float radialNeedle = exp(-xDist * xDist * 5.2);
+    float tailTaper = smoothstep(0.0, 0.22, vUv.y) * (1.0 - smoothstep(0.55, 1.0, vUv.y));
+    float alpha = min(0.22, radialNeedle * tailTaper * vAlpha);
+    if (alpha < 0.01) discard;
 
-    gl_FragColor = vec4(0.56, 0.78, 0.92, alpha);
+    // Cool silver-blue nocturnal rain streak (never blows out to thick white bars)
+    gl_FragColor = vec4(0.46, 0.64, 0.82, alpha);
   }
 `;
 
@@ -225,15 +242,23 @@ const SPORE_VERT = /* glsl */ `
     center.z += sin(ang * 0.85) * aSporeParams.x;
     center.y += sin(uTime * aSporeParams.y * 0.9 + aSporeParams.z) * 0.45 + cycle * 1.4;
 
+    float camDist = length(cameraPosition - center);
+    float nearFade = smoothstep(3.6, 6.8, camDist);
     float fade = smoothstep(0.0, 0.25, cycle) * (1.0 - smoothstep(0.7, 1.0, cycle));
     float pulse = 0.65 + 0.35 * sin(uTime * 2.6 + aSporeParams.z * 2.3);
-    vAlpha = fade * pulse * 0.82;
+    vAlpha = fade * pulse * nearFade * 0.44;
 
+    if (nearFade < 0.02) {
+      gl_Position = vec4(2.0, 2.0, 2.0, 1.0);
+      return;
+    }
+
+    float maxWorldSz = min(aSporeParams.w * 0.72, camDist * 0.01);
     vec3 camRight = vec3(viewMatrix[0][0], viewMatrix[1][0], viewMatrix[2][0]);
     vec3 camUp    = vec3(viewMatrix[0][1], viewMatrix[1][1], viewMatrix[2][1]);
     vec3 worldPos = center
-      + camRight * (position.x * aSporeParams.w * 1.45)
-      + camUp * (position.y * aSporeParams.w * 1.65);
+      + camRight * (position.x * maxWorldSz * 1.15)
+      + camUp * (position.y * maxWorldSz * 1.25);
 
     gl_Position = projectionMatrix * viewMatrix * vec4(worldPos, 1.0);
   }
@@ -262,12 +287,12 @@ const SPORE_FRAG = /* glsl */ `
     vec2 safeUv = mix(vec2(0.06), vec2(0.94), vUv);
     float u = (floor(vGlyphIdx) + safeUv.x) / max(uAtlasCount, 1.0);
     float rawInk = texture2D(uFoliageAtlas, vec2(u, safeUv.y)).r;
-    float glyphMask = smoothstep(0.30, 0.54, rawInk);
+    float glyphMask = smoothstep(0.32, 0.56, rawInk);
     float alpha = glyphMask * vAlpha;
     if (alpha < 0.05) discard;
 
-    // Luminous cyan character spore (*, +, ') with soft HDR lift
-    vec3 col = vec3(0.72, 1.24, 1.32);
+    // Subtle soft moonlit spirit spore specks near the pine tree
+    vec3 col = vec3(0.44, 0.88, 0.96);
     gl_FragColor = vec4(col, alpha);
   }
 `;
@@ -291,14 +316,14 @@ export class GlyphParticleSystem {
     const totalCount = robeCount + sparkCount;
     const rng = createSeededRng(options.seed ?? 9941);
 
-    const preferredGlyphs = ['0', 'o', ',', '~', ';', ':', 'r', '+', '*'];
+    const preferredGlyphs = ['*', '#', '^', '+', '~'];
     const glyphIndices: number[] = [];
     for (const ch of preferredGlyphs) {
       const idx = options.atlas.ramp.indexOf(ch);
       if (idx > 0) glyphIndices.push(idx);
     }
     if (glyphIndices.length === 0) {
-      glyphIndices.push(Math.min(3, Math.max(0, options.atlas.glyphCount - 1)));
+      glyphIndices.push(Math.min(2, Math.max(1, options.atlas.glyphCount - 1)));
     }
 
     this.geometry = new THREE.PlaneGeometry(1, 1);
@@ -321,24 +346,24 @@ export class GlyphParticleSystem {
       let span: number;
 
       if (tierRoll < 0.45) {
-        size = 0.08 + rng() * 0.045;
-        speed = 0.62 + rng() * 0.48;
-        span = 1.45 + rng() * 1.15;
-      } else if (tierRoll < 0.82) {
-        size = 0.145 + rng() * 0.065;
-        speed = 0.4 + rng() * 0.36;
-        span = 1.2 + rng() * 0.95;
-      } else {
-        size = 0.22 + rng() * 0.075;
-        speed = 0.24 + rng() * 0.22;
+        size = 0.09 + rng() * 0.04;
+        speed = 0.72 + rng() * 0.42;
         span = 0.95 + rng() * 0.75;
+      } else if (tierRoll < 0.82) {
+        size = 0.135 + rng() * 0.05;
+        speed = 0.52 + rng() * 0.34;
+        span = 0.78 + rng() * 0.62;
+      } else {
+        size = 0.175 + rng() * 0.055;
+        speed = 0.36 + rng() * 0.24;
+        span = 0.65 + rng() * 0.55;
       }
 
       orbitCenters[i * 3 + 0] = ax;
-      orbitCenters[i * 3 + 1] = ay + 0.1 + rng() * 0.45;
+      orbitCenters[i * 3 + 1] = ay + 0.16 + rng() * 0.58;
       orbitCenters[i * 3 + 2] = az;
 
-      params[i * 4 + 0] = 0.62 + rng() * 0.96;
+      params[i * 4 + 0] = 0.38 + rng() * 0.46;
       params[i * 4 + 1] = speed;
       params[i * 4 + 2] = rng() * Math.PI * 2;
       params[i * 4 + 3] = span;
@@ -348,24 +373,24 @@ export class GlyphParticleSystem {
       groupTags[i] = 0.0;
 
       const cRoll = rng();
-      colorTiers[i] = cRoll < 0.36 ? 0.0 : cRoll < 0.7 ? 1.0 : 2.0;
+      colorTiers[i] = cRoll < 0.38 ? 0.0 : cRoll < 0.76 ? 1.0 : 2.0;
     }
 
     for (let j = 0; j < sparkCount; j++) {
       const i = robeCount + j;
       orbitCenters[i * 3 + 0] = ax;
-      orbitCenters[i * 3 + 1] = ay + 2.74 + rng() * 0.16;
+      orbitCenters[i * 3 + 1] = ay + 2.48 + rng() * 0.14;
       orbitCenters[i * 3 + 2] = az;
 
-      params[i * 4 + 0] = 0.24 + rng() * 0.68;
-      params[i * 4 + 1] = 0.48 + rng() * 0.68;
+      params[i * 4 + 0] = 0.48 + rng() * 0.16;
+      params[i * 4 + 1] = 0.65 + rng() * 0.55;
       params[i * 4 + 2] = rng() * Math.PI * 2;
-      params[i * 4 + 3] = 0.85 + rng() * 1.05;
+      params[i * 4 + 3] = 0.46 + rng() * 0.52;
 
-      sizes[i] = j % 3 === 0 ? 0.08 + rng() * 0.04 : 0.13 + rng() * 0.075;
+      sizes[i] = j % 3 === 0 ? 0.10 + rng() * 0.04 : 0.14 + rng() * 0.055;
       glyphAttr[i] = glyphIndices[Math.floor(rng() * glyphIndices.length)];
       groupTags[i] = 1.0;
-      colorTiers[i] = rng() < 0.62 ? 0.0 : 1.0;
+      colorTiers[i] = rng() < 0.55 ? 0.0 : 1.0;
     }
 
     this.geometry.setAttribute('aOrbitCenter', new THREE.InstancedBufferAttribute(orbitCenters, 3));
@@ -386,14 +411,15 @@ export class GlyphParticleSystem {
       uniforms: {
         uTime: { value: 0 },
         uAnchorOffset: { value: new THREE.Vector3(0, 0, 0) },
+        uMoveVelocity: { value: new THREE.Vector3(0, 0, 0) },
         uGlyphAtlas: { value: options.atlas.surfaceTexture },
         uGlyphCount: { value: options.atlas.glyphCount },
         uSceneDepthTexture: { value: null },
         uCompositeResolution: { value: new THREE.Vector2(1, 1) },
         uUseExternalDepth: { value: 0.0 },
-        uGoldColor: { value: new THREE.Color(1.72, 1.38, 0.68) },
-        uAmberColor: { value: new THREE.Color(1.76, 0.88, 0.30) },
-        uMagentaColor: { value: new THREE.Color(1.78, 0.40, 0.72) },
+        uGoldColor: { value: new THREE.Color(1.24, 0.94, 0.34) },
+        uAmberColor: { value: new THREE.Color(1.16, 0.56, 0.12) },
+        uEmberColor: { value: new THREE.Color(0.92, 0.28, 0.06) },
       },
     });
     this.material.userData.usesSceneDepthOcclusion = true;
@@ -419,6 +445,10 @@ export class GlyphParticleSystem {
     );
   }
 
+  public setMoveVelocity(vx: number, vy: number, vz: number): void {
+    (this.material.uniforms.uMoveVelocity.value as THREE.Vector3).set(vx, vy, vz);
+  }
+
   public setPureAsciiMode(_pure: boolean): void {
     // Layer-2 always draws crisp typographic characters directly with depth occlusion
   }
@@ -426,15 +456,15 @@ export class GlyphParticleSystem {
   public setAuraPreset(preset: AuraPreset): void {
     const gold = this.material.uniforms.uGoldColor.value as THREE.Color;
     const amber = this.material.uniforms.uAmberColor.value as THREE.Color;
-    const magenta = this.material.uniforms.uMagentaColor.value as THREE.Color;
+    const ember = this.material.uniforms.uEmberColor.value as THREE.Color;
     if (preset === 'GOLDEN_FLAME') {
-      gold.setRGB(1.72, 1.38, 0.68);
-      amber.setRGB(1.76, 0.88, 0.30);
-      magenta.setRGB(1.78, 0.40, 0.72);
+      gold.setRGB(1.24, 0.94, 0.34);
+      amber.setRGB(1.16, 0.56, 0.12);
+      ember.setRGB(0.92, 0.28, 0.06);
     } else {
-      gold.setRGB(1.02, 1.78, 2.12);
-      amber.setRGB(0.45, 1.32, 2.04);
-      magenta.setRGB(1.28, 0.64, 1.96);
+      gold.setRGB(0.86, 1.18, 1.32);
+      amber.setRGB(0.38, 0.92, 1.24);
+      ember.setRGB(0.18, 0.54, 1.08);
     }
   }
 
@@ -485,9 +515,6 @@ export class AtmosphericParticlesSystem {
     const sporeRadius = options.sporeRadius ?? 3.6;
     const rng = createSeededRng(options.seed ?? 5219);
 
-    // Rain glyphs from FOLIAGE_GLYPH_CHARS ('I|i/\^*v~+:'') -> '|'(1), ':'(10), '''(11)
-    const rainGlyphPool = [1, 10, 11];
-
     this.rainGeo = new THREE.PlaneGeometry(1, 1);
     const rainOrigins = new Float32Array(rainCount * 3);
     const rainParams = new Float32Array(rainCount * 4);
@@ -499,10 +526,10 @@ export class AtmosphericParticlesSystem {
       rainOrigins[i * 3 + 1] = 0;
       rainOrigins[i * 3 + 2] = Math.sin(angle) * r;
 
-      rainParams[i * 4 + 0] = 0.62 + rng() * 0.48;
+      rainParams[i * 4 + 0] = 0.85 + rng() * 0.65;
       rainParams[i * 4 + 1] = rng();
-      rainParams[i * 4 + 2] = 0.65 + rng() * 0.55;
-      rainParams[i * 4 + 3] = rainGlyphPool[Math.floor(rng() * rainGlyphPool.length)];
+      rainParams[i * 4 + 2] = 0.72 + rng() * 0.68;
+      rainParams[i * 4 + 3] = 0.82 + rng() * 0.36;
     }
 
     this.rainGeo.setAttribute('aRainOrigin', new THREE.InstancedBufferAttribute(rainOrigins, 3));
@@ -514,15 +541,13 @@ export class AtmosphericParticlesSystem {
       transparent: true,
       depthTest: true,
       depthWrite: false,
-      blending: THREE.AdditiveBlending,
+      blending: THREE.NormalBlending,
       toneMapped: false,
       uniforms: {
         uTime: { value: 0 },
         uRainHeight: { value: rainHeight },
-        uRainSlant: { value: new THREE.Vector2(-0.11, 0.05) },
-        uRainIntensity: { value: 1.0 },
-        uFoliageAtlas: { value: this.foliageAtlas.screenTexture },
-        uAtlasCount: { value: FOLIAGE_GLYPH_CHARS.length },
+        uRainSlant: { value: new THREE.Vector2(-0.16, 0.06) },
+        uRainIntensity: { value: 0.25 },
         uSceneDepthTexture: { value: null },
         uCompositeResolution: { value: new THREE.Vector2(1, 1) },
         uUseExternalDepth: { value: 0.0 },
@@ -541,7 +566,7 @@ export class AtmosphericParticlesSystem {
       this.rainMesh.setMatrixAt(i, identity);
     }
     this.rainMesh.instanceMatrix.needsUpdate = true;
-    this.rainMesh.count = Math.round(rainCount * 0.62);
+    this.rainMesh.count = Math.round(rainCount * 0.25);
     this.group.add(this.rainMesh);
 
     // 2. Floating cyan character spores (*, +, ') near the Hero Pine Tree
@@ -602,11 +627,17 @@ export class AtmosphericParticlesSystem {
 
   public setRainIntensity(intensity: number): void {
     const clamped = Math.max(0, Math.min(2.0, intensity));
+    if (clamped <= 0.005) {
+      this.rainMat.uniforms.uRainIntensity.value = 0.0;
+      this.rainMesh.visible = false;
+      this.rainMesh.count = 0;
+      return;
+    }
     this.rainMat.uniforms.uRainIntensity.value = clamped;
-    this.rainMesh.visible = clamped > 0.01;
+    this.rainMesh.visible = true;
     this.rainMesh.count = Math.min(
       this.maxRainCount,
-      Math.max(1, Math.round(this.maxRainCount * Math.min(1.0, clamped * 0.62)))
+      Math.max(1, Math.round(this.maxRainCount * Math.min(1.0, clamped * 0.85)))
     );
   }
 

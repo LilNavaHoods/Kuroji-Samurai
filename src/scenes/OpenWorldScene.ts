@@ -8,9 +8,11 @@ import { InputManager } from '../engine/InputManager';
 import { IGameScene } from '../engine/SceneManager';
 import { ThirdPersonCamera } from '../engine/ThirdPersonCamera';
 import { BirdFlockingSystem } from '../entities/BirdFlockingSystem';
+import { EnemySystem } from '../entities/EnemySystem';
 import { NpcActionKind, NpcDialoguePayload, NpcSystem } from '../entities/NpcSystem';
 import { WildlifeSystem } from '../entities/WildlifeSystem';
 import { WolfPackSystem } from '../entities/WolfPackSystem';
+import type { CombatCallbacks, CombatPlayerContext } from '../combat/CombatSystem';
 import { InteractionSystem } from '../gameplay/InteractionSystem';
 import { Player } from '../gameplay/player/Player';
 import { PlayerController } from '../gameplay/player/PlayerController';
@@ -18,6 +20,7 @@ import { CylinderObstacle, PlayerMovement } from '../gameplay/player/PlayerMovem
 import { PlayerStateMachine } from '../gameplay/player/PlayerStateMachine';
 import { SurvivalManager } from '../gameplay/survival/SurvivalManager';
 import { AsciiMaterialFactory } from '../graphics/AsciiMaterialFactory';
+import { AsciiSpellVfx } from '../graphics/AsciiSpellVfx';
 import { SceneLightRegistry } from '../graphics/AsciiSurfaceMaterial';
 import {
   AuraPreset,
@@ -25,18 +28,23 @@ import {
   EmissiveFxBuilder,
   SlashTrailHandle,
 } from '../graphics/EmissiveFxBuilder';
-import { GlyphAtlasGenerator } from '../graphics/GlyphAtlasGenerator';
+import { GlyphAtlasGenerator, SurfaceAtlasBundle } from '../graphics/GlyphAtlasGenerator';
 import { AtmosphericParticlesSystem } from '../graphics/GlyphParticleSystem';
+import { PlayerFollowGrassCarpet } from '../graphics/OrganicFoliageSystem';
+import { ProceduralTextureLibrary } from '../graphics/ProceduralTextureLibrary';
 import { RenderMode } from '../graphics/Renderer';
-import { GrassGlyphMode } from '../graphics/asciiMath';
+import { GrassGlyphMode, SpellKey } from '../graphics/asciiMath';
 import { BIOME_DEFINITIONS } from '../world/BiomeSystem';
 import {
   ChunkLifecycleEvent,
   OpenWorldChunkManager,
 } from '../world/OpenWorldChunkManager';
 import {
+  DEEP_WATER_MIN_DEPTH,
   OPEN_WORLD_WATER_LEVEL,
+  SHALLOW_WATER_MAX_DEPTH,
   TerrainHeightfield,
+  createTerrainSample,
 } from '../world/TerrainHeightfield';
 import { DEFAULT_WORLD_SEED } from '../world/WorldSeed';
 
@@ -79,6 +87,9 @@ export class OpenWorldScene implements IGameScene {
   private readonly heightfield: TerrainHeightfield;
   private readonly atlas: GlyphAtlasGenerator;
   private readonly foliageAtlas: GlyphAtlasGenerator;
+  private readonly spellAtlas: GlyphAtlasGenerator;
+  private readonly surfaceBundle: SurfaceAtlasBundle;
+  private readonly pbrTextures: ProceduralTextureLibrary;
   private readonly lightRegistry: SceneLightRegistry;
   private readonly materialFactory: AsciiMaterialFactory;
   private readonly chunkManager: OpenWorldChunkManager;
@@ -86,6 +97,7 @@ export class OpenWorldScene implements IGameScene {
   private readonly wildlifeSystem: WildlifeSystem;
   private readonly birdFlockingSystem: BirdFlockingSystem;
   private readonly wolfPackSystem: WolfPackSystem;
+  private readonly enemySystem: EnemySystem;
   private readonly interactionSystem: InteractionSystem;
 
   private readonly audioEngine?: ProceduralAudioEngine;
@@ -100,6 +112,8 @@ export class OpenWorldScene implements IGameScene {
   private readonly emissiveFx: EmissiveFxBuilder;
   private readonly crimsonAbility: CrimsonAbilityHandle;
   private readonly slashFx: SlashTrailHandle;
+  private readonly spellVfx: AsciiSpellVfx;
+  private readonly grassCarpet: PlayerFollowGrassCarpet;
   private readonly atmosphere: AtmosphericParticlesSystem;
 
   private readonly fog: THREE.FogExp2;
@@ -118,13 +132,30 @@ export class OpenWorldScene implements IGameScene {
 
   private readonly unsubscribers: Array<() => void> = [];
   private readonly onWindowKeyDown: (event: KeyboardEvent) => void;
+  private readonly bladePosScratch = new THREE.Vector3();
+  private readonly terrainSampleScratch = createTerrainSample();
+  private readonly footstepSampleScratch = createTerrainSample();
+  private readonly grassSampleScratch = createTerrainSample();
+  private readonly combatPlayerScratch: CombatPlayerContext = {
+    x: 0,
+    y: 0,
+    z: 0,
+    vx: 0,
+    vz: 0,
+    yaw: 0,
+    isDashing: false,
+    radius: 0.55,
+  };
+  private readonly combatCallbacks: CombatCallbacks;
   private auraPreset: AuraPreset = 'GOLDEN_FLAME';
   private activeDialogue: NpcDialoguePayload | null = null;
   private lastPromptKey = '';
   private currentWindSpeed = 1.0;
-  private currentRainIntensity = 1.0;
+  private currentRainIntensity = 0.25;
   private abilityStimulusTimer = 0;
   private waterCheckTimer = 0;
+  private wadeSplashCooldown = 0;
+  private lastElapsedTime = 0;
   private cachedNearestWater: { dist: number; x: number; z: number } | null = null;
   private wasWolfStalking = false;
   private disposed = false;
@@ -170,6 +201,9 @@ export class OpenWorldScene implements IGameScene {
       : Math.min(4, options.webglRenderer.capabilities.getMaxAnisotropy());
     this.atlas = new GlyphAtlasGenerator({ maxAnisotropy: maxAniso });
     this.foliageAtlas = GlyphAtlasGenerator.createFoliageGlyphAtlas(maxAniso);
+    this.spellAtlas = GlyphAtlasGenerator.createSpellGlyphAtlas(maxAniso);
+    this.surfaceBundle = GlyphAtlasGenerator.createSurfaceAtlasBundle(maxAniso);
+    this.pbrTextures = new ProceduralTextureLibrary({ maxAnisotropy: maxAniso, size: 512 });
 
     this.lightRegistry = new SceneLightRegistry();
     this.lightRegistry.setDirectionalLight(new THREE.Vector3(-22, 34, -18), 0xb8d8f8, 1.88);
@@ -202,8 +236,16 @@ export class OpenWorldScene implements IGameScene {
       id: 'owPlayerCharm',
       position: new THREE.Vector3(0, 2.0, 2.0),
       color: 0xffc66e,
-      intensity: 1.55,
-      distance: 10.5,
+      intensity: 0.95,
+      distance: 9.5,
+      decay: 1.6,
+    });
+    this.lightRegistry.registerPointLight({
+      id: 'owBladeFlame',
+      position: new THREE.Vector3(0.4, 1.6, 2.2),
+      color: 0xff8e36,
+      intensity: 0.0,
+      distance: 9.5,
       decay: 1.55,
     });
     this.lightRegistry.packLights();
@@ -211,23 +253,132 @@ export class OpenWorldScene implements IGameScene {
     this.materialFactory = new AsciiMaterialFactory(this.atlas, this.lightRegistry);
 
     // 3. Entity, Wildlife & Unified Interaction Systems
-    this.npcSystem = new NpcSystem(this.heightfield);
+    this.npcSystem = new NpcSystem(this.heightfield, {
+      atlas: this.surfaceBundle.heroAtlas,
+      lightRegistry: this.lightRegistry,
+      pbrTextures: this.pbrTextures,
+    });
     this.scene.add(this.npcSystem.group);
 
-    this.wildlifeSystem = new WildlifeSystem(this.heightfield, (cue) => {
-      this.interactionSfx?.playWildlifeSpatialCue(cue.species, cue.x, cue.y, cue.z);
+    this.wildlifeSystem = new WildlifeSystem(this.heightfield, {
+      atlas: this.surfaceBundle.heroAtlas,
+      lightRegistry: this.lightRegistry,
+      pbrTextures: this.pbrTextures,
+      onSoundCue: (cue) => {
+        this.interactionSfx?.playWildlifeSpatialCue(cue.species, cue.x, cue.y, cue.z);
+      },
     });
     this.scene.add(this.wildlifeSystem.group);
 
-    this.birdFlockingSystem = new BirdFlockingSystem(this.heightfield, (cue) => {
-      this.interactionSfx?.playWildlifeSpatialCue(cue.kind, cue.x, cue.y, cue.z);
+    this.birdFlockingSystem = new BirdFlockingSystem(this.heightfield, {
+      atlas: this.surfaceBundle.heroAtlas,
+      lightRegistry: this.lightRegistry,
+      pbrTextures: this.pbrTextures,
+      onSoundCue: (cue) => {
+        this.interactionSfx?.playWildlifeSpatialCue(cue.kind, cue.x, cue.y, cue.z);
+      },
     });
     this.scene.add(this.birdFlockingSystem.group);
 
-    this.wolfPackSystem = new WolfPackSystem(this.heightfield, (cue) => {
-      this.interactionSfx?.playWildlifeSpatialCue(cue.kind, cue.x, cue.y, cue.z);
+    this.wolfPackSystem = new WolfPackSystem(this.heightfield, {
+      atlas: this.surfaceBundle.heroAtlas,
+      lightRegistry: this.lightRegistry,
+      pbrTextures: this.pbrTextures,
+      onSoundCue: (cue) => {
+        this.interactionSfx?.playWildlifeSpatialCue(cue.kind, cue.x, cue.y, cue.z);
+      },
     });
     this.scene.add(this.wolfPackSystem.group);
+
+    this.enemySystem = new EnemySystem({
+      atlas: this.surfaceBundle.heroAtlas,
+      spellAtlas: this.spellAtlas,
+      lightRegistry: this.lightRegistry,
+      pbrTextures: this.pbrTextures,
+      groundHeightSampler: (x, z) => this.heightfield.getHeight(x, z),
+      eventBus: this.eventBus,
+      maxActiveEnemies: 10,
+    });
+    this.scene.add(this.enemySystem.group);
+
+    this.combatCallbacks = {
+      onEnemyHit: (ev) => {
+        this.interactionSfx?.playBladeHitImpact(ev.heavy);
+        const palette =
+          ev.sourceType === 'spirit_pillars'
+            ? 'cyan'
+            : ev.sourceType === 'rune_nova'
+              ? 'violet'
+              : 'flame';
+        this.spellVfx.spawnDirectionalSparks(
+          ev.x,
+          ev.y,
+          ev.z,
+          this.movement.yaw,
+          ev.heavy ? 12 : 7,
+          palette
+        );
+      },
+      onEnemyKilled: () => {
+        this.interactionSfx?.playEnemyDissolveSfx();
+        this.thirdPersonCamera.addShake(0.16, 0.22);
+      },
+      onEnemyAttackExecute: (enemy) => {
+        if (enemy.archetype === 'iron_juggernaut') {
+          this.interactionSfx?.playJuggernautSlamSfx();
+          this.thirdPersonCamera.addShake(0.14, 0.2);
+        } else if (enemy.archetype === 'void_channeler') {
+          this.interactionSfx?.playChannelerCastSfx();
+        } else {
+          this.interactionSfx?.playSwordSlash(2);
+        }
+      },
+      onPlayerHit: (ev) => {
+        if (ev.perfectDodge) {
+          this.survival.rewardPerfectDodge(24);
+          this.interactionSfx?.playPerfectDodgeSfx();
+          this.eventBus.emit('interaction:feedback', {
+            message: 'ESQUIVA PERFEITA · +24 STAMINA',
+          });
+          this.eventBus.emit('combat:playerDamaged', {
+            amount: 0,
+            source: ev.source,
+            remainingHealth: this.survival.vitals.getHealth(),
+            maxHealth: 100,
+            perfectDodge: true,
+            x: ev.x,
+            y: ev.y,
+            z: ev.z,
+          });
+          return;
+        }
+        const dealt = this.survival.applyDamage(ev.damage);
+        if (dealt <= 0) return;
+        this.interactionSfx?.playPlayerHurtSfx();
+        this.thirdPersonCamera.addShake(0.16, 0.24);
+        const remaining = this.survival.vitals.getHealth();
+        this.eventBus.emit('combat:playerDamaged', {
+          amount: dealt,
+          source: ev.source,
+          remainingHealth: remaining,
+          maxHealth: 100,
+          perfectDodge: false,
+          x: ev.x,
+          y: ev.y,
+          z: ev.z,
+        });
+        if (remaining <= 0) {
+          this.survival.vitals.restoreHealth(100);
+          this.survival.vitals.setStamina(100);
+          this.eventBus.emit('interaction:feedback', {
+            message: 'Sopro do Santuário — Vida restaurada!',
+          });
+        }
+      },
+      onHitstopTriggered: (_duration, shakeIntensity) => {
+        this.thirdPersonCamera.addShake(shakeIntensity, 0.16);
+      },
+    };
 
     this.interactionSystem = new InteractionSystem(3.2);
 
@@ -236,28 +387,54 @@ export class OpenWorldScene implements IGameScene {
       heightfield: this.heightfield,
       lightRegistry: this.lightRegistry,
       foliageAtlas: this.foliageAtlas,
+      surfaceBundle: this.surfaceBundle,
+      pbrTextures: this.pbrTextures,
+      maxAnisotropy: maxAniso,
       activeRadius: 1,
       onChunkLoaded: (ev) => this.handleChunkLoaded(ev),
       onChunkUnloaded: (key) => this.handleChunkUnloaded(key),
     });
     this.scene.add(this.chunkManager.group);
 
-    // Spawn player at (0, groundY, 2.0) overlooking the starter estate at (11.5, -13.5)
-    const spawnX = 0;
-    const spawnZ = 2.0;
-    const spawnY = this.heightfield.getHeight(spawnX, spawnZ);
+    // Spawn player on guaranteed dry firm ground overlooking the starter estate & connecting trail
+    const safeSpawn = this.heightfield.getSafeSpawnPoint();
+    const spawnX = safeSpawn.x;
+    const spawnZ = safeSpawn.z;
+    const spawnY = safeSpawn.y;
     this.chunkManager.warmInitialChunks(spawnX, spawnZ);
 
     // 5. Playable Character, Dynamic Terrain Movement, Survival & 3rd-Person Camera
-    this.player = new Player(this.materialFactory);
+    this.player = new Player(this.materialFactory, {
+      lightRegistry: this.lightRegistry,
+      heroAtlas: this.surfaceBundle.heroAtlas,
+      dashAtlas: this.surfaceBundle.dashAtlas,
+      flameAtlas: this.surfaceBundle.flameAtlas,
+      pbrTextures: this.pbrTextures,
+    });
     this.scene.add(this.player.group);
     this.scene.add(this.player.afterimageGroup);
 
     this.emissiveFx = new EmissiveFxBuilder(this.lightRegistry);
     this.crimsonAbility = this.emissiveFx.createCrimsonAbility(this.scene);
     this.scene.add(this.crimsonAbility.group);
-    this.slashFx = this.emissiveFx.createSlashTrailFx(this.scene);
+    this.slashFx = this.emissiveFx.createSlashTrailFx(this.scene, this.spellAtlas);
     this.scene.add(this.slashFx.group);
+
+    this.spellVfx = new AsciiSpellVfx({
+      scene: this.scene,
+      lightRegistry: this.lightRegistry,
+      spellAtlas: this.spellAtlas,
+      isSoftwareGl: options.isSoftwareGl,
+      groundHeightSampler: (x, z) => this.heightfield.getHeight(x, z),
+      onNovaDetonate: () => {
+        this.thirdPersonCamera.addShake(0.28, 0.36);
+        this.eventBus.emit('vfx:chromaticPulse', { strength: 0.015, duration: 0.34 });
+      },
+      onPillarImpact: () => {
+        this.thirdPersonCamera.addShake(0.08, 0.11);
+      },
+    });
+    this.scene.add(this.spellVfx.group);
 
     this.movement = new PlayerMovement(
       { x: spawnX, y: spawnY, z: spawnZ },
@@ -269,7 +446,11 @@ export class OpenWorldScene implements IGameScene {
           this.chunkManager.collectNearbyObstacles(x, z, this.nearbyObstaclesScratch),
         infiniteWorld: true,
         maxClimbSlope: 1.05,
-        minWalkableHeight: OPEN_WORLD_WATER_LEVEL - 0.35,
+        waterLevel: OPEN_WORLD_WATER_LEVEL,
+        maxShallowWaterDepth: SHALLOW_WATER_MAX_DEPTH,
+        maxWadeableWaterDepth: DEEP_WATER_MIN_DEPTH,
+        shallowWaterSpeedScale: 0.85,
+        minWalkableHeight: OPEN_WORLD_WATER_LEVEL - DEEP_WATER_MIN_DEPTH,
       }
     );
     // Face north-northeast toward the starter estate & hills
@@ -281,7 +462,7 @@ export class OpenWorldScene implements IGameScene {
       (x, z) => this.heightfield.getHeight(x, z),
       [],
       options.isSoftwareGl,
-      { distance: 8.6, maxDistance: 15.0 },
+      { distance: 6.2, minDistance: 3.4, maxDistance: 14.5 },
       {
         obstaclesProvider: (x, z) =>
           this.chunkManager.collectNearbyObstacles(x, z, this.cameraObstaclesScratch),
@@ -302,6 +483,7 @@ export class OpenWorldScene implements IGameScene {
       eventBus: this.eventBus,
       groundHeightSampler: (x, z) => this.heightfield.getHeight(x, z),
       slashFx: this.slashFx,
+      spellVfx: this.spellVfx,
       zoneResolver: (x, z) => {
         const prop = this.chunkManager.getActivePropertyAt(x, z);
         if (prop) return prop.name.toUpperCase();
@@ -315,10 +497,33 @@ export class OpenWorldScene implements IGameScene {
           propertyName: prop ? prop.name : null,
           propertyType: prop ? prop.type : null,
           minimapAscii: this.chunkManager.renderDynamicMinimap(x, z, yaw),
-          minimapLegend: 'S templo · H vila · ~ água',
+          minimapLegend: 'P pagode · V vila · T torre · B ponte · ~ água',
         };
       },
     });
+
+    // 5b. 1-DC Toroidal Player-Follow Ultra-Dark Grass Carpet (eliminates bare open-ground dot grids)
+    this.grassCarpet = new PlayerFollowGrassCarpet({
+      lightRegistry: this.lightRegistry,
+      foliageAtlas: this.foliageAtlas,
+      gridSide: options.isSoftwareGl ? 32 : 40,
+      cellSpacing: 0.54,
+      seed: this.heightfield.seed + 2311,
+      baseColorHex: 0x030607,
+      tipColorHex: 0x101c1f,
+      getHeight: (x, z) => this.heightfield.getHeight(x, z),
+      isExcluded: (x, z) => {
+        const s = this.heightfield.sampleTerrainInto(x, z, this.grassSampleScratch);
+        return (
+          s.waterDepth > -0.08 ||
+          s.surfaceType === 'stone' ||
+          s.roadWeight > 0.35 ||
+          s.slope > 0.62
+        );
+      },
+    });
+    this.grassCarpet.setPlayerPosition(spawnX, spawnY, spawnZ);
+    this.scene.add(this.grassCarpet.mesh);
 
     // 6. Subtle Slanted Character Rain & Spores following the player
     this.atmosphere = new AtmosphericParticlesSystem({
@@ -331,26 +536,56 @@ export class OpenWorldScene implements IGameScene {
       sporeRadius: 10.0,
       seed: this.heightfield.seed + 1409,
     });
+    this.atmosphere.setRainIntensity(0.25);
     this.scene.add(this.atmosphere.group);
 
-    // 7. Wire Unified `[F]` Interactions, Dialogue Actions, Combat SFX & `[E]` Crimson Ability
+    // 7. Wire Unified `[F]` Interactions, Dialogue Actions, Combat SFX & Monumental `[Q]/[E]/[R]` Spells
     this.unsubscribers.push(
-      this.eventBus.on('player:interact', () => {
-        this.triggerAbility();
+      this.eventBus.on('combat:spellCast', (payload) => {
+        if (payload.type === 'flame_curtain') {
+          this.interactionSfx?.playFlameCurtainSfx();
+          this.thirdPersonCamera.triggerSpellZoom(1.2, 0.12);
+          this.abilityStimulusTimer = Math.max(this.abilityStimulusTimer, 1.8);
+        } else if (payload.type === 'spirit_pillars') {
+          this.interactionSfx?.playSpiritPillarsSfx();
+          this.thirdPersonCamera.triggerSpellZoom(1.38, 0.12);
+          this.abilityStimulusTimer = Math.max(this.abilityStimulusTimer, 2.0);
+        } else if (payload.type === 'rune_nova') {
+          this.interactionSfx?.playRuneNovaSfx();
+          this.thirdPersonCamera.triggerSpellZoom(1.45, 0.12);
+          this.abilityStimulusTimer = Math.max(this.abilityStimulusTimer, 2.2);
+        }
+        this.enemySystem.handlePlayerSpellCast(payload, this.combatCallbacks);
       }),
       this.eventBus.on('player:action', () => {
         this.handleContextInteract();
       }),
-      this.eventBus.on('player:footstep', ({ x, z, isRunning }) => {
-        const surface = this.heightfield.sampleTerrain(x, z).surfaceType;
-        this.interactionSfx?.playFootstep(surface, isRunning);
-        if (surface === 'grass') {
+      this.eventBus.on('player:footstep', ({ x, y, z, isRunning }) => {
+        const sample = this.heightfield.sampleTerrainInto(x, z, this.footstepSampleScratch);
+        const inShallowOrWater = sample.waterDepth > 0.02 || y <= OPEN_WORLD_WATER_LEVEL + 0.14;
+        const stepSurface = inShallowOrWater ? 'water' : sample.surfaceType;
+        this.interactionSfx?.playFootstep(stepSurface, isRunning);
+        if (stepSurface === 'grass') {
           this.interactionSfx?.playGrassRustle(isRunning ? 0.95 : 0.55);
         }
+        if (inShallowOrWater) {
+          this.chunkManager.triggerWaterRipple(
+            x,
+            z,
+            this.lastElapsedTime,
+            isRunning ? 1.28 : 0.85,
+            0.05
+          );
+          this.wadeSplashCooldown = isRunning ? 0.24 : 0.36;
+        }
       }),
-      this.eventBus.on('player:landed', ({ x, z, impactSpeed }) => {
-        const surface = this.heightfield.sampleTerrain(x, z).surfaceType;
-        this.interactionSfx?.playLanding(surface, impactSpeed);
+      this.eventBus.on('player:landed', ({ x, y, z, impactSpeed }) => {
+        const sample = this.heightfield.sampleTerrainInto(x, z, this.footstepSampleScratch);
+        const inWater = sample.waterDepth > 0.02 || y <= OPEN_WORLD_WATER_LEVEL + 0.2;
+        this.interactionSfx?.playLanding(inWater ? 'water' : sample.surfaceType, impactSpeed);
+        if (inWater) {
+          this.chunkManager.triggerWaterRipple(x, z, this.lastElapsedTime, 1.48, 0.03);
+        }
       }),
       this.eventBus.on('player:attack', ({ step }) => {
         this.interactionSfx?.playSwordSlash(step);
@@ -398,14 +633,28 @@ export class OpenWorldScene implements IGameScene {
     );
     this.thirdPersonCamera.update(0.016, this.movement.position);
     this.updateDynamicLanterns(spawnX, spawnZ, 0);
-    this.setRenderMode('PURE_ASCII');
+    this.setRenderMode('SURFACE_ASCII_3D');
   }
 
   private handleChunkLoaded(ev: ChunkLifecycleEvent): void {
     this.npcSystem.onChunkLoaded(ev.key, ev.chunkX, ev.chunkZ, ev.property);
-    this.wildlifeSystem.onChunkLoaded(ev.key, ev.chunkX, ev.chunkZ, ev.biome);
+    this.wildlifeSystem.onChunkLoaded(
+      ev.key,
+      ev.chunkX,
+      ev.chunkZ,
+      ev.biome,
+      ev.property?.archetype ?? null
+    );
     this.birdFlockingSystem.onChunkLoaded(ev.key, ev.chunkX, ev.chunkZ, ev.biome);
     this.wolfPackSystem.onChunkLoaded(ev.key, ev.chunkX, ev.chunkZ, ev.biome);
+    this.enemySystem.onChunkLoaded(
+      ev.key,
+      ev.chunkX,
+      ev.chunkZ,
+      ev.biome,
+      ev.property?.archetype ?? null,
+      ev.property ? { x: ev.property.centerX, z: ev.property.centerZ } : undefined
+    );
 
     // Register chunk NPCs into InteractionSystem
     const allNpcs = this.npcSystem.getAllNpcs();
@@ -506,6 +755,7 @@ export class OpenWorldScene implements IGameScene {
     this.wildlifeSystem.onChunkUnloaded(chunkKey);
     this.birdFlockingSystem.onChunkUnloaded(chunkKey);
     this.wolfPackSystem.onChunkUnloaded(chunkKey);
+    this.enemySystem.onChunkUnloaded(chunkKey);
   }
 
   private closeDialogue(): void {
@@ -608,27 +858,73 @@ export class OpenWorldScene implements IGameScene {
 
   public setRenderMode(mode: RenderMode): void {
     const isWire = mode === 'WIREFRAME';
-    this.materialFactory.setGlobalRawMode(mode !== 'LEGACY_SURFACE');
+    const rawSurface = mode !== 'SURFACE_ASCII_3D' && mode !== 'LEGACY_SURFACE';
+    this.lightRegistry.setGlobalRawMode(rawSurface);
+    this.lightRegistry.setGlobalWireframe(isWire);
+    this.materialFactory.setGlobalRawMode(rawSurface);
     this.materialFactory.setGlobalWireframe(isWire);
     this.chunkManager.setWireframe(isWire);
     this.npcSystem.setWireframe(isWire);
     this.wildlifeSystem.setWireframe(isWire);
     this.birdFlockingSystem.setWireframe(isWire);
     this.wolfPackSystem.setWireframe(isWire);
+    this.enemySystem.setWireframe(isWire);
     this.emissiveFx.setWireframe(isWire);
+    this.spellVfx.setWireframe(isWire);
+    this.grassCarpet.setWireframe(isWire);
     this.atmosphere.setWireframe(isWire);
   }
 
+  public setTileDensity(multiplier: number): void {
+    this.lightRegistry.setGlobalDensityMultiplier(multiplier);
+    this.materialFactory.setGlobalDensityMultiplier(multiplier);
+  }
+
   public setAsciiContrastGamma(contrast: number, gamma: number): void {
+    this.lightRegistry.setGlobalContrastGamma(contrast, gamma);
     this.materialFactory.setGlobalContrastGamma(contrast, gamma);
+  }
+
+  public toggleHeroHat(): boolean {
+    return this.player.toggleHat();
+  }
+
+  public isHeroHatVisible(): boolean {
+    return this.player.isHatVisible();
+  }
+
+  public setCrimsonArmorGlow(glow: number): void {
+    this.lightRegistry.setGlobalCrimsonArmorGlow(glow);
+  }
+
+  public setIndigoArmorGlow(glow: number): void {
+    this.lightRegistry.setGlobalIndigoArmorGlow(glow);
+  }
+
+  public setPlayerModelMode(mode: 'procedural' | 'glb') {
+    return this.player.setModelMode(mode);
+  }
+
+  public uploadPlayerGlb(file: File) {
+    return this.player.loadCustomGlbFile(file);
+  }
+
+  public getPlayerModelMode() {
+    return this.player.getModelMode();
+  }
+
+  public getPlayerGlbStatus() {
+    return this.player.getGlbStatus();
   }
 
   public setGrassGlyphMode(mode: GrassGlyphMode): void {
     this.chunkManager.setGrassGlyphMode(mode);
+    this.grassCarpet.setGlyphMode(mode);
   }
 
   public setGrassOverlapDensity(density: number): void {
     this.chunkManager.setGrassOverlapDensity(density);
+    this.grassCarpet.setOverlapDensity(density);
   }
 
   public setFoliageOverlapEnabled(enabled: boolean): void {
@@ -639,11 +935,20 @@ export class OpenWorldScene implements IGameScene {
     this.currentWindSpeed = intensity;
     this.materialFactory.setGlobalWindMultiplier(intensity);
     this.chunkManager.setWindIntensity(intensity);
+    this.grassCarpet.setWindIntensity(intensity);
   }
 
   public setRainIntensity(intensity: number): void {
     this.currentRainIntensity = intensity;
     this.atmosphere.setRainIntensity(intensity);
+  }
+
+  public setSceneryBrightness(brightness: number): void {
+    this.lightRegistry.setGlobalSceneryBrightness(brightness);
+  }
+
+  public setCoatFoldContrast(contrast: number): void {
+    this.lightRegistry.setGlobalFoldContrast(contrast);
   }
 
   public setFogDensity(density: number): void {
@@ -652,12 +957,31 @@ export class OpenWorldScene implements IGameScene {
     this.lightRegistry.setFog(0x030508, clamped);
   }
 
+  public castSpell(key: SpellKey): boolean {
+    if (this.disposed) return false;
+    return this.controller.triggerSpell(key);
+  }
+
+  public spawnEnemyWave(): number {
+    if (this.disposed) return 0;
+    const p = this.controller.getPosition();
+    const spawned = this.enemySystem.spawnTestWave(p.x, p.z, this.movement.yaw);
+    this.interactionSfx?.playChannelerCastSfx();
+    this.thirdPersonCamera.addShake(0.1, 0.16);
+    this.eventBus.emit('interaction:feedback', {
+      message: `Onda Tática invocada (${spawned.length} inimigos)`,
+    });
+    return spawned.length;
+  }
+
   public triggerAbility(): void {
     if (this.disposed) return;
-    const p = this.controller.getPosition();
-    this.crimsonAbility.trigger({ x: p.x, y: p.y, z: p.z });
-    this.abilityStimulusTimer = 1.8;
-    this.interactionSfx?.playAbilityPulse();
+    if (!this.controller.triggerSpell('spiritPillars', true)) {
+      const p = this.controller.getPosition();
+      this.spellVfx.castSpiritPillars({ x: p.x, y: p.y, z: p.z });
+      this.abilityStimulusTimer = 2.0;
+      this.interactionSfx?.playSpiritPillarsSfx();
+    }
   }
 
   public resetHeroCamera(): void {
@@ -702,23 +1026,84 @@ export class OpenWorldScene implements IGameScene {
 
     const charmPos = this.player.getLanternLightPosition();
     const charmFlicker = 1.0 + Math.sin(elapsedTime * 5.8) * 0.045;
-    this.lightRegistry.updatePointLight('owPlayerCharm', charmPos, 1.55 * charmFlicker);
-    this.lightRegistry.packLights();
+    this.lightRegistry.updatePointLight('owPlayerCharm', charmPos, 0.95 * charmFlicker);
+
+    const bladeIgnite = this.player.getWeaponCombatIntensity();
+    this.player.getBladeLightPosition(this.bladePosScratch);
+    const bladeFlicker = 1.0 + Math.sin(elapsedTime * 11.2) * 0.08;
+    this.lightRegistry.updatePointLight(
+      'owBladeFlame',
+      this.bladePosScratch,
+      bladeIgnite > 0.02 ? 1.85 * bladeIgnite * bladeFlicker : 0
+    );
   }
 
   public update(dt: number, elapsedTime: number): void {
     if (this.disposed) return;
 
-    this.controller.update(dt, elapsedTime);
+    this.lastElapsedTime = elapsedTime;
+
+    const prevPos = this.controller.getPosition();
+    this.combatPlayerScratch.x = prevPos.x;
+    this.combatPlayerScratch.y = prevPos.y;
+    this.combatPlayerScratch.z = prevPos.z;
+    this.combatPlayerScratch.vx = this.movement.velocity.x;
+    this.combatPlayerScratch.vz = this.movement.velocity.z;
+    this.combatPlayerScratch.yaw = this.movement.yaw;
+    this.combatPlayerScratch.isDashing = this.movement.isDashing();
+    const combatStep = this.enemySystem.update(
+      dt,
+      elapsedTime,
+      this.camera,
+      this.combatPlayerScratch,
+      this.combatCallbacks
+    );
+    const simDt = combatStep.simDt;
+
+    if (simDt > 0) {
+      this.controller.update(simDt, elapsedTime);
+    } else {
+      // Keep camera shake ticking cleanly even during 0.04s hitstop freeze
+      this.thirdPersonCamera.update(dt, this.movement.position);
+    }
     const pos = this.controller.getPosition();
-    const terrainSample = this.heightfield.sampleTerrain(pos.x, pos.z);
+    const terrainSample = this.heightfield.sampleTerrainInto(pos.x, pos.z, this.terrainSampleScratch);
 
     // Keep moonlight shadow frustum centered on the moving player
     this.moonLight.position.set(pos.x - 22, pos.y + 34, pos.z - 18);
     this.moonLight.target.position.set(pos.x, pos.y, pos.z);
     this.moonLight.target.updateMatrixWorld();
 
+    const horizSpeedNow = Math.hypot(this.movement.velocity.x, this.movement.velocity.z);
+    this.chunkManager.setPlayerWaterState(
+      pos.x,
+      pos.y,
+      pos.z,
+      this.movement.yaw,
+      horizSpeedNow,
+      this.player.getWeaponCombatIntensity()
+    );
     this.chunkManager.update(dt, elapsedTime, pos.x, pos.y, pos.z);
+    this.grassCarpet.setPlayerPosition(pos.x, pos.y, pos.z);
+    this.grassCarpet.update(dt, elapsedTime);
+    this.wadeSplashCooldown = Math.max(0, this.wadeSplashCooldown - dt);
+    if ((terrainSample.waterDepth > 0.02 || pos.y <= OPEN_WORLD_WATER_LEVEL + 0.12) && this.movement.grounded) {
+      const spd = Math.hypot(this.movement.velocity.x, this.movement.velocity.z);
+      if (spd > 0.35) {
+        const isFast = spd > 5.8;
+        this.chunkManager.triggerWaterRipple(
+          pos.x,
+          pos.z,
+          elapsedTime,
+          isFast ? 1.18 : 0.78,
+          isFast ? 0.12 : 0.18
+        );
+        if (this.wadeSplashCooldown <= 0) {
+          this.interactionSfx?.playFootstep('water', isFast);
+          this.wadeSplashCooldown = isFast ? 0.26 : 0.42;
+        }
+      }
+    }
     this.updateDynamicLanterns(pos.x, pos.z, elapsedTime);
 
     // Update Procedural NPCs & sync their live patrolling positions in InteractionSystem (zero-alloc)
@@ -801,6 +1186,8 @@ export class OpenWorldScene implements IGameScene {
     }
 
     this.emissiveFx.update(dt, elapsedTime);
+    this.spellVfx.update(dt, elapsedTime);
+    this.lightRegistry.update(dt, elapsedTime);
     this.materialFactory.update(dt, elapsedTime);
 
     this.atmosphere.group.position.set(pos.x, pos.y, pos.z);
@@ -813,6 +1200,12 @@ export class OpenWorldScene implements IGameScene {
       document.body.dataset.playerZ = pos.z.toFixed(1);
       document.body.dataset.loadedChunks = String(this.chunkManager.getLoadedChunkCount());
       document.body.dataset.biome = terrainSample.biome;
+      const activeProp = this.chunkManager.getActivePropertyAt(pos.x, pos.z);
+      document.body.dataset.nearbyStructure = activeProp
+        ? `${activeProp.archetype}:${activeProp.name}`
+        : 'wilderness';
+      document.body.dataset.waterDepth = terrainSample.waterDepth.toFixed(2);
+      document.body.dataset.isShallowWater = terrainSample.isShallowWater ? 'true' : 'false';
       document.body.dataset.npcCount = String(allNpcs.length);
       document.body.dataset.wildlifeCount = String(
         this.wildlifeSystem.getActiveCount() +
@@ -833,6 +1226,18 @@ export class OpenWorldScene implements IGameScene {
       document.body.dataset.dashReady = this.controller.isDashReady() ? 'true' : 'false';
       document.body.dataset.cameraFov = this.thirdPersonCamera.getFov().toFixed(1);
       document.body.dataset.cameraDist = this.thirdPersonCamera.getActiveDistance().toFixed(2);
+      document.body.dataset.weaponIgnite = this.player.getWeaponCombatIntensity().toFixed(2);
+      document.body.dataset.activeSpell = this.spellVfx.getActiveSpellType() ?? 'none';
+      const cds = this.controller.getSpellCooldowns();
+      document.body.dataset.spellQReady = cds.flameCurtain.ready ? 'true' : 'false';
+      document.body.dataset.spellEReady = cds.spiritPillars.ready ? 'true' : 'false';
+      document.body.dataset.spellRReady = cds.runeNova.ready ? 'true' : 'false';
+      document.body.dataset.enemyCount = String(combatStep.activeEnemies);
+      document.body.dataset.enemiesDefeated = String(combatStep.defeatedEnemies);
+      document.body.dataset.activeTelegraphs = String(combatStep.activeTelegraphs);
+      document.body.dataset.lastDamageDealt = String(this.enemySystem.combat.getLastDamageDealt());
+      document.body.dataset.playerHealth = String(Math.round(this.survival.vitals.getHealth()));
+      document.body.dataset.combatHitstop = combatStep.hitstopActive ? 'true' : 'false';
     }
   }
 
@@ -854,12 +1259,18 @@ export class OpenWorldScene implements IGameScene {
     this.wildlifeSystem.dispose();
     this.birdFlockingSystem.dispose();
     this.wolfPackSystem.dispose();
+    this.enemySystem.dispose();
     this.controller.dispose();
     this.player.dispose();
     this.chunkManager.dispose();
+    this.grassCarpet.dispose();
+    this.spellVfx.dispose();
     this.emissiveFx.dispose();
     this.atmosphere.dispose();
     this.materialFactory.dispose();
+    this.pbrTextures.dispose();
+    this.surfaceBundle.dispose();
+    this.spellAtlas.dispose();
     this.foliageAtlas.dispose();
     this.atlas.dispose();
     this.lightRegistry.dispose();

@@ -7,6 +7,7 @@ import {
   VitalsSnapshot,
 } from '../core/EventBus';
 import type { NpcDialoguePayload } from '../entities/NpcSystem';
+import type { SpellKey, SpellType } from '../graphics/asciiMath';
 
 const MICRO_GRID_CELLS = 20;
 const MINIMAP_W = 11;
@@ -22,8 +23,23 @@ interface MicroGridBarHandles {
   lastLit: number;
 }
 
+interface SpellSlotHandles {
+  button: HTMLButtonElement;
+  glyphEl: HTMLSpanElement;
+  statusEl: HTMLSpanElement;
+  fillEl: HTMLSpanElement;
+  readyBorderClass: string;
+  activeBorderClass: string;
+  readyAccentClass: string;
+  fillClass: string;
+  lastStatus: string;
+  lastPct: number;
+  lastMode: 'ready' | 'cooldown' | 'active';
+}
+
 export interface SurvivalHudActions {
   onSwitchToTestScene?: () => void;
+  onCastSpell?: (key: SpellKey) => void;
 }
 
 const COMPASS_LABELS = ['N', 'NE', 'E', 'SE', 'S', 'SW', 'W', 'NW'] as const;
@@ -117,8 +133,13 @@ export class SurvivalHUD {
   private readonly energyBar: MicroGridBarHandles;
   private readonly dashCells: HTMLSpanElement[] = [];
   private readonly dashStatusEl: HTMLSpanElement;
+  private readonly combatStatsEl: HTMLDivElement;
   private lastDashLit = -1;
   private lastDashLabel = '';
+  private lastCombatStatsText = '';
+
+  private readonly slashSlot: SpellSlotHandles;
+  private readonly spellSlots: Record<SpellKey, SpellSlotHandles>;
 
   private readonly locationEl: HTMLSpanElement;
   private readonly biomeEl: HTMLSpanElement;
@@ -270,6 +291,14 @@ export class SurvivalHUD {
     dashRow.append(dashHead, dashGrid);
     vitalsCard.append(dashRow);
 
+    // Compact tactical enemy & defeat counter row
+    this.combatStatsEl = document.createElement('div');
+    this.combatStatsEl.className =
+      'flex items-center justify-between text-[10px] tracking-[0.1em] pt-1 border-t border-[#142536] text-[#94A3B8] tabular-nums';
+    this.combatStatsEl.textContent = 'INIMIGOS 0 · ABATES 0';
+    this.combatStatsEl.setAttribute('data-testid', 'hud-combat-stats');
+    vitalsCard.append(this.combatStatsEl);
+
     // Top-Right: Discreet Tactical ASCII Compass, Minimap & Location Status
     const statusCard = document.createElement('section');
     statusCard.className =
@@ -410,7 +439,143 @@ export class SurvivalHUD {
       'hidden px-3 py-1.5 bg-[#050C14]/94 border border-[#F59E0B]/80 text-[11px] tracking-[0.08em] text-[#FDE68A]';
     this.interactionPromptEl.setAttribute('data-testid', 'interaction-prompt');
 
-    centerOverlay.append(this.interactionToastEl, this.dialogueCardEl, this.interactionPromptEl);
+    // --- Minimalist 4-Slot Tactical ASCII Ability Bar ([LMB] Corte, [Q] Chamas, [E] Pilares, [R] Selo) ---
+    const abilityBar = document.createElement('div');
+    abilityBar.className =
+      'pointer-events-auto flex items-stretch gap-1.5 px-2 py-1.5 bg-[#040A11]/92 border border-[#192D40]';
+    abilityBar.setAttribute('role', 'toolbar');
+    abilityBar.setAttribute('aria-label', 'Barra de Habilidades ASCII');
+    abilityBar.setAttribute('data-testid', 'ability-bar');
+
+    const makeSpellSlot = (config: {
+      keycap: string;
+      glyph: string;
+      label: string;
+      testId: string;
+      readyBorderClass: string;
+      activeBorderClass: string;
+      readyAccentClass: string;
+      fillClass: string;
+      onClick?: () => void;
+    }): SpellSlotHandles => {
+      const btn = document.createElement('button');
+      btn.type = 'button';
+      btn.className = `relative overflow-hidden w-[92px] px-2 py-1 text-left bg-[#07111C]/95 border ${config.readyBorderClass} transition-colors cursor-pointer flex flex-col gap-0.5`;
+      btn.setAttribute('data-testid', config.testId);
+      btn.setAttribute('aria-label', `${config.label} [${config.keycap}]`);
+      if (config.onClick) {
+        btn.addEventListener('click', () => {
+          btn.blur();
+          config.onClick?.();
+        });
+      }
+
+      const head = document.createElement('div');
+      head.className = 'flex items-center justify-between gap-1 text-[9px] leading-none';
+
+      const keyBadge = document.createElement('span');
+      keyBadge.className =
+        'px-1 py-[1px] bg-[#0B1926] border border-[#223B52] text-[#CBD5E1] font-semibold tracking-wider';
+      keyBadge.textContent = config.keycap;
+
+      const glyphEl = document.createElement('span');
+      glyphEl.className = `text-[11px] font-bold tracking-[0.08em] ${config.readyAccentClass}`;
+      glyphEl.textContent = config.glyph;
+
+      head.append(keyBadge, glyphEl);
+
+      const foot = document.createElement('div');
+      foot.className = 'flex items-center justify-between gap-1 text-[9px] leading-tight pt-0.5';
+
+      const nameEl = document.createElement('span');
+      nameEl.className = 'text-[#A8C1D6] tracking-[0.08em] font-medium';
+      nameEl.textContent = config.label;
+
+      const statusEl = document.createElement('span');
+      statusEl.className = `${config.readyAccentClass} tabular-nums font-semibold`;
+      statusEl.textContent = 'PRONTO';
+
+      foot.append(nameEl, statusEl);
+
+      const track = document.createElement('div');
+      track.className = 'w-full h-[3px] bg-[#10202F] mt-0.5 overflow-hidden';
+
+      const fillEl = document.createElement('span');
+      fillEl.className = `block h-full ${config.fillClass} transition-[width] duration-75`;
+      fillEl.style.width = '100%';
+      track.append(fillEl);
+
+      btn.append(head, foot, track);
+      abilityBar.append(btn);
+
+      return {
+        button: btn,
+        glyphEl,
+        statusEl,
+        fillEl,
+        readyBorderClass: config.readyBorderClass,
+        activeBorderClass: config.activeBorderClass,
+        readyAccentClass: config.readyAccentClass,
+        fillClass: config.fillClass,
+        lastStatus: 'PRONTO',
+        lastPct: 100,
+        lastMode: 'ready',
+      };
+    };
+
+    this.slashSlot = makeSpellSlot({
+      keycap: 'LMB',
+      glyph: '///',
+      label: 'CORTE',
+      testId: 'ability-slot-slash',
+      readyBorderClass: 'border-[#5C341A] hover:border-[#F59E0B]',
+      activeBorderClass: 'border-[#FDE047] bg-[#1D1206]/95',
+      readyAccentClass: 'text-[#FBBF24]',
+      fillClass: 'bg-[#F59E0B]',
+    });
+
+    this.spellSlots = {
+      flameCurtain: makeSpellSlot({
+        keycap: 'Q',
+        glyph: '|#%',
+        label: 'CHAMAS',
+        testId: 'ability-slot-q',
+        readyBorderClass: 'border-[#6E2D16] hover:border-[#FB923C]',
+        activeBorderClass: 'border-[#FDE047] bg-[#240E06]/95',
+        readyAccentClass: 'text-[#FB923C]',
+        fillClass: 'bg-[#F97316]',
+        onClick: () => actions.onCastSpell?.('flameCurtain'),
+      }),
+      spiritPillars: makeSpellSlot({
+        keycap: 'E',
+        glyph: '[|]',
+        label: 'PILARES',
+        testId: 'ability-slot-e',
+        readyBorderClass: 'border-[#164E63] hover:border-[#38BDF8]',
+        activeBorderClass: 'border-[#67E8F9] bg-[#071D2B]/95',
+        readyAccentClass: 'text-[#38BDF8]',
+        fillClass: 'bg-[#38BDF8]',
+        onClick: () => actions.onCastSpell?.('spiritPillars'),
+      }),
+      runeNova: makeSpellSlot({
+        keycap: 'R',
+        glyph: '(@)',
+        label: 'SELO',
+        testId: 'ability-slot-r',
+        readyBorderClass: 'border-[#4C1D95] hover:border-[#C084FC]',
+        activeBorderClass: 'border-[#E9D5FF] bg-[#190B2E]/95',
+        readyAccentClass: 'text-[#C084FC]',
+        fillClass: 'bg-[#A855F7]',
+        onClick: () => actions.onCastSpell?.('runeNova'),
+      }),
+    };
+
+    centerOverlay.append(
+      this.interactionToastEl,
+      this.dialogueCardEl,
+      this.interactionPromptEl,
+      abilityBar
+    );
 
     // --- Bottom Row: Minimal Keybind Bar & Scene Switch ---
     const bottomRow = document.createElement('div');
@@ -420,9 +585,9 @@ export class SurvivalHUD {
 
     const controlsHint = document.createElement('div');
     controlsHint.className =
-      'ml-12 bg-[#050C14]/88 border border-[#192B3D] px-2.5 py-1.5 text-[10px] tracking-wide text-[#7E98B0]';
+      'ml-12 bg-[#050C14]/88 border border-[#192B3D] px-2.5 py-1 text-[10px] tracking-wide text-[#7E98B0]';
     controlsHint.textContent =
-      'WASD Mover · SHIFT Correr · CTRL/RMB Dash · LMB/J Atacar · ESPAÇO Pular · F Interagir · E Habilidade · V Áudio · M Matrix';
+      'WASD Mover · CTRL/RMB Dash · LMB/J Corte · Q Chamas · E Pilares · R Selo · K Onda · F Interagir · Z/C Câmera';
 
     const rightSlot = document.createElement('div');
     rightSlot.className = 'pointer-events-auto flex items-center gap-2';
@@ -430,7 +595,7 @@ export class SurvivalHUD {
       const switchBtn = document.createElement('button');
       switchBtn.type = 'button';
       switchBtn.className =
-        'px-2.5 py-1.5 text-[11px] tracking-wide text-[#B8D0E4] bg-[#050C14]/90 border border-[#1E3347] hover:border-[#4FD1E8] hover:text-white transition-colors cursor-pointer whitespace-nowrap';
+        'px-2.5 py-1 text-[11px] tracking-wide text-[#B8D0E4] bg-[#050C14]/90 border border-[#1E3347] hover:border-[#4FD1E8] hover:text-white transition-colors cursor-pointer whitespace-nowrap';
       switchBtn.textContent = 'Cena Teste';
       switchBtn.addEventListener('click', () => {
         switchBtn.blur();
@@ -455,7 +620,19 @@ export class SurvivalHUD {
       eventBus.on('location:changed', (payload) => this.applyLocation(payload)),
       eventBus.on('interaction:promptChanged', ({ prompt }) => this.applyInteractionPrompt(prompt)),
       eventBus.on('dialogue:changed', ({ dialogue }) => this.applyDialogue(dialogue)),
-      eventBus.on('interaction:feedback', ({ message }) => this.showToast(message))
+      eventBus.on('interaction:feedback', ({ message }) => this.showToast(message)),
+      eventBus.on('combat:statsChanged', (stats) => {
+        if (this.disposed) return;
+        const txt = `INIMIGOS ${stats.activeEnemies} · ABATES ${stats.defeatedEnemies}`;
+        if (txt !== this.lastCombatStatsText) {
+          this.lastCombatStatsText = txt;
+          this.combatStatsEl.textContent = txt;
+          this.combatStatsEl.className =
+            stats.activeEnemies > 0
+              ? 'flex items-center justify-between text-[10px] tracking-[0.1em] pt-1 border-t border-[#3B1822] text-[#FDA4AF] font-semibold tabular-nums'
+              : 'flex items-center justify-between text-[10px] tracking-[0.1em] pt-1 border-t border-[#142536] text-[#94A3B8] tabular-nums';
+        }
+      })
     );
   }
 
@@ -533,6 +710,71 @@ export class SurvivalHUD {
       this.dashStatusEl.className = snap.dashReady
         ? 'font-medium text-[#6BE2BE]'
         : 'font-medium text-[#38BDF8]';
+    }
+
+    // Update [LMB] Combo Sword Slash Slot
+    const comboStep = snap.comboStep;
+    const slashStatus = comboStep > 0 ? `${comboStep}/3` : 'PRONTO';
+    const slashMode: 'ready' | 'active' = comboStep > 0 ? 'active' : 'ready';
+    const slashPct = comboStep > 0 ? Math.round((comboStep / 3) * 100) : 100;
+    this.updateSpellSlot(this.slashSlot, slashStatus, slashPct, slashMode);
+
+    // Update [Q], [E], [R] Monumental Spell Slots
+    if (snap.spells) {
+      const active: SpellType | null = snap.activeSpell ?? null;
+      const entries: Array<[SpellKey, SpellType]> = [
+        ['flameCurtain', 'flame_curtain'],
+        ['spiritPillars', 'spirit_pillars'],
+        ['runeNova', 'rune_nova'],
+      ];
+      for (let i = 0; i < entries.length; i++) {
+        const [spellKey, spellType] = entries[i];
+        const cd = snap.spells[spellKey];
+        const isActive = active === spellType;
+        const pct = cd.ready
+          ? 100
+          : Math.max(0, Math.min(100, Math.round((1 - cd.remaining / Math.max(0.01, cd.duration)) * 100)));
+        const status = cd.ready ? 'PRONTO' : `${cd.remaining.toFixed(1)}s`;
+        const mode: 'ready' | 'cooldown' | 'active' = isActive
+          ? 'active'
+          : cd.ready
+            ? 'ready'
+            : 'cooldown';
+        this.updateSpellSlot(this.spellSlots[spellKey], status, pct, mode);
+      }
+    }
+  }
+
+  private updateSpellSlot(
+    slot: SpellSlotHandles,
+    status: string,
+    pct: number,
+    mode: 'ready' | 'cooldown' | 'active'
+  ): void {
+    if (status !== slot.lastStatus) {
+      slot.lastStatus = status;
+      slot.statusEl.textContent = status;
+    }
+    if (pct !== slot.lastPct) {
+      slot.lastPct = pct;
+      slot.fillEl.style.width = `${pct}%`;
+    }
+    if (mode !== slot.lastMode) {
+      slot.lastMode = mode;
+      const borderAndBg =
+        mode === 'active'
+          ? slot.activeBorderClass
+          : mode === 'ready'
+            ? `bg-[#07111C]/95 ${slot.readyBorderClass}`
+            : 'bg-[#050B12]/90 border-[#1A2B3C] opacity-80';
+      slot.button.className = `relative overflow-hidden w-[92px] px-2 py-1 text-left border ${borderAndBg} transition-colors cursor-pointer flex flex-col gap-0.5`;
+      slot.statusEl.className =
+        mode === 'cooldown'
+          ? 'text-[#7F9AB2] tabular-nums font-medium'
+          : `${slot.readyAccentClass} tabular-nums font-semibold`;
+      slot.fillEl.className = `block h-full ${
+        mode === 'cooldown' ? 'bg-[#3B556E]' : slot.fillClass
+      } transition-[width] duration-75`;
     }
   }
 

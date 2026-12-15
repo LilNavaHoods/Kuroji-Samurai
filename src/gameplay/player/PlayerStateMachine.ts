@@ -78,6 +78,38 @@ export function evaluatePlayerState(input: PlayerStateInput): PlayerMovementStat
   return 'WALKING';
 }
 
+export const WEAPON_COMBAT_HOLD_SECONDS = 2.5;
+
+export interface WeaponCombatStanceState {
+  timer: number;
+  ignite: number;
+}
+
+/**
+ * Pure deterministic stepper for katana combat stance ignition & 2.5s auto-sheathe decay.
+ * - Idle/walk/run without recent combat stays at `ignite = 0` (sheathed & dim).
+ * - Attacking or channeling immediately refreshes `timer = holdDuration` and rapidly ignites to `1.0`.
+ * - After `holdDuration` seconds without combat, `ignite` decays smoothly back to `0.0`.
+ */
+export function stepWeaponCombatStance(
+  currentTimer: number,
+  currentIgnite: number,
+  isCombatActive: boolean,
+  dt: number,
+  holdDuration = WEAPON_COMBAT_HOLD_SECONDS
+): WeaponCombatStanceState {
+  const safeDt = Math.max(0, Math.min(dt, 0.1));
+  const safeHold = Math.max(0.1, holdDuration);
+  let nextTimer = isCombatActive ? safeHold : Math.max(0, currentTimer - safeDt);
+  const targetIgnite = isCombatActive || nextTimer > 0 ? 1.0 : 0.0;
+  const rate = targetIgnite > currentIgnite ? 14.0 : 3.2;
+  let nextIgnite = currentIgnite + (targetIgnite - currentIgnite) * (1 - Math.exp(-rate * safeDt));
+  if (nextIgnite < 0.004 && targetIgnite === 0) nextIgnite = 0;
+  if (nextIgnite > 0.996 && targetIgnite === 1) nextIgnite = 1;
+  if (nextTimer < 1e-4) nextTimer = 0;
+  return { timer: nextTimer, ignite: nextIgnite };
+}
+
 /**
  * Canonical lowercase identifier map for telemetry & animation debugging.
  */

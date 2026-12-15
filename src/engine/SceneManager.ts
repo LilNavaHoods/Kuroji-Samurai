@@ -3,7 +3,8 @@ import { EventBus, KurojiEventMap } from '../core/EventBus';
 import { SceneId } from '../core/GameConfig';
 import { AuraPreset } from '../graphics/EmissiveFxBuilder';
 import { RenderMode } from '../graphics/Renderer';
-import { GrassGlyphMode } from '../graphics/asciiMath';
+import { GrassGlyphMode, SpellKey } from '../graphics/asciiMath';
+import type { PlayerModelMode, SkinnedGlbStatus } from '../gameplay/player/SkinnedAsciiCharacter';
 
 /**
  * Common lifecycle contract implemented by every playable or inspection scene in Kuroji.
@@ -25,13 +26,25 @@ export interface IGameScene {
   setGrassOverlapDensity?: (density: number) => void;
   setFoliageOverlapEnabled?: (enabled: boolean) => void;
   setRainIntensity?: (intensity: number) => void;
+  setSceneryBrightness?: (brightness: number) => void;
+  setCoatFoldContrast?: (contrast: number) => void;
+  setCrimsonArmorGlow?: (glow: number) => void;
+  setIndigoArmorGlow?: (glow: number) => void;
+  setPlayerModelMode?: (mode: PlayerModelMode) => Promise<Readonly<SkinnedGlbStatus>>;
+  uploadPlayerGlb?: (file: File) => Promise<Readonly<SkinnedGlbStatus>>;
+  getPlayerModelMode?: () => PlayerModelMode;
+  getPlayerGlbStatus?: () => Readonly<SkinnedGlbStatus>;
   setAuraPreset?: (preset: AuraPreset) => void;
   getAuraPreset?: () => AuraPreset;
   setFogDensity?: (density: number) => void;
   resetHeroCamera?: () => void;
   getFocusPosition?: (out: THREE.Vector3) => THREE.Vector3;
   triggerAbility?: () => void;
+  castSpell?: (key: SpellKey) => boolean;
+  spawnEnemyWave?: () => number;
   getZoomCellScale?: () => number;
+  toggleHeroHat?: () => boolean;
+  isHeroHatVisible?: () => boolean;
 }
 
 export type SceneFactory = () => IGameScene;

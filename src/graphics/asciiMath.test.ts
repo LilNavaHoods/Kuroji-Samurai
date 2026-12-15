@@ -8,17 +8,26 @@ import {
   SEMANTIC_ASCII_ROWS,
   SEMANTIC_ATLAS_COLS,
   SEMANTIC_ATLAS_ROWS,
+  SURFACE_DASH_RAMP,
+  SURFACE_FLAME_RAMP,
+  SURFACE_HERO_RAMP,
+  SURFACE_STONE_RAMP,
+  SURFACE_WATER_RAMP,
+  WaterRippleSlot,
   applyHighlightSoftKnee,
   calibrateLuminance,
   classifyEdgeDirectionIndex,
+  computeAimYawFromPoints,
   computeAsciiGridDimensions,
   computeGlitchPulseEnvelope,
   computeLuminance,
   computePointLightAttenuation,
+  evaluateWaterRippleAmplitude,
   getCharsetSemanticRows,
   mapLuminanceToChar,
   mapLuminanceToGlyphBand,
   mapLuminanceToGlyphIndex,
+  pushWaterRipple,
   worldToChunkCoords,
 } from './asciiMath';
 
@@ -140,4 +149,48 @@ test('computeGlitchPulseEnvelope rises quickly and decays smoothly over 0.35s', 
   const tail = computeGlitchPulseEnvelope(0.28, 0.35);
   assert.ok(peak > 0.7 && peak <= 1);
   assert.ok(tail > 0 && tail < peak);
+});
+
+test('SURFACE_* glyph ramps expose space-prefixed character palettes for hero, stone, water, dash, flame', () => {
+  assert.equal(SURFACE_HERO_RAMP[0], ' ');
+  assert.ok(SURFACE_HERO_RAMP.includes('@') && SURFACE_HERO_RAMP.includes('H'));
+  assert.equal(SURFACE_STONE_RAMP[0], ' ');
+  assert.ok(SURFACE_STONE_RAMP.includes('c') && SURFACE_STONE_RAMP.includes('0'));
+  assert.equal(SURFACE_WATER_RAMP[0], ' ');
+  assert.ok(SURFACE_WATER_RAMP.includes('#') && SURFACE_WATER_RAMP.includes('G'));
+  assert.equal(SURFACE_DASH_RAMP, ' ZSMN');
+  assert.equal(SURFACE_FLAME_RAMP[0], ' ');
+  assert.ok(SURFACE_FLAME_RAMP.includes('*') && SURFACE_FLAME_RAMP.includes('#'));
+});
+
+test('computeAimYawFromPoints aligns yaw with target XZ vector and rejects zero-length deltas', () => {
+  assert.equal(computeAimYawFromPoints(2, 3, 2, 3), null);
+  assert.ok(Math.abs((computeAimYawFromPoints(0, 0, 0, 5) ?? 99) - 0) < 1e-6);
+  assert.ok(Math.abs((computeAimYawFromPoints(0, 0, 5, 0) ?? 99) - Math.PI * 0.5) < 1e-6);
+  assert.ok(Math.abs((computeAimYawFromPoints(0, 0, -5, 0) ?? 99) + Math.PI * 0.5) < 1e-6);
+});
+
+test('pushWaterRipple wraps ring indices and evaluateWaterRippleAmplitude tracks expanding ring crest', () => {
+  const ring: WaterRippleSlot[] = Array.from({ length: 4 }, () => ({
+    x: 0,
+    z: 0,
+    startTime: -100,
+    strength: 0,
+  }));
+  let nextIdx = 0;
+  for (let i = 0; i < 6; i++) {
+    nextIdx = pushWaterRipple(ring, nextIdx, i, 0, i * 0.2, 1.0);
+  }
+  assert.equal(nextIdx, 2);
+  assert.equal(ring[0].x, 4);
+  assert.equal(ring[1].x, 5);
+
+  const single: WaterRippleSlot[] = [{ x: 0, z: 0, startTime: 1.0, strength: 1.0 }];
+  // At elapsedTime = 1.4, wave radius = 0.4 * 2.75 + 0.14 = 1.24
+  const atCrest = evaluateWaterRippleAmplitude(1.24, 0, 1.4, single);
+  const farAway = evaluateWaterRippleAmplitude(6.0, 0, 1.4, single);
+  const expired = evaluateWaterRippleAmplitude(1.24, 0, 3.0, single);
+  assert.ok(atCrest > 0.5, `expected strong crest amplitude, got ${atCrest}`);
+  assert.ok(farAway < 0.05, `expected near-zero far amplitude, got ${farAway}`);
+  assert.equal(expired, 0);
 });

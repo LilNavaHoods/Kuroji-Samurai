@@ -11,7 +11,8 @@ import { CylinderObstacle, PlayerMovement } from '../gameplay/player/PlayerMovem
 import { PlayerStateMachine } from '../gameplay/player/PlayerStateMachine';
 import { SurvivalManager } from '../gameplay/survival/SurvivalManager';
 import { AsciiMaterialFactory } from '../graphics/AsciiMaterialFactory';
-import { SceneLightRegistry } from '../graphics/AsciiSurfaceMaterial';
+import { AsciiSpellVfx } from '../graphics/AsciiSpellVfx';
+import { AsciiSurfaceMaterial, SceneLightRegistry } from '../graphics/AsciiSurfaceMaterial';
 import {
   AuraPreset,
   CrimsonAbilityHandle,
@@ -20,16 +21,18 @@ import {
   mergeNormalizedGeometries,
   SlashTrailHandle,
 } from '../graphics/EmissiveFxBuilder';
-import { GlyphAtlasGenerator } from '../graphics/GlyphAtlasGenerator';
+import { GlyphAtlasGenerator, SurfaceAtlasBundle } from '../graphics/GlyphAtlasGenerator';
 import { AtmosphericParticlesSystem, GlyphParticleSystem } from '../graphics/GlyphParticleSystem';
 import {
   CanopyPadSpec,
   CharacterCanopyCloud,
   CharacterGrassField,
+  PlayerFollowGrassCarpet,
 } from '../graphics/OrganicFoliageSystem';
+import { ProceduralTextureLibrary } from '../graphics/ProceduralTextureLibrary';
 import { RenderMode } from '../graphics/Renderer';
 import { CHUNK_SIZE } from '../graphics/TestSceneBuilder';
-import { GrassGlyphMode } from '../graphics/asciiMath';
+import { GrassGlyphMode, SpellKey } from '../graphics/asciiMath';
 
 function createSeededRng(seed: number): () => number {
   let s = seed >>> 0;
@@ -81,6 +84,9 @@ export class SurvivalForestScene implements IGameScene {
 
   private readonly atlas: GlyphAtlasGenerator;
   private readonly foliageAtlas: GlyphAtlasGenerator;
+  private readonly spellAtlas: GlyphAtlasGenerator;
+  private readonly surfaceBundle: SurfaceAtlasBundle;
+  private readonly pbrTextures: ProceduralTextureLibrary;
   private readonly lightRegistry: SceneLightRegistry;
   private readonly materialFactory: AsciiMaterialFactory;
   private readonly thirdPersonCamera: ThirdPersonCamera;
@@ -88,16 +94,19 @@ export class SurvivalForestScene implements IGameScene {
   private readonly playerMovement: PlayerMovement;
   private readonly playerController: PlayerController;
   private readonly grassField: CharacterGrassField;
+  private readonly grassCarpet: PlayerFollowGrassCarpet;
   private readonly canopyCloud: CharacterCanopyCloud;
   private readonly glyphParticles: GlyphParticleSystem;
   private readonly atmosphere: AtmosphericParticlesSystem;
   private readonly emissiveFx: EmissiveFxBuilder;
   private readonly crimsonAbility: CrimsonAbilityHandle;
   private readonly slashFx: SlashTrailHandle;
+  private readonly spellVfx: AsciiSpellVfx;
   private readonly debugGroup: THREE.Group;
   private readonly fog: THREE.FogExp2;
 
   private readonly geometries: THREE.BufferGeometry[] = [];
+  private readonly surfaceMaterials: AsciiSurfaceMaterial[] = [];
   private readonly instancedMeshes: THREE.InstancedMesh[] = [];
   private readonly debugDisposables: Array<{ dispose: () => void }> = [];
   private readonly lanternLights: Array<{
@@ -105,6 +114,7 @@ export class SurvivalForestScene implements IGameScene {
     baseIntensity: number;
     phase: number;
   }> = [];
+  private readonly bladePosScratch = new THREE.Vector3();
   private readonly interactUnsub: () => void;
 
   private auraPreset: AuraPreset = 'GOLDEN_FLAME';
@@ -130,6 +140,9 @@ export class SurvivalForestScene implements IGameScene {
     const maxAnisotropy = Math.min(8, options.webglRenderer.capabilities.getMaxAnisotropy());
     this.atlas = new GlyphAtlasGenerator({ maxAnisotropy });
     this.foliageAtlas = GlyphAtlasGenerator.createFoliageGlyphAtlas(maxAnisotropy);
+    this.spellAtlas = GlyphAtlasGenerator.createSpellGlyphAtlas(maxAnisotropy);
+    this.surfaceBundle = GlyphAtlasGenerator.createSurfaceAtlasBundle(maxAnisotropy);
+    this.pbrTextures = new ProceduralTextureLibrary({ maxAnisotropy, size: 512 });
     this.lightRegistry = new SceneLightRegistry();
     this.lightRegistry.setDirectionalLight(new THREE.Vector3(-14, 24, 11), 0x9ec5e8, 1.24);
     this.lightRegistry.setHemisphereLight(0x284e6c, 0x090c10, 0.58);
@@ -140,6 +153,10 @@ export class SurvivalForestScene implements IGameScene {
     const trackGeo = <T extends THREE.BufferGeometry>(geo: T): T => {
       this.geometries.push(geo);
       return geo;
+    };
+    const trackSurfaceMat = (mat: AsciiSurfaceMaterial): AsciiSurfaceMaterial => {
+      this.surfaceMaterials.push(mat);
+      return mat;
     };
 
     const getTerrainHeight = (x: number, z: number): number => {
@@ -181,16 +198,28 @@ export class SurvivalForestScene implements IGameScene {
     }
     groundGeo.computeVertexNormals();
 
-    const groundMat = this.materialFactory.getOrCreate('GROUND', {
-      primaryColor: 0x162430,
-      secondaryColor: 0x030508,
-      lightIntensity: 0.62,
-      rimStrength: 0.14,
-    });
+    const groundMat = trackSurfaceMat(
+      new AsciiSurfaceMaterial({
+        atlas: this.surfaceBundle.stoneAtlas,
+        lightRegistry: this.lightRegistry,
+        preset: 'terrainDark',
+        pbrSet: this.pbrTextures.terrainSoilMossRock,
+        normalScale: 0.85,
+        triplanarScale: 5.2,
+      })
+    );
     this.scene.add(new THREE.Mesh(groundGeo, groundMat));
 
     // --- 2. Batched Torii Archway + 5 Stone Lantern Beacons (2 DCs total instead of 25!) ---
-    const structureMat = this.materialFactory.getOrCreate('STRUCTURE');
+    const structureMat = trackSurfaceMat(
+      new AsciiSurfaceMaterial({
+        atlas: this.surfaceBundle.stoneAtlas,
+        lightRegistry: this.lightRegistry,
+        preset: 'darkTimber',
+        pbrSet: this.pbrTextures.darkTimber,
+        normalScale: 0.92,
+      })
+    );
     const lanternCoreMat = this.materialFactory.getOrCreate('EFFECT', {
       primaryColor: 0xffc65e,
       emissiveLift: 1.35,
@@ -279,15 +308,17 @@ export class SurvivalForestScene implements IGameScene {
     this.scene.add(new THREE.Mesh(mergedEmissives, lanternCoreMat));
 
     // --- 3. Forest Pine Trunks (1 InstancedMesh DC, Layer 1) + 3D Character Canopies (1 DC, Layer 2) ---
-    const trunkMat = this.materialFactory.getOrCreate('TREE', {
-      primaryColor: 0x876f5c,
-      secondaryColor: 0x060505,
-      rimColor: 0xb89c84,
-      rimStrength: 0.28,
-      charScale: 0.42,
-      windStrength: 0.0,
-      doubleSided: false,
-    });
+    const trunkMat = trackSurfaceMat(
+      new AsciiSurfaceMaterial({
+        atlas: this.surfaceBundle.barkAtlas,
+        lightRegistry: this.lightRegistry,
+        preset: 'barkAscii',
+        pbrSet: this.pbrTextures.bark,
+        normalScale: 1.08,
+        mappingMode: 'uv',
+        tileScale: [8, 6],
+      })
+    );
     const trunkGeo = trackGeo(new THREE.CylinderGeometry(0.18, 0.36, 4.4, 7));
     trunkGeo.translate(0, 2.2, 0);
 
@@ -346,7 +377,18 @@ export class SurvivalForestScene implements IGameScene {
 
     // --- 4. Instanced Faceted Rocks (1 DC) ---
     const rockGeo = trackGeo(createFacetedRockGeometry(cfg.seed + 511));
-    const rockMat = this.materialFactory.getOrCreate('ROCK');
+    const rockMat = trackSurfaceMat(
+      new AsciiSurfaceMaterial({
+        atlas: this.surfaceBundle.stoneAtlas,
+        lightRegistry: this.lightRegistry,
+        preset: 'stonePaver',
+        baseColor: 0x7b8ea0,
+        lumScale: 0.42,
+        wetSpecularity: 0.56,
+        pbrSet: this.pbrTextures.wetCobbleStone,
+        normalScale: 0.95,
+      })
+    );
     const rockTransforms: Array<{
       x: number;
       y: number;
@@ -405,22 +447,52 @@ export class SurvivalForestScene implements IGameScene {
     this.instancedMeshes.push(rocksMesh);
 
     // --- 5. Playable Third-Person Protagonist, Afterimage Trail, Camera & Survival Systems ---
-    this.player = new Player(this.materialFactory);
+    this.player = new Player(this.materialFactory, {
+      lightRegistry: this.lightRegistry,
+      heroAtlas: this.surfaceBundle.heroAtlas,
+      dashAtlas: this.surfaceBundle.dashAtlas,
+      flameAtlas: this.surfaceBundle.flameAtlas,
+      pbrTextures: this.pbrTextures,
+    });
     this.scene.add(this.player.group);
     this.scene.add(this.player.afterimageGroup);
 
     this.emissiveFx = new EmissiveFxBuilder(this.lightRegistry);
     this.crimsonAbility = this.emissiveFx.createCrimsonAbility(this.scene);
     this.scene.add(this.crimsonAbility.group);
-    this.slashFx = this.emissiveFx.createSlashTrailFx(this.scene);
+    this.slashFx = this.emissiveFx.createSlashTrailFx(this.scene, this.spellAtlas);
     this.scene.add(this.slashFx.group);
+
+    this.spellVfx = new AsciiSpellVfx({
+      scene: this.scene,
+      lightRegistry: this.lightRegistry,
+      spellAtlas: this.spellAtlas,
+      isSoftwareGl: options.isSoftwareGl,
+      groundHeightSampler: getTerrainHeight,
+      onNovaDetonate: () => {
+        this.thirdPersonCamera.addShake(0.28, 0.36);
+        options.eventBus.emit('vfx:chromaticPulse', { strength: 0.015, duration: 0.34 });
+      },
+      onPillarImpact: () => {
+        this.thirdPersonCamera.addShake(0.08, 0.11);
+      },
+    });
+    this.scene.add(this.spellVfx.group);
 
     this.lightRegistry.registerPointLight({
       id: 'playerCharmLight',
       position: new THREE.Vector3(0, 2.0, 0),
       color: 0xffc66e,
-      intensity: 1.55,
-      distance: 10.5,
+      intensity: 0.95,
+      distance: 9.5,
+      decay: 1.6,
+    });
+    this.lightRegistry.registerPointLight({
+      id: 'heroBladeFlame',
+      position: new THREE.Vector3(0.4, 1.6, 0.2),
+      color: 0xff8e36,
+      intensity: 0.0,
+      distance: 9.5,
       decay: 1.55,
     });
     this.lightRegistry.packLights();
@@ -440,6 +512,23 @@ export class SurvivalForestScene implements IGameScene {
       },
     });
     this.scene.add(this.grassField.mesh);
+
+    this.grassCarpet = new PlayerFollowGrassCarpet({
+      lightRegistry: this.lightRegistry,
+      foliageAtlas: this.foliageAtlas,
+      gridSide: options.isSoftwareGl ? 30 : 38,
+      cellSpacing: 0.54,
+      seed: cfg.seed + 1907,
+      baseColorHex: 0x030607,
+      tipColorHex: 0x101c1f,
+      getHeight: getTerrainHeight,
+      isExcluded: (x: number, z: number): boolean => {
+        if (Math.hypot(x, z) < 1.8) return true;
+        if (Math.abs(x) < 1.15 && z < 1.0 && z > -10.5) return true;
+        return false;
+      },
+    });
+    this.scene.add(this.grassCarpet.mesh);
 
     this.canopyCloud = new CharacterCanopyCloud({
       lightRegistry: this.lightRegistry,
@@ -461,6 +550,7 @@ export class SurvivalForestScene implements IGameScene {
     );
     this.playerMovement.yaw = Math.PI;
     this.grassField.setPlayerPosition(0, spawnY, 0);
+    this.grassCarpet.setPlayerPosition(0, spawnY, 0);
 
     const stateMachine = new PlayerStateMachine(options.eventBus);
     this.thirdPersonCamera = new ThirdPersonCamera(
@@ -469,7 +559,7 @@ export class SurvivalForestScene implements IGameScene {
       obstacles,
       options.isSoftwareGl
     );
-    this.thirdPersonCamera.setOrientation(0, 0.32);
+    this.thirdPersonCamera.setOrientation(0, 0.26);
     this.camera = this.thirdPersonCamera.camera;
 
     this.survivalManager = new SurvivalManager(options.eventBus);
@@ -483,22 +573,22 @@ export class SurvivalForestScene implements IGameScene {
       eventBus: options.eventBus,
       groundHeightSampler: getTerrainHeight,
       slashFx: this.slashFx,
+      spellVfx: this.spellVfx,
       zoneResolver: resolveZoneName,
     });
 
     this.interactUnsub = options.eventBus.on('player:interact', ({ x, z }) => {
-      this.triggerAbility();
       if (Math.hypot(x, z) <= cfg.sanctuaryRadius + 2.5) {
         this.survivalManager.vitals.restoreHunger(12);
       }
     });
 
-    // --- 7. Layer-2 Floating Spirit Glyph Particles + Slanted Character Rain & Cyan Spores ---
+    // --- 7. Layer-2 Floating ASCII Flame Particles + Slanted Character Rain & Cyan Spores ---
     this.glyphParticles = new GlyphParticleSystem({
-      atlas: this.atlas,
+      atlas: this.surfaceBundle.flameAtlas,
       anchorPosition: new THREE.Vector3(0, spawnY + 0.5, -4.5),
-      robeParticleCount: 110,
-      hatSparkCount: 36,
+      robeParticleCount: 22,
+      hatSparkCount: 12,
       seed: cfg.seed + 909,
     });
     this.scene.add(this.glyphParticles.mesh);
@@ -513,6 +603,7 @@ export class SurvivalForestScene implements IGameScene {
       sporeRadius: 8.5,
       seed: cfg.seed + 1409,
     });
+    this.atmosphere.setRainIntensity(0.25);
     this.scene.add(this.atmosphere.group);
 
     // --- 8. F1 Debug Overlay Helpers ---
@@ -540,7 +631,7 @@ export class SurvivalForestScene implements IGameScene {
       0
     );
     this.thirdPersonCamera.update(0.016, this.playerMovement.position);
-    this.setRenderMode('PURE_ASCII');
+    this.setRenderMode('SURFACE_ASCII_3D');
   }
 
   public update(dt: number, elapsedTime: number): void {
@@ -551,6 +642,7 @@ export class SurvivalForestScene implements IGameScene {
     // Live radial deflection of overlapping 3D `I` grass characters around the moving player
     const pPos = this.playerMovement.position;
     this.grassField.setPlayerPosition(pPos.x, pPos.y, pPos.z);
+    this.grassCarpet.setPlayerPosition(pPos.x, pPos.y, pPos.z);
 
     const charmPos = this.player.getLanternLightPosition();
     const charmFlicker =
@@ -558,7 +650,16 @@ export class SurvivalForestScene implements IGameScene {
       Math.sin(elapsedTime * 5.8) * 0.048 +
       Math.sin(elapsedTime * 13.4 + 0.7) * 0.024 +
       Math.sin(elapsedTime * 21.2) * 0.01;
-    this.lightRegistry.updatePointLight('playerCharmLight', charmPos, 1.55 * charmFlicker);
+    this.lightRegistry.updatePointLight('playerCharmLight', charmPos, 0.95 * charmFlicker);
+
+    const bladeIgnite = this.player.getWeaponCombatIntensity();
+    this.player.getBladeLightPosition(this.bladePosScratch);
+    const bladeFlicker = 1.0 + Math.sin(elapsedTime * 11.2) * 0.08;
+    this.lightRegistry.updatePointLight(
+      'heroBladeFlame',
+      this.bladePosScratch,
+      bladeIgnite > 0.02 ? 1.85 * bladeIgnite * bladeFlicker : 0
+    );
 
     for (let i = 0; i < this.lanternLights.length; i++) {
       const l = this.lanternLights[i];
@@ -571,55 +672,121 @@ export class SurvivalForestScene implements IGameScene {
     }
 
     this.emissiveFx.update(dt, elapsedTime);
-    this.lightRegistry.packLights();
+    this.spellVfx.update(dt, elapsedTime);
+    this.lightRegistry.update(dt, elapsedTime);
     this.materialFactory.update(dt, elapsedTime);
     this.grassField.update(dt, elapsedTime);
+    this.grassCarpet.update(dt, elapsedTime);
     this.canopyCloud.update(dt, elapsedTime);
+    this.glyphParticles.setAnchorPosition(pPos.x, pPos.y, pPos.z);
+    this.glyphParticles.setMoveVelocity(
+      this.playerMovement.velocity.x,
+      this.playerMovement.velocity.y,
+      this.playerMovement.velocity.z
+    );
     this.glyphParticles.update(dt, elapsedTime);
     this.atmosphere.update(dt, elapsedTime);
+
+    if (typeof document !== 'undefined') {
+      document.body.dataset.activeSpell = this.spellVfx.getActiveSpellType() ?? 'none';
+      const cds = this.playerController.getSpellCooldowns();
+      document.body.dataset.spellQReady = cds.flameCurtain.ready ? 'true' : 'false';
+      document.body.dataset.spellEReady = cds.spiritPillars.ready ? 'true' : 'false';
+      document.body.dataset.spellRReady = cds.runeNova.ready ? 'true' : 'false';
+    }
   }
 
   public setRenderMode(mode: RenderMode): void {
     const isDebug = mode === 'RAW_3D' || mode === 'WIREFRAME';
     const isWire = mode === 'WIREFRAME';
-    const isPureAscii = mode === 'PURE_ASCII' || mode === 'MATRIX';
+    const isPureAscii =
+      mode === 'SURFACE_ASCII_3D' || mode === 'PURE_ASCII' || mode === 'MATRIX';
+    const rawSurface = mode !== 'SURFACE_ASCII_3D' && mode !== 'LEGACY_SURFACE';
     this.debugGroup.visible = isDebug;
-    this.materialFactory.setGlobalRawMode(mode !== 'LEGACY_SURFACE');
+    this.lightRegistry.setGlobalRawMode(rawSurface);
+    this.lightRegistry.setGlobalWireframe(isWire);
+    this.materialFactory.setGlobalRawMode(rawSurface);
     this.materialFactory.setGlobalWireframe(isWire);
     this.grassField.setWireframe(isWire);
+    this.grassCarpet.setWireframe(isWire);
     this.canopyCloud.setWireframe(isWire);
     this.emissiveFx.setWireframe(isWire);
+    this.spellVfx.setWireframe(isWire);
     this.glyphParticles.setPureAsciiMode(isPureAscii);
     this.glyphParticles.setWireframe(isWire);
     this.atmosphere.setWireframe(isWire);
   }
 
+  public castSpell(key: SpellKey): boolean {
+    if (this.disposed) return false;
+    return this.playerController.triggerSpell(key);
+  }
+
   public triggerAbility(): void {
     if (this.disposed) return;
-    const pos = this.playerMovement.position;
-    this.crimsonAbility.trigger({ x: pos.x, y: pos.y, z: pos.z });
+    if (!this.playerController.triggerSpell('spiritPillars', true)) {
+      const pos = this.playerMovement.position;
+      this.spellVfx.castSpiritPillars({ x: pos.x, y: pos.y, z: pos.z });
+    }
   }
 
   public setTileDensity(multiplier: number): void {
+    this.lightRegistry.setGlobalDensityMultiplier(multiplier);
     this.materialFactory.setGlobalDensityMultiplier(multiplier);
   }
 
   public setAsciiContrastGamma(contrast: number, gamma: number): void {
+    this.lightRegistry.setGlobalContrastGamma(contrast, gamma);
     this.materialFactory.setGlobalContrastGamma(contrast, gamma);
+  }
+
+  public toggleHeroHat(): boolean {
+    return this.player.toggleHat();
+  }
+
+  public isHeroHatVisible(): boolean {
+    return this.player.isHatVisible();
+  }
+
+  public setCrimsonArmorGlow(glow: number): void {
+    this.lightRegistry.setGlobalCrimsonArmorGlow(glow);
+  }
+
+  public setIndigoArmorGlow(glow: number): void {
+    this.lightRegistry.setGlobalIndigoArmorGlow(glow);
+  }
+
+  public setPlayerModelMode(mode: 'procedural' | 'glb') {
+    return this.player.setModelMode(mode);
+  }
+
+  public uploadPlayerGlb(file: File) {
+    return this.player.loadCustomGlbFile(file);
+  }
+
+  public getPlayerModelMode() {
+    return this.player.getModelMode();
+  }
+
+  public getPlayerGlbStatus() {
+    return this.player.getGlbStatus();
   }
 
   public setWindIntensity(intensity: number): void {
     this.materialFactory.setGlobalWindMultiplier(intensity);
     this.grassField.setWindIntensity(intensity);
+    this.grassCarpet.setWindIntensity(intensity);
     this.canopyCloud.setWindIntensity(intensity);
   }
 
   public setGrassGlyphMode(mode: GrassGlyphMode): void {
     this.grassField.setGlyphMode(mode);
+    this.grassCarpet.setGlyphMode(mode);
   }
 
   public setGrassOverlapDensity(density: number): void {
     this.grassField.setOverlapDensity(density);
+    this.grassCarpet.setOverlapDensity(density);
   }
 
   public setFoliageOverlapEnabled(enabled: boolean): void {
@@ -628,6 +795,14 @@ export class SurvivalForestScene implements IGameScene {
 
   public setRainIntensity(intensity: number): void {
     this.atmosphere.setRainIntensity(intensity);
+  }
+
+  public setSceneryBrightness(brightness: number): void {
+    this.lightRegistry.setGlobalSceneryBrightness(brightness);
+  }
+
+  public setCoatFoldContrast(contrast: number): void {
+    this.lightRegistry.setGlobalFoldContrast(contrast);
   }
 
   public setAuraPreset(preset: AuraPreset): void {
@@ -672,7 +847,9 @@ export class SurvivalForestScene implements IGameScene {
     this.playerController.dispose();
     this.player.dispose();
     this.grassField.dispose();
+    this.grassCarpet.dispose();
     this.canopyCloud.dispose();
+    this.spellVfx.dispose();
     this.emissiveFx.dispose();
     this.glyphParticles.dispose();
     this.atmosphere.dispose();
@@ -692,7 +869,15 @@ export class SurvivalForestScene implements IGameScene {
     }
     this.geometries.length = 0;
 
+    for (let i = 0; i < this.surfaceMaterials.length; i++) {
+      this.surfaceMaterials[i].dispose();
+    }
+    this.surfaceMaterials.length = 0;
+
     this.materialFactory.dispose();
+    this.pbrTextures.dispose();
+    this.surfaceBundle.dispose();
+    this.spellAtlas.dispose();
     this.foliageAtlas.dispose();
     this.atlas.dispose();
     this.lightRegistry.dispose();

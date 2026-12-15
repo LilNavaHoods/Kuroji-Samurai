@@ -1,296 +1,35 @@
 import * as THREE from 'three';
+import { AsciiSurfaceMaterial, SceneLightRegistry } from '../graphics/AsciiSurfaceMaterial';
+import { GlyphAtlasGenerator } from '../graphics/GlyphAtlasGenerator';
+import type { ProceduralTextureLibrary } from '../graphics/ProceduralTextureLibrary';
+import { SURFACE_HERO_RAMP } from '../graphics/asciiMath';
 import { BiomeId } from '../world/BiomeSystem';
 import { OPEN_WORLD_CHUNK_SIZE, TerrainHeightfield } from '../world/TerrainHeightfield';
 import { hash2DInt, mulberry32 } from '../world/WorldSeed';
-import type { WildlifeStimulus } from './WildlifeSystem';
+import type { WildlifeStimulus } from './wildlifeAi';
+import {
+  stepWolfPack,
+  type WolfMemberState,
+  type WolfPackData,
+  type WolfPackState,
+  type WolfRole,
+  type WolfSoundCue,
+} from './wolfPackAi';
 
-export type WolfRole = 'alpha' | 'beta';
-export type WolfPackState = 'patrol' | 'howl_rally' | 'stalk' | 'encircle' | 'flee';
+export {
+  stepWolfPack,
+  type WolfMemberState,
+  type WolfPackData,
+  type WolfPackState,
+  type WolfRole,
+  type WolfSoundCue,
+};
 
-export interface WolfMemberState {
-  id: string;
-  packId: string;
-  role: WolfRole;
-  slotIndex: number; // 0 = alpha, 1..N = flank/echelon indices
-  state: WolfPackState;
-  x: number;
-  y: number;
-  z: number;
-  vx: number;
-  vz: number;
-  yaw: number;
-  animPhase: number;
-  headPitch: number;
-}
-
-export interface WolfPackData {
-  id: string;
-  chunkKey: string;
-  biome: BiomeId;
-  homeX: number;
-  homeZ: number;
-  patrolRadius: number;
-  patrolAngle: number;
-  packState: WolfPackState;
-  stateTimer: number;
-  howlCooldown: number;
-  snarlCooldown: number;
-  members: WolfMemberState[];
-}
-
-export interface WolfSoundCue {
-  kind: 'wolf_howl' | 'wolf_snarl';
-  x: number;
-  y: number;
-  z: number;
-}
-
-function normalizeAngle(rad: number): number {
-  let a = rad;
-  while (a > Math.PI) a -= Math.PI * 2;
-  while (a < -Math.PI) a += Math.PI * 2;
-  return a;
-}
-
-/**
- * Pure, unit-testable hierarchical Wolf Pack AI step:
- * - Alpha leads biome patrol routes (`patrol`) and triggers periodic pack rallies (`howl_rally`).
- * - Betas maintain echelon/flanking offsets behind the Alpha with inter-wolf separation.
- * - When player enters territory (outside safe property pads), Alpha transitions to `stalk`
- *   while Betas fan out into `encircle` flanking angles around the player.
- * - `[E]` Crimson Ability pulse (or close sprint burst) breaks formation into coordinated `flee`.
- * Returns an optional audio cue (`'wolf_howl'` or `'wolf_snarl'`) when triggered this step.
- */
-export function stepWolfPack(
-  pack: WolfPackData,
-  stimulus: WildlifeStimulus,
-  dt: number,
-  sampleHeight: (x: number, z: number) => number,
-  isBlockedAt: (x: number, z: number) => boolean
-): 'wolf_howl' | 'wolf_snarl' | null {
-  const safeDt = Math.max(0, Math.min(dt, 0.05));
-  if (pack.members.length === 0 || safeDt <= 0) return null;
-
-  const alpha = pack.members[0];
-  pack.howlCooldown = Math.max(0, pack.howlCooldown - safeDt);
-  pack.snarlCooldown = Math.max(0, pack.snarlCooldown - safeDt);
-
-  const dxPlayer = stimulus.playerX - alpha.x;
-  const dzPlayer = stimulus.playerZ - alpha.z;
-  const distAlphaToPlayer = Math.hypot(dxPlayer, dzPlayer);
-
-  // Also check closest pack member to player for alert detection
-  let minMemberDist = distAlphaToPlayer;
-  for (let i = 1; i < pack.members.length; i++) {
-    const m = pack.members[i];
-    const d = Math.hypot(stimulus.playerX - m.x, stimulus.playerZ - m.z);
-    if (d < minMemberDist) minMemberDist = d;
-  }
-
-  let soundCue: 'wolf_howl' | 'wolf_snarl' | null = null;
-  const playerInSafeZone = isBlockedAt(stimulus.playerX, stimulus.playerZ);
-
-  // 1. Pack-level state transitions (Alpha coordinates the whole pack)
-  if (stimulus.abilityPulseActive && minMemberDist < 19.0) {
-    if (pack.packState !== 'flee' && pack.snarlCooldown <= 0) {
-      soundCue = 'wolf_snarl';
-      pack.snarlCooldown = 5.0;
-    }
-    pack.packState = 'flee';
-    pack.stateTimer = 4.2;
-  } else if (pack.packState === 'flee') {
-    pack.stateTimer -= safeDt;
-    if (pack.stateTimer <= 0 && minMemberDist > 16.0) {
-      pack.packState = 'patrol';
-      pack.stateTimer = 6.0;
-    }
-  } else if (!playerInSafeZone && minMemberDist < 17.5) {
-    if (pack.packState !== 'stalk' && pack.packState !== 'encircle') {
-      if (pack.snarlCooldown <= 0) {
-        soundCue = 'wolf_snarl';
-        pack.snarlCooldown = 7.5;
-      }
-      pack.packState = 'stalk';
-      pack.stateTimer = 3.0;
-    } else if (minMemberDist < 13.5) {
-      pack.packState = 'encircle';
-    } else {
-      pack.packState = 'stalk';
-    }
-  } else {
-    pack.stateTimer -= safeDt;
-    if (pack.packState === 'stalk' || pack.packState === 'encircle') {
-      pack.packState = 'patrol';
-      pack.stateTimer = 7.5;
-    } else if (pack.packState === 'howl_rally') {
-      if (pack.stateTimer <= 0) {
-        pack.packState = 'patrol';
-        pack.stateTimer = 9.0;
-      }
-    } else if (pack.stateTimer <= 0 && pack.howlCooldown <= 0) {
-      pack.packState = 'howl_rally';
-      pack.stateTimer = 2.8;
-      pack.howlCooldown = 18.0;
-      soundCue = 'wolf_howl';
-    }
-  }
-
-  // 2. Step each pack member according to pack state & Alpha/Beta hierarchy
-  const basePlayerAngle = Math.atan2(alpha.z - stimulus.playerZ, alpha.x - stimulus.playerX);
-
-  for (let i = 0; i < pack.members.length; i++) {
-    const wolf = pack.members[i];
-    const isAlpha = wolf.role === 'alpha';
-
-    let targetX = wolf.x;
-    let targetZ = wolf.z;
-    let maxSpeed = 2.4;
-
-    if (pack.packState === 'flee') {
-      wolf.state = 'flee';
-      const awayX = wolf.x - stimulus.playerX;
-      const awayZ = wolf.z - stimulus.playerZ;
-      const len = Math.max(0.01, Math.hypot(awayX, awayZ));
-      // Slight radial spread so fleeing pack fans out naturally
-      const spreadAngle = (wolf.slotIndex - 1.5) * 0.22;
-      const cosS = Math.cos(spreadAngle);
-      const sinS = Math.sin(spreadAngle);
-      const dirX = (awayX / len) * cosS - (awayZ / len) * sinS;
-      const dirZ = (awayX / len) * sinS + (awayZ / len) * cosS;
-      targetX = wolf.x + dirX * 10.0;
-      targetZ = wolf.z + dirZ * 10.0;
-      maxSpeed = isAlpha ? 6.8 : 6.5;
-      wolf.headPitch = 0.05;
-    } else if (pack.packState === 'howl_rally') {
-      wolf.state = 'howl_rally';
-      if (isAlpha) {
-        // Alpha halts and tilts snout toward the moon
-        targetX = wolf.x;
-        targetZ = wolf.z;
-        maxSpeed = 0.2;
-        wolf.headPitch = -0.58;
-      } else {
-        // Betas gather tightly in a semi-circle around Alpha
-        const rallyAngle = alpha.yaw + Math.PI + (wolf.slotIndex - 2.0) * 0.85;
-        targetX = alpha.x + Math.sin(rallyAngle) * 2.4;
-        targetZ = alpha.z + Math.cos(rallyAngle) * 2.4;
-        maxSpeed = 2.8;
-        wolf.headPitch = -0.34;
-      }
-    } else if (pack.packState === 'stalk' || pack.packState === 'encircle') {
-      if (isAlpha) {
-        wolf.state = 'stalk';
-        // Alpha holds direct frontal pressure at ~9.5m while slowly pacing
-        const holdDist = pack.packState === 'encircle' ? 8.4 : 10.2;
-        const driftAngle = basePlayerAngle + Math.sin(pack.patrolAngle * 2.2) * 0.28;
-        targetX = stimulus.playerX + Math.cos(driftAngle) * holdDist;
-        targetZ = stimulus.playerZ + Math.sin(driftAngle) * holdDist;
-        maxSpeed = 3.6;
-        wolf.headPitch = 0.22; // lowered stalking posture
-      } else {
-        wolf.state = 'encircle';
-        // Betas spread to alternating flanking arcs around the player (±65°, ±125°, 180°)
-        const side = wolf.slotIndex % 2 === 1 ? 1 : -1;
-        const tier = Math.ceil(wolf.slotIndex / 2);
-        const flankArc = side * (1.08 + (tier - 1) * 0.92);
-        const orbitShift = Math.sin(pack.patrolAngle * 1.4 + wolf.slotIndex) * 0.22;
-        const flankAngle = basePlayerAngle + flankArc + orbitShift;
-        const flankRadius = pack.packState === 'encircle' ? 7.6 : 9.4;
-        targetX = stimulus.playerX + Math.cos(flankAngle) * flankRadius;
-        targetZ = stimulus.playerZ + Math.sin(flankAngle) * flankRadius;
-        maxSpeed = 4.4;
-        wolf.headPitch = 0.24;
-      }
-    } else {
-      // Coordinated Biome Patrol: Alpha traces territorial loop, Betas hold echelon behind Alpha
-      wolf.state = 'patrol';
-      wolf.headPitch = 0.04;
-      if (isAlpha) {
-        pack.patrolAngle += 0.24 * safeDt;
-        targetX = pack.homeX + Math.cos(pack.patrolAngle) * pack.patrolRadius;
-        targetZ = pack.homeZ + Math.sin(pack.patrolAngle) * pack.patrolRadius;
-        maxSpeed = 2.45;
-      } else {
-        const backX = -Math.sin(alpha.yaw);
-        const backZ = -Math.cos(alpha.yaw);
-        const rightX = Math.cos(alpha.yaw);
-        const rightZ = -Math.sin(alpha.yaw);
-        const row = Math.ceil(wolf.slotIndex / 2);
-        const side = wolf.slotIndex % 2 === 1 ? 1 : -1;
-        targetX = alpha.x + backX * (row * 2.3) + rightX * (side * (1.5 + row * 0.45));
-        targetZ = alpha.z + backZ * (row * 2.3) + rightZ * (side * (1.5 + row * 0.45));
-        maxSpeed = 3.1;
-      }
-    }
-
-    // Steering toward target + inter-wolf separation so packmates never overlap
-    let steerX = targetX - wolf.x;
-    let steerZ = targetZ - wolf.z;
-    const distToTarget = Math.hypot(steerX, steerZ);
-
-    let desiredVx = 0;
-    let desiredVz = 0;
-    if (distToTarget > 0.35 && maxSpeed > 0.25) {
-      const arrival = Math.min(1.0, distToTarget / 1.8);
-      desiredVx = (steerX / distToTarget) * maxSpeed * arrival;
-      desiredVz = (steerZ / distToTarget) * maxSpeed * arrival;
-    }
-
-    // Separation from packmates within 1.9m
-    for (let j = 0; j < pack.members.length; j++) {
-      if (i === j) continue;
-      const other = pack.members[j];
-      const sdx = wolf.x - other.x;
-      const sdz = wolf.z - other.z;
-      const sDistSq = sdx * sdx + sdz * sdz;
-      if (sDistSq < 1.9 * 1.9 && sDistSq > 1e-6) {
-        const sDist = Math.sqrt(sDistSq);
-        const push = ((1.9 - sDist) / 1.9) * 3.6;
-        desiredVx += (sdx / sDist) * push;
-        desiredVz += (sdz / sDist) * push;
-      }
-    }
-
-    // Smooth acceleration
-    const accelLerp = Math.min(1.0, safeDt * 5.2);
-    wolf.vx += (desiredVx - wolf.vx) * accelLerp;
-    wolf.vz += (desiredVz - wolf.vz) * accelLerp;
-
-    const nextX = wolf.x + wolf.vx * safeDt;
-    const nextZ = wolf.z + wolf.vz * safeDt;
-
-    if (!isBlockedAt(nextX, nextZ)) {
-      wolf.x = nextX;
-      wolf.z = nextZ;
-    } else {
-      // Slide cleanly tangent to water/safe-zone boundary
-      const altX = wolf.x - wolf.vz * safeDt;
-      const altZ = wolf.z + wolf.vx * safeDt;
-      if (!isBlockedAt(altX, altZ)) {
-        wolf.x = altX;
-        wolf.z = altZ;
-      } else {
-        wolf.vx *= -0.4;
-        wolf.vz *= -0.4;
-      }
-    }
-
-    wolf.y = sampleHeight(wolf.x, wolf.z);
-
-    // Orient facing direction: face player when stalking/encircling slowly, otherwise face travel velocity
-    const moveSpeed = Math.hypot(wolf.vx, wolf.vz);
-    if ((wolf.state === 'stalk' || wolf.state === 'encircle') && moveSpeed < 1.35) {
-      const lookYaw = Math.atan2(stimulus.playerX - wolf.x, stimulus.playerZ - wolf.z);
-      wolf.yaw = normalizeAngle(wolf.yaw + normalizeAngle(lookYaw - wolf.yaw) * Math.min(1, safeDt * 6.5));
-    } else if (moveSpeed > 0.18) {
-      const moveYaw = Math.atan2(wolf.vx, wolf.vz);
-      wolf.yaw = normalizeAngle(wolf.yaw + normalizeAngle(moveYaw - wolf.yaw) * Math.min(1, safeDt * 7.0));
-    }
-
-    wolf.animPhase += safeDt * (moveSpeed > 0.35 ? 3.2 + moveSpeed * 1.9 : 1.4);
-  }
-
-  return soundCue;
+export interface WolfPackSystemOptions {
+  atlas?: GlyphAtlasGenerator;
+  lightRegistry?: SceneLightRegistry;
+  pbrTextures?: ProceduralTextureLibrary;
+  onSoundCue?: (cue: WolfSoundCue) => void;
 }
 
 function mergeWolfParts(parts: THREE.BufferGeometry[]): THREE.BufferGeometry {
@@ -308,12 +47,17 @@ function mergeWolfParts(parts: THREE.BufferGeometry[]): THREE.BufferGeometry {
 
   const positions = new Float32Array(totalVerts * 3);
   const normals = new Float32Array(totalVerts * 3);
+  const uvs = new Float32Array(totalVerts * 2);
   let offset = 0;
   for (let i = 0; i < nonIndexed.length; i++) {
     const p = nonIndexed[i].getAttribute('position');
     const n = nonIndexed[i].getAttribute('normal');
+    const u = nonIndexed[i].getAttribute('uv');
     positions.set(p.array as Float32Array, offset * 3);
     normals.set(n.array as Float32Array, offset * 3);
+    if (u) {
+      uvs.set(u.array as Float32Array, offset * 2);
+    }
     offset += p.count;
     nonIndexed[i].dispose();
   }
@@ -321,78 +65,113 @@ function mergeWolfParts(parts: THREE.BufferGeometry[]): THREE.BufferGeometry {
   const merged = new THREE.BufferGeometry();
   merged.setAttribute('position', new THREE.BufferAttribute(positions, 3));
   merged.setAttribute('normal', new THREE.BufferAttribute(normals, 3));
+  merged.setAttribute('uv', new THREE.BufferAttribute(uvs, 2));
   return merged;
 }
 
-const MAX_WOLVES = 48;
+const MAX_WOLVES = 24;
+const MAX_ACTIVE_PACKS = 5;
 const _dummy = new THREE.Object3D();
 const _euler = new THREE.Euler(0, 0, 0, 'YXZ');
 const _tmpColor = new THREE.Color();
 
 /**
- * Open-World Wolf Pack System:
- * - Spawns hierarchical packs (1 Alpha + 2-3 Betas) in wild biomes (`bamboo_forest`,
- *   `highland_shrine`, `misty_valley`) plus a guaranteed patrolling pack on the ridge of chunk (0,0).
- * - Renders ALL wolf bodies across the entire world in 1 `InstancedMesh` + glowing eyes in 1 `InstancedMesh`
- *   (**2 Draw Calls total**!).
+ * Biome-Bound ASCII Open-World Wolf Pack System:
+ * - Spawns distant hierarchical packs (1 Alpha + 2-3 Betas) strictly in `shadow_forest`.
+ * - Renders ALL wolves with `AsciiSurfaceMaterial` (`wildlifeDarkCoat`) in 1 `InstancedMesh`
+ *   + subtle nocturnal glowing eyes in 1 `InstancedMesh` (**2 Draw Calls total**!).
  */
 export class WolfPackSystem {
   public readonly group = new THREE.Group();
 
   private readonly heightfield: TerrainHeightfield;
   private readonly onSoundCue?: (cue: WolfSoundCue) => void;
+  private readonly ownedAtlas: GlyphAtlasGenerator | null;
+  private readonly ownsLightRegistry: boolean;
+  private readonly lightRegistry: SceneLightRegistry;
   private readonly packsByChunk = new Map<string, WolfPackData>();
   private readonly activePacks: WolfPackData[] = [];
 
   private readonly wolfBodyGeo: THREE.BufferGeometry;
   private readonly wolfEyesGeo: THREE.BufferGeometry;
-  private readonly wolfMat: THREE.MeshStandardMaterial;
+  private readonly wolfMat: AsciiSurfaceMaterial;
   private readonly wolfEyeMat: THREE.MeshBasicMaterial;
   private readonly bodyInstanced: THREE.InstancedMesh;
   private readonly eyesInstanced: THREE.InstancedMesh;
   private disposed = false;
 
-  constructor(heightfield: TerrainHeightfield, onSoundCue?: (cue: WolfSoundCue) => void) {
+  constructor(
+    heightfield: TerrainHeightfield,
+    optionsOrCallback?: WolfPackSystemOptions | ((cue: WolfSoundCue) => void)
+  ) {
     this.heightfield = heightfield;
-    this.onSoundCue = onSoundCue;
+    const opts: WolfPackSystemOptions =
+      typeof optionsOrCallback === 'function'
+        ? { onSoundCue: optionsOrCallback }
+        : (optionsOrCallback ?? {});
+    this.onSoundCue = opts.onSoundCue;
 
-    // Multi-part lupine silhouette (muscular chest, sleek haunch, 4 legs, neck, snout, pointed ears, bushy tail)
-    const chest = new THREE.BoxGeometry(0.46, 0.44, 0.62);
+    if (opts.lightRegistry) {
+      this.lightRegistry = opts.lightRegistry;
+      this.ownsLightRegistry = false;
+    } else {
+      this.lightRegistry = new SceneLightRegistry();
+      this.ownsLightRegistry = true;
+    }
+
+    if (opts.atlas) {
+      this.ownedAtlas = null;
+    } else {
+      this.ownedAtlas = GlyphAtlasGenerator.createSurfaceStripAtlas(SURFACE_HERO_RAMP, 2);
+    }
+    const surfaceAtlas = opts.atlas ?? this.ownedAtlas!;
+
+    // Sculpted multi-part lupine silhouette (muscular chest, neck ruff, tapered snout, bushy tail)
+    const chest = new THREE.CylinderGeometry(0.24, 0.20, 0.62, 8);
+    chest.rotateX(Math.PI * 0.5);
+    chest.scale(0.95, 1.08, 1.0);
     chest.translate(0, 0.72, 0.24);
-    const haunch = new THREE.BoxGeometry(0.38, 0.38, 0.56);
+    const haunch = new THREE.CylinderGeometry(0.19, 0.16, 0.56, 8);
+    haunch.rotateX(Math.PI * 0.5);
     haunch.translate(0, 0.68, -0.26);
-    const neck = new THREE.BoxGeometry(0.28, 0.34, 0.28);
-    neck.rotateX(0.32);
+    const ruff = new THREE.ConeGeometry(0.24, 0.34, 8);
+    ruff.rotateX(-Math.PI * 0.34);
+    ruff.translate(0, 0.86, 0.48);
+    const neck = new THREE.CylinderGeometry(0.13, 0.16, 0.36, 8);
+    neck.rotateX(0.36);
     neck.translate(0, 0.92, 0.56);
-    const skull = new THREE.BoxGeometry(0.26, 0.24, 0.34);
+    const skull = new THREE.BoxGeometry(0.24, 0.22, 0.32);
     skull.translate(0, 1.04, 0.72);
-    const snout = new THREE.ConeGeometry(0.11, 0.28, 6);
+    const snout = new THREE.ConeGeometry(0.105, 0.30, 7);
     snout.rotateX(Math.PI * 0.5);
-    snout.translate(0, 1.00, 0.98);
-    const leftEar = new THREE.ConeGeometry(0.06, 0.19, 4);
+    snout.translate(0, 1.0, 0.99);
+    const leftEar = new THREE.ConeGeometry(0.055, 0.20, 5);
     leftEar.translate(-0.09, 1.22, 0.66);
-    const rightEar = new THREE.ConeGeometry(0.06, 0.19, 4);
+    const rightEar = new THREE.ConeGeometry(0.055, 0.20, 5);
     rightEar.translate(0.09, 1.22, 0.66);
-    const tail = new THREE.ConeGeometry(0.10, 0.58, 6);
+    const tail = new THREE.ConeGeometry(0.115, 0.62, 7);
     tail.rotateX(-Math.PI * 0.38);
-    tail.translate(0, 0.68, -0.76);
+    tail.translate(0, 0.68, -0.78);
 
     const legs: THREE.BufferGeometry[] = [];
     const legCoords: Array<[number, number]> = [
-      [-0.15, 0.40],
-      [0.15, 0.40],
-      [-0.14, -0.40],
-      [0.14, -0.40],
+      [-0.15, 0.4],
+      [0.15, 0.4],
+      [-0.14, -0.4],
+      [0.14, -0.4],
     ];
     for (let i = 0; i < legCoords.length; i++) {
-      const leg = new THREE.BoxGeometry(0.11, 0.56, 0.11);
-      leg.translate(legCoords[i][0], 0.28, legCoords[i][1]);
-      legs.push(leg);
+      const upperLeg = new THREE.CylinderGeometry(0.068, 0.054, 0.30, 6);
+      upperLeg.translate(legCoords[i][0], 0.42, legCoords[i][1]);
+      const lowerLeg = new THREE.CylinderGeometry(0.048, 0.042, 0.30, 6);
+      lowerLeg.translate(legCoords[i][0], 0.15, legCoords[i][1] + 0.02);
+      legs.push(upperLeg, lowerLeg);
     }
 
     this.wolfBodyGeo = mergeWolfParts([
       chest,
       haunch,
+      ruff,
       neck,
       skull,
       snout,
@@ -402,19 +181,20 @@ export class WolfPackSystem {
       ...legs,
     ]);
 
-    // Pair of subtle emissive nocturnal eyes (reads as sharp glowing glyphs in Pure ASCII!)
     const leftEye = new THREE.BoxGeometry(0.055, 0.045, 0.055);
     leftEye.translate(-0.085, 1.06, 0.89);
     const rightEye = new THREE.BoxGeometry(0.055, 0.045, 0.055);
     rightEye.translate(0.085, 1.06, 0.89);
     this.wolfEyesGeo = mergeWolfParts([leftEye, rightEye]);
 
-    this.wolfMat = new THREE.MeshStandardMaterial({
-      color: 0xffffff,
-      emissive: 0x162230,
-      emissiveIntensity: 0.52,
-      roughness: 0.72,
-      metalness: 0.08,
+    // 100% AsciiSurfaceMaterial (`wildlifeDarkCoat`) with 512 PBR fur relief — zero white plastic wolves!
+    this.wolfMat = new AsciiSurfaceMaterial({
+      atlas: surfaceAtlas,
+      lightRegistry: this.lightRegistry,
+      preset: 'wildlifeDarkCoat',
+      pbrSet: opts.pbrTextures?.organicFurFeather,
+      normalScale: 1.15,
+      triplanarScale: 8.8,
     });
 
     this.wolfEyeMat = new THREE.MeshBasicMaterial({
@@ -425,6 +205,7 @@ export class WolfPackSystem {
     this.bodyInstanced = new THREE.InstancedMesh(this.wolfBodyGeo, this.wolfMat, MAX_WOLVES);
     this.bodyInstanced.count = 0;
     this.bodyInstanced.frustumCulled = false;
+    this.bodyInstanced.userData.skipNormalPass = true;
 
     this.eyesInstanced = new THREE.InstancedMesh(this.wolfEyesGeo, this.wolfEyeMat, MAX_WOLVES);
     this.eyesInstanced.count = 0;
@@ -436,21 +217,25 @@ export class WolfPackSystem {
 
   public onChunkLoaded(chunkKey: string, chunkX: number, chunkZ: number, biome: BiomeId): void {
     if (this.disposed || this.packsByChunk.has(chunkKey)) return;
+    if (this.activePacks.length >= MAX_ACTIVE_PACKS) return;
+
+    // Strict biome binding: distant wolf packs belong exclusively to `shadow_forest`
+    if (biome !== 'shadow_forest') return;
 
     const rng = mulberry32(hash2DInt(chunkX, chunkZ, (this.heightfield.seed + 63241) | 0));
-    const isStarter = chunkX === 0 && chunkZ === 0;
-    const isWolfBiome = biome === 'bamboo_forest' || biome === 'highland_shrine' || biome === 'misty_valley';
-    if (!isStarter && (!isWolfBiome || rng() > 0.55)) return;
+    if (rng() > 0.58) return;
 
     const minX = chunkX * OPEN_WORLD_CHUNK_SIZE;
     const minZ = chunkZ * OPEN_WORLD_CHUNK_SIZE;
-    const homeX = isStarter ? -7.5 : minX + 12 + rng() * (OPEN_WORLD_CHUNK_SIZE - 24);
-    const homeZ = isStarter ? -13.5 : minZ + 12 + rng() * (OPEN_WORLD_CHUNK_SIZE - 24);
+    const isStarter = chunkX === 0 && chunkZ === 0;
+    // Keep starter shadow_forest pack prowling at a safe atmospheric distance from spawn (0, 2)
+    const homeX = isStarter ? -16.5 : minX + 12 + rng() * (OPEN_WORLD_CHUNK_SIZE - 24);
+    const homeZ = isStarter ? -19.5 : minZ + 12 + rng() * (OPEN_WORLD_CHUNK_SIZE - 24);
 
     const centerSample = this.heightfield.sampleTerrain(homeX, homeZ);
-    if (!isStarter && (centerSample.isWater || centerSample.padBlend > 0.35)) return;
+    if (centerSample.isWater || centerSample.padBlend > 0.35) return;
 
-    const packSize = isStarter ? 4 : 3 + Math.floor(rng() * 2);
+    const packSize = 3 + Math.floor(rng() * 2); // 3-4 wolves
     const packId = `wolfpack_${chunkKey}`;
     const members: WolfMemberState[] = [];
 
@@ -485,7 +270,7 @@ export class WolfPackSystem {
       biome,
       homeX,
       homeZ,
-      patrolRadius: isStarter ? 7.0 : 9.5,
+      patrolRadius: 9.5,
       patrolAngle: rng() * Math.PI * 2,
       packState: 'patrol',
       stateTimer: 5.5 + rng() * 6.0,
@@ -576,9 +361,12 @@ export class WolfPackSystem {
       for (let i = 0; i < pack.members.length && placed < MAX_WOLVES; i++) {
         const w = pack.members[i];
         const isAlpha = w.role === 'alpha';
-        const scale = isAlpha ? 1.16 : 0.94;
+        const scale = isAlpha ? 1.15 : 0.94;
         const speed = Math.hypot(w.vx, w.vz);
-        const strideBob = speed > 0.35 ? Math.abs(Math.sin(w.animPhase)) * (w.state === 'flee' ? 0.18 : 0.08) : 0;
+        const strideBob =
+          speed > 0.35
+            ? Math.abs(Math.sin(w.animPhase)) * (w.state === 'flee' ? 0.18 : 0.08)
+            : 0;
 
         _dummy.position.set(w.x, w.y + strideBob, w.z);
         _euler.set(w.headPitch * 0.35, w.yaw, 0, 'YXZ');
@@ -589,21 +377,20 @@ export class WolfPackSystem {
         this.bodyInstanced.setMatrixAt(placed, _dummy.matrix);
         this.eyesInstanced.setMatrixAt(placed, _dummy.matrix);
 
-        // Alpha has moonlit silver-ash fur; Betas have darker nocturnal slate-indigo coats
+        // Restrained nocturnal fur modulation over `wildlifeDarkCoat` ASCII material
         if (isAlpha) {
-          _tmpColor.setHex(0x9fb2c6);
+          _tmpColor.setHex(0xa8bacb);
         } else {
-          _tmpColor.setHex(0x63768a);
+          _tmpColor.setHex(0x6b7e92);
         }
         this.bodyInstanced.setColorAt(placed, _tmpColor);
 
-        // Eyes flare brighter amber-crimson when stalking/encircling, pale amber when patrolling
         if (w.state === 'encircle' || w.state === 'stalk') {
-          _tmpColor.setRGB(2.4, 1.05, 0.38);
+          _tmpColor.setRGB(2.2, 0.95, 0.34);
         } else if (w.state === 'howl_rally') {
-          _tmpColor.setRGB(1.4, 1.95, 2.3);
+          _tmpColor.setRGB(1.3, 1.85, 2.2);
         } else {
-          _tmpColor.setRGB(1.9, 1.45, 0.55);
+          _tmpColor.setRGB(1.75, 1.32, 0.48);
         }
         this.eyesInstanced.setColorAt(placed, _tmpColor);
         placed++;
@@ -633,5 +420,11 @@ export class WolfPackSystem {
     this.wolfEyesGeo.dispose();
     this.wolfMat.dispose();
     this.wolfEyeMat.dispose();
+    if (this.ownedAtlas) {
+      this.ownedAtlas.dispose();
+    }
+    if (this.ownsLightRegistry) {
+      this.lightRegistry.dispose();
+    }
   }
 }

@@ -5,10 +5,39 @@ import {
   FOLIAGE_GLYPH_CHARS,
   SEMANTIC_ASCII_ROWS,
   SEMANTIC_ATLAS_COLS,
+  SURFACE_BARK_RAMP,
+  SURFACE_CRIMSON_RAMP,
+  SURFACE_DASH_RAMP,
+  SURFACE_FLAME_RAMP,
+  SURFACE_FOOTPRINT_RAMP,
+  SURFACE_GOLD_RAMP,
+  SURFACE_HERO_RAMP,
+  SURFACE_INDIGO_RAMP,
+  SURFACE_SPELL_RAMP,
+  SURFACE_STONE_RAMP,
+  SURFACE_WATER_RAMP,
   getCharsetSemanticRows,
 } from './asciiMath';
 
 export const RICH_SURFACE_ASCII_RAMP = ' .,:;-~=+*<>rcso0aex#%&@';
+
+export interface SurfaceAtlasBundle {
+  heroAtlas: GlyphAtlasGenerator;
+  stoneAtlas: GlyphAtlasGenerator;
+  barkAtlas: GlyphAtlasGenerator;
+  waterAtlas: GlyphAtlasGenerator;
+  dashAtlas: GlyphAtlasGenerator;
+  flameAtlas: GlyphAtlasGenerator;
+  dispose: () => void;
+}
+
+export interface SamuraiArmorAtlasBundle {
+  crimsonAtlas: GlyphAtlasGenerator;
+  indigoAtlas: GlyphAtlasGenerator;
+  goldAtlas: GlyphAtlasGenerator;
+  footprintAtlas: GlyphAtlasGenerator;
+  dispose: () => void;
+}
 
 export interface GlyphAtlasOptions {
   ramp?: string;
@@ -144,9 +173,9 @@ export class GlyphAtlasGenerator {
     const { rows } = getCharsetSemanticRows(charset);
     return new GlyphAtlasGenerator({
       rows,
-      glyphWidth: 24,
-      glyphHeight: 32,
-      fontWeight: 480,
+      glyphWidth: 28,
+      glyphHeight: 36,
+      fontWeight: 540,
       strokeReinforcement: 0.0,
       linearScreenFilter: true,
       sortRowsByInkDensity: charset === 'precision',
@@ -161,17 +190,17 @@ export class GlyphAtlasGenerator {
   }
 
   /**
-   * Builds a razor-sharp high-res (`48×64` px/glyph) single-row atlas dedicated to
+   * Builds a razor-sharp high-res (`64×80` px/glyph) single-row atlas dedicated to
    * Layer-2 3D overlapping characters: grass (`I`, `|`, `i`, `/`, `\`), tree canopy
    * (`^`, `*`, `v`, `~`, `+`), and slanted rain (`|`, `:`, `'`).
    */
   public static createFoliageGlyphAtlas(maxAnisotropy = 8): GlyphAtlasGenerator {
     return new GlyphAtlasGenerator({
       ramp: FOLIAGE_GLYPH_CHARS,
-      glyphWidth: 48,
-      glyphHeight: 64,
-      fontWeight: 500,
-      strokeReinforcement: 0.25,
+      glyphWidth: 64,
+      glyphHeight: 80,
+      fontWeight: 560,
+      strokeReinforcement: 0.16,
       maxAnisotropy,
       linearScreenFilter: true,
     });
@@ -182,8 +211,110 @@ export class GlyphAtlasGenerator {
       ramp: DEFAULT_ASCII_RAMP,
       glyphWidth: 32,
       glyphHeight: 48,
-      fontWeight: 600,
+      fontWeight: 620,
     });
+  }
+
+  /**
+   * Builds a dedicated 1-row mipmapped strip atlas (64×80 px/glyph) for 3D Surface-Space ASCII
+   * materials with zero vertical mip-bleed and ClampToEdge wrapping.
+   */
+  public static createSurfaceStripAtlas(
+    ramp: string,
+    maxAnisotropy = 8,
+    fontWeight = 680,
+    strokeReinforcement = 0.14,
+    linearScreenFilter = true
+  ): GlyphAtlasGenerator {
+    return new GlyphAtlasGenerator({
+      ramp,
+      glyphWidth: 64,
+      glyphHeight: 80,
+      fontWeight,
+      strokeReinforcement,
+      maxAnisotropy,
+      linearScreenFilter,
+    });
+  }
+
+  /**
+   * Builds the dedicated razor-sharp 16-glyph Spell VFX atlas (` -=/\I[]08#%@*+`)
+   * for monumental 3D ASCII flame curtains, celestial pillars, rune domes, and blade arcs.
+   */
+  public static createSpellGlyphAtlas(maxAnisotropy = 8): GlyphAtlasGenerator {
+    return GlyphAtlasGenerator.createSurfaceStripAtlas(
+      SURFACE_SPELL_RAMP,
+      maxAnisotropy,
+      720,
+      0.20,
+      true
+    );
+  }
+
+  public static createSurfaceAtlasBundle(maxAnisotropy = 8): SurfaceAtlasBundle {
+    const heroAtlas = GlyphAtlasGenerator.createSurfaceStripAtlas(SURFACE_HERO_RAMP, maxAnisotropy, 680, 0.18);
+    const stoneAtlas = GlyphAtlasGenerator.createSurfaceStripAtlas(SURFACE_STONE_RAMP, maxAnisotropy, 600, 0.14);
+    const barkAtlas = GlyphAtlasGenerator.createSurfaceStripAtlas(SURFACE_BARK_RAMP, maxAnisotropy, 640, 0.18);
+    const waterAtlas = GlyphAtlasGenerator.createSurfaceStripAtlas(SURFACE_WATER_RAMP, maxAnisotropy, 660, 0.20, false);
+    const dashAtlas = GlyphAtlasGenerator.createSurfaceStripAtlas(SURFACE_DASH_RAMP, maxAnisotropy, 760, 0.34, false);
+    const flameAtlas = GlyphAtlasGenerator.createSurfaceStripAtlas(SURFACE_FLAME_RAMP, maxAnisotropy, 700, 0.24);
+
+    return {
+      heroAtlas,
+      stoneAtlas,
+      barkAtlas,
+      waterAtlas,
+      dashAtlas,
+      flameAtlas,
+      dispose: () => {
+        heroAtlas.dispose();
+        stoneAtlas.dispose();
+        barkAtlas.dispose();
+        waterAtlas.dispose();
+        dashAtlas.dispose();
+        flameAtlas.dispose();
+      },
+    };
+  }
+
+  public static createSamuraiArmorAtlasBundle(maxAnisotropy = 8): SamuraiArmorAtlasBundle {
+    const crimsonAtlas = GlyphAtlasGenerator.createSurfaceStripAtlas(
+      SURFACE_CRIMSON_RAMP,
+      maxAnisotropy,
+      680,
+      0.16
+    );
+    const indigoAtlas = GlyphAtlasGenerator.createSurfaceStripAtlas(
+      SURFACE_INDIGO_RAMP,
+      maxAnisotropy,
+      660,
+      0.16
+    );
+    const goldAtlas = GlyphAtlasGenerator.createSurfaceStripAtlas(
+      SURFACE_GOLD_RAMP,
+      maxAnisotropy,
+      600,
+      0.12
+    );
+    const footprintAtlas = GlyphAtlasGenerator.createSurfaceStripAtlas(
+      SURFACE_FOOTPRINT_RAMP,
+      maxAnisotropy,
+      660,
+      0.16
+    );
+
+    return {
+      crimsonAtlas,
+      indigoAtlas,
+      goldAtlas,
+      footprintAtlas,
+      dispose: () => {
+        crimsonAtlas.dispose();
+        indigoAtlas.dispose();
+        goldAtlas.dispose();
+        footprintAtlas.dispose();
+      },
+    };
   }
 
   public getSemanticColumnCount(): number {

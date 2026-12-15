@@ -1,9 +1,11 @@
 import * as THREE from 'three';
 import { mergeGeometries } from 'three/addons/utils/BufferGeometryUtils.js';
 import { createNoise2D } from 'simplex-noise';
-import { MAX_SURFACE_POINT_LIGHTS, SceneLightRegistry } from './AsciiSurfaceMaterial';
+import { AsciiSurfaceMaterial, MAX_SURFACE_POINT_LIGHTS, SceneLightRegistry } from './AsciiSurfaceMaterial';
 import { GlyphAtlasGenerator } from './GlyphAtlasGenerator';
-import { FOLIAGE_GLYPH_CHARS, GrassGlyphMode } from './asciiMath';
+import { ProceduralPbrTextureSet } from './ProceduralTextureLibrary';
+import { FOLIAGE_GLYPH_CHARS, GrassGlyphMode, SURFACE_BARK_RAMP, wrapToroidalCoord } from './asciiMath';
+export { wrapToroidalCoord };
 
 export interface CharacterGrassFieldOptions {
   lightRegistry: SceneLightRegistry;
@@ -18,6 +20,8 @@ export interface CharacterGrassFieldOptions {
   tipColorHex?: number;
   getHeight?: (x: number, z: number) => number;
   isExcluded?: (x: number, z: number) => boolean;
+  /** Optional [0..1] organic clustering bias near stone edges, pagoda base, and pond shore. */
+  clusterBias?: (x: number, z: number) => number;
 }
 
 export interface CanopyPadSpec {
@@ -46,11 +50,14 @@ export interface CharacterCanopyCloudOptions {
 export interface OrganicFoliageOptions {
   lightRegistry: SceneLightRegistry;
   foliageAtlas?: GlyphAtlasGenerator;
+  barkAtlas?: GlyphAtlasGenerator;
+  barkTextures?: ProceduralPbrTextureSet;
   grassCount?: number;
   seed?: number;
   areaRadius?: number;
   treePosition?: THREE.Vector3;
   isExcluded?: (x: number, z: number) => boolean;
+  clusterBias?: (x: number, z: number) => number;
 }
 
 function createSeededRng(seed: number): () => number {
@@ -113,9 +120,10 @@ function createOverlappingCharacterTuftGeometry(): THREE.BufferGeometry {
   const indices: number[] = [];
 
   const cards = [
-    { ox: 0.0, oz: 0.0, width: 0.088, height: 0.46, subSeed: 0.0 },
-    { ox: -0.058, oz: 0.044, width: 0.076, height: 0.36, subSeed: 1.0 },
-    { ox: 0.056, oz: -0.042, width: 0.068, height: 0.29, subSeed: 2.0 },
+    { ox: 0.0, oz: 0.0, width: 0.032, height: 0.44, subSeed: 0.0 },
+    { ox: -0.046, oz: 0.034, width: 0.028, height: 0.36, subSeed: 1.0 },
+    { ox: 0.044, oz: -0.032, width: 0.026, height: 0.31, subSeed: 2.0 },
+    { ox: -0.018, oz: -0.044, width: 0.030, height: 0.39, subSeed: 3.0 },
   ];
 
   let vOffset = 0;
@@ -216,8 +224,8 @@ const CHAR_GRASS_VERT = /* glsl */ `
     float flutter = sin(uTime * 5.6 + subPhase * 1.7) * 0.12;
     float sway = (waveA + waveB + flutter) * 0.19 * uWindIntensity * bend;
 
-    // Slight natural fan tilt per sub-card so overlapping I characters visibly layer
-    float fanLean = (aCardParams.z - 1.0) * 0.055 * vHeightT;
+    // Slight natural fan tilt per sub-card so overlapping hairline characters visibly layer
+    float fanLean = (aCardParams.z - 1.5) * 0.042 * vHeightT;
 
     // Physical radial deflection around player position
     vec2 away = worldBase.xz - uPlayerPos.xz;
@@ -313,7 +321,7 @@ const CHAR_GRASS_FRAG = /* glsl */ `
     vec3 lighting = uDirLightColor * uDirLightIntensity * (0.28 + upLight * 0.56);
     lighting += mix(uHemiGroundColor, uHemiSkyColor, vHeightT) * (uHemiIntensity * 0.92);
 
-    // Dynamic warm amber lighting near lanterns, pagoda & hero ability
+    // Dynamic warm amber tip lighting strictly near lanterns (< 2.5 m) + lantern/ability fill
     float warmProximity = 0.0;
     for (int i = 0; i < MAX_POINT_LIGHTS; i++) {
       if (i >= uPointLightCount) break;
@@ -324,18 +332,19 @@ const CHAR_GRASS_FRAG = /* glsl */ `
         float normDist = clamp(dist / maxDist, 0.0, 1.0);
         float falloff = pow(1.0 - normDist * normDist, 2.0);
         float atten = falloff / (1.0 + pow(dist, max(uPointLightDecay[i], 1.0)) * 0.16);
-        lighting += uPointLightColor[i] * atten * (0.35 + vHeightT * 0.55);
+        lighting += uPointLightColor[i] * atten * (0.32 + vHeightT * 0.52);
         float warmth = smoothstep(0.0, 0.3, uPointLightColor[i].r - uPointLightColor[i].b * 0.8);
-        warmProximity += atten * warmth;
+        float nearLantern = 1.0 - smoothstep(0.65, 2.55, dist);
+        warmProximity += atten * warmth * nearLantern;
       }
     }
 
-    float tipMask = smoothstep(0.52, 1.0, vHeightT);
-    vec3 coolRim = vec3(0.24, 0.56, 0.64) * tipMask * 0.095;
-    vec3 warmRim = vec3(1.0, 0.64, 0.24) * clamp(warmProximity * 0.80, 0.0, 1.0) * tipMask * 0.30;
+    float tipMask = smoothstep(0.58, 1.0, vHeightT);
+    vec3 coolRim = vec3(0.11, 0.24, 0.28) * tipMask * 0.032;
+    vec3 warmRim = vec3(1.0, 0.58, 0.22) * clamp(warmProximity * 0.65, 0.0, 1.0) * tipMask * 0.24;
 
-    // Grounded nocturnal value ceiling prevents neon mint-green blowout
-    vec3 lit = min(albedo * lighting * rootAo * 0.96 + coolRim + warmRim, vec3(0.62));
+    // Grounded abyssal nocturnal value ceiling keeps hero, stones & flames cleanly separated
+    vec3 lit = min(albedo * lighting * rootAo * 0.64 + coolRim + warmRim, vec3(0.26));
 
     // Distance fade into dark void (#030508)
     float distFade = 1.0 - exp(-uFogDensity * uFogDensity * vViewDist * vViewDist * 1.25);
@@ -348,6 +357,7 @@ const CHAR_GRASS_FRAG = /* glsl */ `
 const CHAR_CANOPY_VERT = /* glsl */ `
   attribute float aGlyphIdx;
   attribute float aSeed;
+  attribute float aCanopyAO;
 
   uniform float uTime;
   uniform float uWindIntensity;
@@ -357,6 +367,7 @@ const CHAR_CANOPY_VERT = /* glsl */ `
   varying vec2 vUv;
   varying float vGlyphIdx;
   varying float vLocalY;
+  varying float vCanopyAO;
   varying vec3 vWorldPos;
   varying vec3 vInstanceColor;
   varying float vViewDist;
@@ -364,6 +375,7 @@ const CHAR_CANOPY_VERT = /* glsl */ `
   void main() {
     vUv = uv;
     vGlyphIdx = aGlyphIdx;
+    vCanopyAO = aCanopyAO;
 
     vec3 instCol = vec3(1.0);
     vec3 centerWorld = vec3(0.0);
@@ -384,7 +396,7 @@ const CHAR_CANOPY_VERT = /* glsl */ `
     #endif
 
     float centerDist = length(cameraPosition - centerWorld);
-    if (centerDist < 3.0 || centerDist > uMaxDistance) {
+    if (centerDist < 2.8 || centerDist > uMaxDistance) {
       vLocalY = localY;
       vWorldPos = centerWorld;
       vInstanceColor = instCol;
@@ -399,9 +411,9 @@ const CHAR_CANOPY_VERT = /* glsl */ `
 
     vec3 camRight = vec3(viewMatrix[0][0], viewMatrix[1][0], viewMatrix[2][0]);
     vec3 camUp = vec3(viewMatrix[0][1], viewMatrix[1][1], viewMatrix[2][1]);
-    float nearFade = smoothstep(3.0, 5.4, centerDist);
-    float sz = instScale * uGlyphScale * nearFade;
-    vec3 worldPos = centerWorld + camRight * (position.x * sz) + camUp * (position.y * sz * 1.15);
+    float nearFade = smoothstep(2.6, 5.2, centerDist);
+    float sz = min(instScale * uGlyphScale * nearFade, centerDist * 0.033);
+    vec3 worldPos = centerWorld + camRight * (position.x * sz) + camUp * (position.y * sz * 1.14);
 
     vLocalY = localY;
     vWorldPos = worldPos;
@@ -448,6 +460,7 @@ const CHAR_CANOPY_FRAG = /* glsl */ `
   varying vec2 vUv;
   varying float vGlyphIdx;
   varying float vLocalY;
+  varying float vCanopyAO;
   varying vec3 vWorldPos;
   varying vec3 vInstanceColor;
   varying float vViewDist;
@@ -462,16 +475,19 @@ const CHAR_CANOPY_FRAG = /* glsl */ `
     vec2 safeUv = mix(vec2(0.05), vec2(0.95), vUv);
     float u = (floor(vGlyphIdx) + safeUv.x) / max(uAtlasCount, 1.0);
     float rawInk = texture2D(uFoliageAtlas, vec2(u, safeUv.y)).r;
-    float glyphAlpha = smoothstep(0.36, 0.58, rawInk);
+    float glyphAlpha = smoothstep(0.38, 0.60, rawInk);
     if (glyphAlpha < 0.45) discard;
 
     float verticalT = clamp((vLocalY - uMinHeightY) / max(uHeightSpanY, 0.5), 0.0, 1.0);
-    // Darker petrol underside blends naturally into the nocturnal forest silhouette
-    vec3 deepPetrol = vec3(0.025, 0.09, 0.11);
-    vec3 albedo = mix(deepPetrol, mix(uBaseColor, uTipColor, pow(verticalT, 1.15)), 0.25 + 0.75 * verticalT) * vInstanceColor;
+    float crownLight = clamp(verticalT * 0.56 + vCanopyAO * 0.56 - 0.08, 0.0, 1.0);
+    // Deep nocturnal petrol inner core -> dark pine midtone -> crisp moonlit cyan-silver outer tips
+    vec3 deepCore = vec3(0.010, 0.038, 0.054);
+    vec3 midCrown = mix(uBaseColor, uTipColor, pow(crownLight, 1.2));
+    vec3 albedo = mix(deepCore, midCrown, 0.16 + 0.84 * crownLight) * vInstanceColor;
 
-    vec3 lighting = uDirLightColor * uDirLightIntensity * (0.30 + verticalT * 0.58);
-    lighting += mix(uHemiGroundColor, uHemiSkyColor, verticalT) * (uHemiIntensity * 0.90);
+    float aoShade = mix(0.26, 1.06, vCanopyAO);
+    vec3 lighting = uDirLightColor * uDirLightIntensity * (0.20 + crownLight * 0.72) * aoShade;
+    lighting += mix(uHemiGroundColor, uHemiSkyColor, crownLight) * (uHemiIntensity * (0.58 + 0.40 * vCanopyAO));
 
     for (int i = 0; i < MAX_POINT_LIGHTS; i++) {
       if (i >= uPointLightCount) break;
@@ -482,11 +498,12 @@ const CHAR_CANOPY_FRAG = /* glsl */ `
         float normDist = clamp(dist / maxDist, 0.0, 1.0);
         float falloff = pow(1.0 - normDist * normDist, 2.0);
         float atten = falloff / (1.0 + pow(dist, max(uPointLightDecay[i], 1.0)) * 0.16);
-        lighting += uPointLightColor[i] * atten * 0.62;
+        lighting += uPointLightColor[i] * atten * (0.34 + 0.40 * vCanopyAO);
       }
     }
 
-    vec3 lit = min(albedo * lighting * 0.92 + vec3(0.12, 0.30, 0.34) * pow(verticalT, 1.4) * 0.14, vec3(0.64));
+    vec3 moonRim = vec3(0.22, 0.48, 0.56) * pow(crownLight, 2.0) * 0.11;
+    vec3 lit = min(albedo * lighting * 0.76 + moonRim, vec3(0.42));
     float distFade = 1.0 - exp(-uFogDensity * uFogDensity * vViewDist * vViewDist * 0.95);
     vec3 finalCol = mix(lit, vec3(0.0005, 0.001, 0.0018), clamp(distFade, 0.0, 0.92));
 
@@ -520,8 +537,8 @@ export class CharacterGrassField {
     this.ownsAtlas = !options.foliageAtlas;
     this.foliageAtlas = options.foliageAtlas ?? GlyphAtlasGenerator.createFoliageGlyphAtlas(4);
 
-    // 3 overlapping 3D character cards per tuft -> 2,400 tufts = 7,200 overlapping 3D 'I's in 1 draw call!
-    const targetCount = Math.min(options.grassCount ?? 2400, 3200);
+    // 4 overlapping hairline 3D character cards per tuft -> dense carpet of whisper-thin streaks in 1 draw call!
+    const targetCount = Math.min(options.grassCount ?? 2400, 3400);
     const areaRadius = options.areaRadius ?? 15.5;
     const rng = createSeededRng(options.seed ?? 7713);
     const noise2D = createNoise2D(createSeededRng((options.seed ?? 7713) + 19));
@@ -548,8 +565,8 @@ export class CharacterGrassField {
         uMaxDistance: { value: options.maxDrawDistance ?? 42.0 },
         uPlayerPos: { value: new THREE.Vector3(0, -100, 0) },
         uPlayerDeflectRadius: { value: 1.85 },
-        uBaseColor: { value: new THREE.Color(options.baseColorHex ?? 0x0c221d) },
-        uTipColor: { value: new THREE.Color(options.tipColorHex ?? 0x1d4d3e) },
+        uBaseColor: { value: new THREE.Color(options.baseColorHex ?? 0x060b0c) },
+        uTipColor: { value: new THREE.Color(options.tipColorHex ?? 0x192629) },
         ...makeLightUniforms(this.lightRegistry),
       },
     });
@@ -562,7 +579,7 @@ export class CharacterGrassField {
 
     const bounds = options.areaBounds;
     let placed = 0;
-    const maxAttempts = targetCount * 4;
+    const maxAttempts = targetCount * 5;
 
     for (let attempt = 0; attempt < maxAttempts && placed < targetCount; attempt++) {
       let x: number;
@@ -579,13 +596,14 @@ export class CharacterGrassField {
 
       if (options.isExcluded && options.isExcluded(x, z)) continue;
 
+      const bias = options.clusterBias ? THREE.MathUtils.clamp(options.clusterBias(x, z), 0, 1) : 0.45;
       const patchNoise = noise2D(x * 0.24, z * 0.24);
-      if (patchNoise < -0.32 && rng() > 0.28) continue;
+      if (patchNoise + bias * 0.42 < -0.22 && rng() > 0.22 + bias * 0.35) continue;
 
-      const clumpSize = 2 + Math.floor(rng() * 3);
+      const clumpSize = 2 + Math.floor(rng() * (bias > 0.62 ? 4 : 3));
       for (let c = 0; c < clumpSize && placed < targetCount; c++) {
-        const bx = x + (rng() - 0.5) * 0.36;
-        const bz = z + (rng() - 0.5) * 0.36;
+        const bx = x + (rng() - 0.5) * 0.28;
+        const bz = z + (rng() - 0.5) * 0.28;
         if (
           bounds &&
           (bx < bounds.minX || bx > bounds.maxX || bz < bounds.minZ || bz > bounds.maxZ)
@@ -594,8 +612,8 @@ export class CharacterGrassField {
         }
         if (options.isExcluded && options.isExcluded(bx, bz)) continue;
 
-        const heightScale = 0.62 + rng() * 0.78 + Math.max(0, patchNoise) * 0.28;
-        const widthScale = 0.78 + rng() * 0.42;
+        const heightScale = 0.58 + rng() * 0.74 + Math.max(0, patchNoise) * 0.24 + bias * 0.14;
+        const widthScale = 0.76 + rng() * 0.38;
         const by = options.getHeight ? options.getHeight(bx, bz) - 0.02 : 0;
 
         _dummy.position.set(bx, by, bz);
@@ -604,12 +622,12 @@ export class CharacterGrassField {
         _dummy.updateMatrix();
         this.mesh.setMatrixAt(placed, _dummy.matrix);
 
-        const warmReed = noise2D(bx * 0.52 + 11, bz * 0.52 - 7) > 0.54;
+        const warmReed = noise2D(bx * 0.52 + 11, bz * 0.52 - 7) > 0.62;
         if (warmReed) {
-          _tmpColor.setRGB(1.02 + rng() * 0.16, 0.94 + rng() * 0.14, 0.68 + rng() * 0.12);
+          _tmpColor.setRGB(0.92 + rng() * 0.14, 0.88 + rng() * 0.12, 0.68 + rng() * 0.10);
         } else {
-          const v = 0.74 + rng() * 0.34;
-          _tmpColor.setRGB(v * 0.80, v * 1.02, v * 0.96);
+          const v = 0.68 + rng() * 0.32;
+          _tmpColor.setRGB(v * 0.78, v * 1.0, v * 0.94);
         }
         this.mesh.setColorAt(placed, _tmpColor);
         placed++;
@@ -621,6 +639,10 @@ export class CharacterGrassField {
     this.mesh.instanceMatrix.needsUpdate = true;
     if (this.mesh.instanceColor) this.mesh.instanceColor.needsUpdate = true;
     this.mesh.computeBoundingSphere();
+    if (placed > 0 && this.mesh.boundingSphere) {
+      this.mesh.boundingSphere.radius += 2.5;
+      this.mesh.frustumCulled = true;
+    }
 
     this.lightRegistry.applyToUniforms(this.material.uniforms);
   }
@@ -701,13 +723,12 @@ export class CharacterCanopyCloud {
     this.geometry = new THREE.PlaneGeometry(1, 1);
     const glyphAttr = new Float32Array(count);
     const seedAttr = new Float32Array(count);
+    const aoAttr = new Float32Array(count);
 
     for (let i = 0; i < count; i++) {
       glyphAttr[i] = canopyGlyphIndices[Math.floor(rng() * canopyGlyphIndices.length)];
       seedAttr[i] = rng();
     }
-    this.geometry.setAttribute('aGlyphIdx', new THREE.InstancedBufferAttribute(glyphAttr, 1));
-    this.geometry.setAttribute('aSeed', new THREE.InstancedBufferAttribute(seedAttr, 1));
 
     this.material = new THREE.ShaderMaterial({
       vertexShader: CHAR_CANOPY_VERT,
@@ -724,10 +745,10 @@ export class CharacterCanopyCloud {
         uUseExternalDepth: { value: 0.0 },
         uTime: { value: 0.0 },
         uWindIntensity: { value: 0.85 },
-        uGlyphScale: { value: options.glyphScale ?? 0.30 },
+        uGlyphScale: { value: options.glyphScale ?? 0.22 },
         uMaxDistance: { value: options.maxDrawDistance ?? 90.0 },
-        uBaseColor: { value: new THREE.Color(options.baseColorHex ?? 0x13393a) },
-        uTipColor: { value: new THREE.Color(options.tipColorHex ?? 0x4b878a) },
+        uBaseColor: { value: new THREE.Color(options.baseColorHex ?? 0x091a1f) },
+        uTipColor: { value: new THREE.Color(options.tipColorHex ?? 0x2a5a64) },
         uMinHeightY: { value: options.minHeightY ?? 2.6 },
         uHeightSpanY: { value: options.heightSpanY ?? 2.8 },
         ...makeLightUniforms(this.lightRegistry),
@@ -745,28 +766,43 @@ export class CharacterCanopyCloud {
 
     for (let i = 0; i < count; i++) {
       const pad = pads[i % pads.length];
+      // Dense branch-hugging layered clusters with minimal stray floating glyphs
       const u = rng() * Math.PI * 2;
-      const r = Math.sqrt(rng());
-      const px = pad.x + Math.cos(u) * r * pad.rx;
-      const py = pad.y + (rng() - 0.45) * pad.ry * (1.18 - r * 0.42);
-      const pz = pad.z + Math.sin(u) * r * pad.rz;
+      const r = 0.14 + 0.80 * Math.pow(rng(), 0.62);
+      const lobeJitter = 0.88 + 0.18 * Math.sin(u * 3.0 + (i % 7) * 1.1);
+      const yNorm = (rng() - 0.44) * 1.85;
+      const px = pad.x + Math.cos(u) * r * lobeJitter * pad.rx;
+      const py = pad.y + yNorm * 0.50 * pad.ry * (1.12 - r * 0.34);
+      const pz = pad.z + Math.sin(u) * r * lobeJitter * pad.rz;
 
-      const s = 0.72 + rng() * 0.68;
+      const s = 0.72 + rng() * 0.54;
       _dummy.position.set(px, py, pz);
       _dummy.rotation.set(0, 0, 0);
       _dummy.scale.set(s, s, s);
       _dummy.updateMatrix();
       this.mesh.setMatrixAt(i, _dummy.matrix);
 
+      // Inner / underside leaves sit in dark ambient occlusion; outer upper tips catch moonlight
+      const ao = THREE.MathUtils.clamp(0.14 + r * 0.56 + yNorm * 0.34, 0.06, 1.0);
+      aoAttr[i] = ao;
+
       const heightGlow = THREE.MathUtils.clamp((py - minY) / spanY, 0, 1);
-      const shade = 0.62 + heightGlow * 0.56 + (rng() - 0.5) * 0.16;
-      _tmpColor.setRGB(shade * 0.82, shade * 1.06, shade * 1.08);
+      const shade = 0.54 + heightGlow * 0.42 + ao * 0.22 + (rng() - 0.5) * 0.14;
+      _tmpColor.setRGB(shade * 0.80, shade * 1.04, shade * 1.06);
       this.mesh.setColorAt(i, _tmpColor);
     }
+
+    this.geometry.setAttribute('aGlyphIdx', new THREE.InstancedBufferAttribute(glyphAttr, 1));
+    this.geometry.setAttribute('aSeed', new THREE.InstancedBufferAttribute(seedAttr, 1));
+    this.geometry.setAttribute('aCanopyAO', new THREE.InstancedBufferAttribute(aoAttr, 1));
 
     this.mesh.instanceMatrix.needsUpdate = true;
     if (this.mesh.instanceColor) this.mesh.instanceColor.needsUpdate = true;
     this.mesh.computeBoundingSphere();
+    if (this.mesh.boundingSphere) {
+      this.mesh.boundingSphere.radius += 2.5;
+      this.mesh.frustumCulled = true;
+    }
     this.lightRegistry.applyToUniforms(this.material.uniforms);
   }
 
@@ -813,8 +849,10 @@ export class OrganicFoliageSystem {
   public readonly heroTreeGroup = new THREE.Group();
 
   private readonly ownsAtlas: boolean;
+  private readonly ownsBarkAtlas: boolean;
   private readonly foliageAtlas: GlyphAtlasGenerator;
-  private readonly barkMaterial: THREE.MeshStandardMaterial;
+  private readonly barkAtlas: GlyphAtlasGenerator;
+  private readonly barkMaterial: AsciiSurfaceMaterial;
   private readonly barkGeometry: THREE.BufferGeometry;
   private windIntensity = 1.0;
   private disposed = false;
@@ -822,24 +860,31 @@ export class OrganicFoliageSystem {
   constructor(options: OrganicFoliageOptions) {
     this.ownsAtlas = !options.foliageAtlas;
     this.foliageAtlas = options.foliageAtlas ?? GlyphAtlasGenerator.createFoliageGlyphAtlas(4);
+    this.ownsBarkAtlas = !options.barkAtlas;
+    this.barkAtlas =
+      options.barkAtlas ?? GlyphAtlasGenerator.createSurfaceStripAtlas(SURFACE_BARK_RAMP, 4, 640, 0.26);
 
     // 1. Overlapping 3D Character Grass Field (1 draw call)
     this.grassField = new CharacterGrassField({
       lightRegistry: options.lightRegistry,
       foliageAtlas: this.foliageAtlas,
-      grassCount: options.grassCount ?? 2400,
+      grassCount: options.grassCount ?? 2600,
       seed: options.seed ?? 7713,
       areaRadius: options.areaRadius ?? 15.5,
       isExcluded: options.isExcluded,
+      clusterBias: options.clusterBias,
     });
     this.grassMesh = this.grassField.mesh;
     this.group.add(this.grassMesh);
 
-    // 2. Hero Pine Tree: Merged Bark Mesh (1 draw call, Layer 1) + 3D Character Canopy (1 draw call, Layer 2)
-    this.barkMaterial = new THREE.MeshStandardMaterial({
-      color: 0x261f1e,
-      roughness: 0.88,
-      metalness: 0.06,
+    // 2. Hero Pine Tree: 100% ASCII Integrated Bark Mesh (1 draw call, Layer 1) + 3D Character Canopy (1 draw call, Layer 2)
+    this.barkMaterial = new AsciiSurfaceMaterial({
+      atlas: this.barkAtlas,
+      lightRegistry: options.lightRegistry,
+      preset: 'barkAscii',
+      pbrSet: options.barkTextures,
+      normalScale: 1.05,
+      tileScale: [12, 12],
     });
 
     const treePos = options.treePosition ?? new THREE.Vector3(-6.2, 0, -1.2);
@@ -892,7 +937,21 @@ export class OrganicFoliageSystem {
 
     const rawTubes: THREE.BufferGeometry[] = branchSpecs.map((spec) => {
       const curve = new THREE.CatmullRomCurve3(spec.points);
-      const tube = new THREE.TubeGeometry(curve, 14, spec.radius, 7, false);
+      const tube = new THREE.TubeGeometry(curve, 16, spec.radius, 8, false);
+      const branchLen = curve.getLength();
+      const uvAttr = tube.attributes.uv as THREE.BufferAttribute | undefined;
+      if (uvAttr) {
+        // TubeGeometry sets uv.x along branch length and uv.y around circumference.
+        // Swap & scale so vertical bark characters (|, :, ;, !, #) orient vertically along trunk/branches.
+        const circumTiles = Math.max(0.85, spec.radius * 4.5);
+        const lengthTiles = Math.max(1.0, branchLen * 0.72);
+        for (let i = 0; i < uvAttr.count; i++) {
+          const alongU = uvAttr.getX(i);
+          const aroundV = uvAttr.getY(i);
+          uvAttr.setXY(i, aroundV * circumTiles, alongU * lengthTiles);
+        }
+        uvAttr.needsUpdate = true;
+      }
       return tube.index ? tube.toNonIndexed() : tube;
     });
     const mergedBark = mergeGeometries(rawTubes, false);
@@ -905,24 +964,24 @@ export class OrganicFoliageSystem {
     this.heroTreeGroup.add(barkMesh);
 
     const padCenters: CanopyPadSpec[] = [
-      { x: 0.85, y: 4.95, z: -0.15, rx: 1.55, ry: 0.56, rz: 1.4 },
-      { x: 2.65, y: 3.18, z: 1.05, rx: 1.60, ry: 0.48, rz: 1.32 },
-      { x: -1.55, y: 3.72, z: 1.15, rx: 1.48, ry: 0.50, rz: 1.32 },
-      { x: 2.15, y: 4.38, z: -1.15, rx: 1.38, ry: 0.48, rz: 1.22 },
-      { x: -1.05, y: 5.08, z: -0.9, rx: 1.28, ry: 0.46, rz: 1.18 },
-      { x: 0.45, y: 3.92, z: 0.75, rx: 1.22, ry: 0.46, rz: 1.15 },
-      { x: -0.25, y: 4.38, z: -0.1, rx: 1.32, ry: 0.50, rz: 1.22 },
+      { x: 0.85, y: 4.88, z: -0.15, rx: 1.48, ry: 0.56, rz: 1.32 },
+      { x: 2.68, y: 3.12, z: 1.02, rx: 1.48, ry: 0.48, rz: 1.24 },
+      { x: -1.52, y: 3.68, z: 1.12, rx: 1.40, ry: 0.50, rz: 1.24 },
+      { x: 2.18, y: 4.34, z: -1.14, rx: 1.32, ry: 0.48, rz: 1.18 },
+      { x: -1.04, y: 5.04, z: -0.90, rx: 1.24, ry: 0.46, rz: 1.12 },
+      { x: 0.55, y: 3.85, z: 0.55, rx: 1.18, ry: 0.46, rz: 1.10 },
+      { x: -0.15, y: 4.36, z: -0.08, rx: 1.26, ry: 0.50, rz: 1.16 },
     ];
 
     this.canopyCloud = new CharacterCanopyCloud({
       lightRegistry: options.lightRegistry,
       foliageAtlas: this.foliageAtlas,
       pads: padCenters,
-      count: 460,
+      count: 760,
       seed: (options.seed ?? 7713) + 101,
-      minHeightY: 2.6,
-      heightSpanY: 2.8,
-      glyphScale: 0.30,
+      minHeightY: 2.55,
+      heightSpanY: 2.9,
+      glyphScale: 0.22,
     });
     this.heroTreeGroup.add(this.canopyCloud.mesh);
 
@@ -976,6 +1035,234 @@ export class OrganicFoliageSystem {
     if (this.ownsAtlas) {
       this.foliageAtlas.dispose();
     }
+    if (this.ownsBarkAtlas) {
+      this.barkAtlas.dispose();
+    }
     this.group.clear();
+  }
+}
+
+
+
+function hashGrid2D(ix: number, iz: number, seed: number): number {
+  let h = (Math.imul(ix, 374761393) + Math.imul(iz, 668265263) + Math.imul(seed, 1442695041)) | 0;
+  h = Math.imul(h ^ (h >>> 13), 1274126177);
+  return ((h ^ (h >>> 16)) >>> 0) / 4294967296;
+}
+
+export interface PlayerFollowGrassCarpetOptions {
+  lightRegistry: SceneLightRegistry;
+  foliageAtlas?: GlyphAtlasGenerator;
+  gridSide?: number;
+  cellSpacing?: number;
+  seed?: number;
+  baseColorHex?: number;
+  tipColorHex?: number;
+  getHeight: (x: number, z: number) => number;
+  isExcluded?: (x: number, z: number) => boolean;
+}
+
+/**
+ * 1-Draw-Call Toroidal Player-Follow Ultra-Dark Grass Carpet (`InstancedMesh`):
+ * - Keeps a dense, continuous 22×22 m carpet of hairline `I|i` dark grass tufts immediately around the player
+ * - Toroidally wraps only newly exposed rows/columns whenever the player crosses a `cellSpacing` grid step
+ * - Zero heap allocations in `update()` / `setPlayerPosition()`, strict `.dispose()`.
+ */
+export class PlayerFollowGrassCarpet {
+  public readonly mesh: THREE.InstancedMesh;
+
+  private readonly lightRegistry: SceneLightRegistry;
+  private readonly ownsAtlas: boolean;
+  private readonly foliageAtlas: GlyphAtlasGenerator;
+  private readonly geometry: THREE.BufferGeometry;
+  private readonly material: THREE.ShaderMaterial;
+  private readonly gridSide: number;
+  private readonly cellSpacing: number;
+  private readonly seed: number;
+  private readonly getHeight: (x: number, z: number) => number;
+  private readonly isExcluded?: (x: number, z: number) => boolean;
+  private readonly totalSlots: number;
+
+  private centerCellX = Number.NaN;
+  private centerCellZ = Number.NaN;
+  private overlapDensity = 1.0;
+  private disposed = false;
+
+  constructor(options: PlayerFollowGrassCarpetOptions) {
+    this.lightRegistry = options.lightRegistry;
+    this.ownsAtlas = !options.foliageAtlas;
+    this.foliageAtlas = options.foliageAtlas ?? GlyphAtlasGenerator.createFoliageGlyphAtlas(4);
+    this.gridSide = Math.max(16, Math.min(48, Math.floor(options.gridSide ?? 40)));
+    this.cellSpacing = options.cellSpacing ?? 0.54;
+    this.seed = options.seed ?? 9187;
+    this.getHeight = options.getHeight;
+    this.isExcluded = options.isExcluded;
+    this.totalSlots = this.gridSide * this.gridSide;
+
+    this.geometry = createOverlappingCharacterTuftGeometry();
+
+    const maxDist = this.gridSide * this.cellSpacing * 0.58;
+    this.material = new THREE.ShaderMaterial({
+      vertexShader: CHAR_GRASS_VERT,
+      fragmentShader: CHAR_GRASS_FRAG,
+      side: THREE.DoubleSide,
+      transparent: false,
+      depthWrite: true,
+      toneMapped: false,
+      uniforms: {
+        uFoliageAtlas: { value: this.foliageAtlas.screenTexture },
+        uAtlasCount: { value: FOLIAGE_GLYPH_CHARS.length },
+        uGlyphMode: { value: 1.0 }, // 'I|i' fine hairline blades
+        uSceneDepthTexture: { value: null },
+        uCompositeResolution: { value: new THREE.Vector2(1, 1) },
+        uUseExternalDepth: { value: 0.0 },
+        uTime: { value: 0.0 },
+        uWindIntensity: { value: 1.0 },
+        uBladeScale: { value: 0.96 },
+        uMaxDistance: { value: maxDist },
+        uPlayerPos: { value: new THREE.Vector3(0, -100, 0) },
+        uPlayerDeflectRadius: { value: 1.75 },
+        uBaseColor: { value: new THREE.Color(options.baseColorHex ?? 0x030607) },
+        uTipColor: { value: new THREE.Color(options.tipColorHex ?? 0x101c1f) },
+        ...makeLightUniforms(this.lightRegistry),
+      },
+    });
+    this.material.userData.usesSceneDepthOcclusion = true;
+
+    this.mesh = new THREE.InstancedMesh(this.geometry, this.material, this.totalSlots);
+    this.mesh.userData.isAsciiOverlayLayer = true;
+    this.mesh.userData.skipNormalPass = true;
+    this.mesh.userData.skipWaterReflection = true;
+    this.mesh.frustumCulled = false;
+
+    for (let i = 0; i < this.totalSlots; i++) {
+      _dummy.position.set(0, -100, 0);
+      _dummy.rotation.set(0, 0, 0);
+      _dummy.scale.set(0, 0, 0);
+      _dummy.updateMatrix();
+      this.mesh.setMatrixAt(i, _dummy.matrix);
+      _tmpColor.setRGB(0.78, 0.94, 0.90);
+      this.mesh.setColorAt(i, _tmpColor);
+    }
+    this.mesh.instanceMatrix.needsUpdate = true;
+    if (this.mesh.instanceColor) this.mesh.instanceColor.needsUpdate = true;
+
+    this.lightRegistry.applyToUniforms(this.material.uniforms);
+  }
+
+  private writeSlot(slotX: number, slotZ: number, worldCellX: number, worldCellZ: number): void {
+    const idx = slotZ * this.gridSide + slotX;
+    const h1 = hashGrid2D(worldCellX, worldCellZ, this.seed);
+    const h2 = hashGrid2D(worldCellX, worldCellZ, this.seed + 37);
+    const h3 = hashGrid2D(worldCellX, worldCellZ, this.seed + 91);
+
+    const wx = (worldCellX + 0.14 + h1 * 0.72) * this.cellSpacing;
+    const wz = (worldCellZ + 0.14 + h2 * 0.72) * this.cellSpacing;
+
+    if (this.isExcluded && this.isExcluded(wx, wz)) {
+      _dummy.position.set(wx, -100, wz);
+      _dummy.rotation.set(0, 0, 0);
+      _dummy.scale.set(0, 0, 0);
+      _dummy.updateMatrix();
+      this.mesh.setMatrixAt(idx, _dummy.matrix);
+      return;
+    }
+
+    const wy = this.getHeight(wx, wz) - 0.025;
+    const heightScale = 0.56 + h3 * 0.68;
+    const widthScale = 0.74 + h1 * 0.36;
+
+    _dummy.position.set(wx, wy, wz);
+    _dummy.rotation.set(0, h2 * Math.PI * 2, 0);
+    _dummy.scale.set(widthScale, heightScale, widthScale);
+    _dummy.updateMatrix();
+    this.mesh.setMatrixAt(idx, _dummy.matrix);
+
+    const shade = 0.62 + h3 * 0.36;
+    _tmpColor.setRGB(shade * 0.74, shade * 0.96, shade * 0.92);
+    this.mesh.setColorAt(idx, _tmpColor);
+  }
+
+  public setPlayerPosition(x: number, y: number, z: number): void {
+    if (this.disposed) return;
+    (this.material.uniforms.uPlayerPos.value as THREE.Vector3).set(x, y, z);
+
+    const cx = Math.floor(x / this.cellSpacing);
+    const cz = Math.floor(z / this.cellSpacing);
+    if (cx === this.centerCellX && cz === this.centerCellZ) return;
+
+    const side = this.gridSide;
+    const fullRebuild =
+      !Number.isFinite(this.centerCellX) ||
+      Math.abs(cx - this.centerCellX) >= side ||
+      Math.abs(cz - this.centerCellZ) >= side;
+
+    if (fullRebuild) {
+      for (let sz = 0; sz < side; sz++) {
+        const wcz = wrapToroidalCoord(sz, cz, side);
+        for (let sx = 0; sx < side; sx++) {
+          const wcx = wrapToroidalCoord(sx, cx, side);
+          this.writeSlot(sx, sz, wcx, wcz);
+        }
+      }
+    } else {
+      const prevCx = this.centerCellX;
+      const prevCz = this.centerCellZ;
+      for (let sz = 0; sz < side; sz++) {
+        const wcz = wrapToroidalCoord(sz, cz, side);
+        const prevWcz = wrapToroidalCoord(sz, prevCz, side);
+        const rowChanged = wcz !== prevWcz;
+        for (let sx = 0; sx < side; sx++) {
+          const wcx = wrapToroidalCoord(sx, cx, side);
+          if (rowChanged || wcx !== wrapToroidalCoord(sx, prevCx, side)) {
+            this.writeSlot(sx, sz, wcx, wcz);
+          }
+        }
+      }
+    }
+
+    this.centerCellX = cx;
+    this.centerCellZ = cz;
+    this.mesh.instanceMatrix.needsUpdate = true;
+    if (this.mesh.instanceColor) this.mesh.instanceColor.needsUpdate = true;
+  }
+
+  public setGlyphMode(mode: GrassGlyphMode): void {
+    this.material.uniforms.uGlyphMode.value = grassGlyphModeToInt(mode);
+  }
+
+  public setOverlapDensity(density: number): void {
+    const clamped = Math.max(0.2, Math.min(1.5, density));
+    this.overlapDensity = clamped;
+    const scaleBoost = clamped > 1.0 ? 1.0 + (clamped - 1.0) * 0.36 : 0.82 + clamped * 0.16;
+    this.material.uniforms.uBladeScale.value = scaleBoost;
+  }
+
+  public getOverlapDensity(): number {
+    return this.overlapDensity;
+  }
+
+  public setWindIntensity(intensity: number): void {
+    this.material.uniforms.uWindIntensity.value = Math.max(0, Math.min(3.0, intensity));
+  }
+
+  public setWireframe(wireframe: boolean): void {
+    this.material.wireframe = wireframe;
+  }
+
+  public update(_dt: number, elapsedTime: number): void {
+    if (this.disposed) return;
+    this.material.uniforms.uTime.value = elapsedTime;
+    this.lightRegistry.applyToUniforms(this.material.uniforms);
+  }
+
+  public dispose(): void {
+    if (this.disposed) return;
+    this.disposed = true;
+    this.geometry.dispose();
+    this.material.dispose();
+    if (this.ownsAtlas) {
+      this.foliageAtlas.dispose();
+    }
   }
 }

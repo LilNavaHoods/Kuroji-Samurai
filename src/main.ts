@@ -28,6 +28,7 @@ import {
   StudioPresetDefinition,
   StudioWorkbench,
 } from './ui/DebugOverlay';
+import { CombatNumbersOverlay } from './ui/CombatNumbersOverlay';
 import { SurvivalHUD } from './ui/SurvivalHUD';
 import { OPEN_WORLD_CHUNK_SIZE } from './world/TerrainHeightfield';
 import { DEFAULT_WORLD_SEED } from './world/WorldSeed';
@@ -69,7 +70,10 @@ export function mountAsciiEngine(container: HTMLElement): AsciiEngineHandle {
   let currentWorldSeed = resolveWorldSeedFromSearch(window.location.search, DEFAULT_WORLD_SEED);
 
   const sceneManager = new SceneManager(eventBus);
-  sceneManager.register('test', () => new TestScene(renderer.webgl, renderer.isSoftwareGl, input));
+  sceneManager.register(
+    'test',
+    () => new TestScene(renderer.webgl, renderer.isSoftwareGl, input, eventBus, interactionSfx)
+  );
   sceneManager.register(
     'survival',
     () =>
@@ -104,6 +108,7 @@ export function mountAsciiEngine(container: HTMLElement): AsciiEngineHandle {
   let latestFrameTimeMs = 16.6;
   let hybridState: HybridCalibrationState = { ...DEFAULT_HYBRID_CALIBRATION };
   let survivalHud: SurvivalHUD | null = null;
+  const combatOverlay = new CombatNumbersOverlay(container, eventBus);
 
   const syncDebugState = (): void => {
     const active = sceneManager.getActiveScene();
@@ -121,6 +126,14 @@ export function mountAsciiEngine(container: HTMLElement): AsciiEngineHandle {
     }
 
     const audioState = audioEngine.getState();
+    const hatVisible = active.isHeroHatVisible ? active.isHeroHatVisible() : true;
+    const playerModelMode = active.getPlayerModelMode ? active.getPlayerModelMode() : 'procedural';
+    const glbStatus = active.getPlayerGlbStatus ? active.getPlayerGlbStatus() : null;
+    const playerGlbLabel = glbStatus
+      ? glbStatus.loaded
+        ? `GLB: ${glbStatus.sourceLabel} (${glbStatus.clipCount} clips)`
+        : glbStatus.errorMessage ?? 'Samurai Procedural ativo'
+      : 'Samurai Procedural ativo';
     workbench.update({
       ...renderer.getStats(),
       fps: latestFps,
@@ -131,6 +144,9 @@ export function mountAsciiEngine(container: HTMLElement): AsciiEngineHandle {
       sceneId: active.id,
       audioMuted: audioState.muted,
       audioUnlocked: audioState.unlocked,
+      heroHatVisible: hatVisible,
+      playerModelMode,
+      playerGlbLabel,
     });
   };
 
@@ -163,16 +179,43 @@ export function mountAsciiEngine(container: HTMLElement): AsciiEngineHandle {
   const triggerAbility = (): void => {
     const active = sceneManager.getActiveScene();
     active?.triggerAbility?.();
-    if (active && active.id !== 'openworld') {
-      interactionSfx.playAbilityPulse();
-    }
   };
+
+  const spawnEnemyWave = (): void => {
+    const active = sceneManager.getActiveScene();
+    active?.spawnEnemyWave?.();
+  };
+
+  const unsubChromaticPulse = eventBus.on('vfx:chromaticPulse', ({ strength, duration }) => {
+    renderer.triggerChromaticPulse(strength, duration);
+  });
+
+  const unsubSurvivalSpellSfx = eventBus.on('combat:spellCast', (payload) => {
+    if (sceneManager.getActiveSceneId() !== 'survival') return;
+    if (payload.type === 'sword_slash' && payload.comboStep) {
+      interactionSfx.playSwordSlash(payload.comboStep);
+    } else if (payload.type === 'flame_curtain') {
+      interactionSfx.playFlameCurtainSfx();
+    } else if (payload.type === 'spirit_pillars') {
+      interactionSfx.playSpiritPillarsSfx();
+    } else if (payload.type === 'rune_nova') {
+      interactionSfx.playRuneNovaSfx();
+    }
+  });
 
   const toggleAudioMute = (): void => {
     const muted = audioEngine.toggleMute();
     hybridState = { ...hybridState, audioMuted: muted };
     workbench.setState(hybridState, null);
     syncDebugState();
+  };
+
+  const toggleHeroHat = (): void => {
+    const active = sceneManager.getActiveScene();
+    if (active?.toggleHeroHat) {
+      active.toggleHeroHat();
+      syncDebugState();
+    }
   };
 
   const toggleDebugMode = (): void => {
@@ -236,6 +279,18 @@ export function mountAsciiEngine(container: HTMLElement): AsciiEngineHandle {
     if (typeof partial.rainIntensity === 'number') {
       active?.setRainIntensity?.(partial.rainIntensity);
     }
+    if (typeof partial.sceneryBrightness === 'number') {
+      active?.setSceneryBrightness?.(partial.sceneryBrightness);
+    }
+    if (typeof partial.coatFoldContrast === 'number') {
+      active?.setCoatFoldContrast?.(partial.coatFoldContrast);
+    }
+    if (typeof partial.crimsonArmorGlow === 'number') {
+      active?.setCrimsonArmorGlow?.(partial.crimsonArmorGlow);
+    }
+    if (typeof partial.indigoArmorGlow === 'number') {
+      active?.setIndigoArmorGlow?.(partial.indigoArmorGlow);
+    }
     if (partial.colorMode) {
       renderer.setColorMode(partial.colorMode);
     }
@@ -290,13 +345,13 @@ export function mountAsciiEngine(container: HTMLElement): AsciiEngineHandle {
 
   const resetCalibration = (): void => {
     hybridState = { ...DEFAULT_HYBRID_CALIBRATION };
-    renderer.setRenderMode('PURE_ASCII');
+    renderer.setRenderMode('SURFACE_ASCII_3D');
     renderer.updateCalibration(DEFAULT_ASCII_CALIBRATION);
     renderer.updateBloomConfig(DEFAULT_BLOOM_CONFIG);
     renderer.updateFinalGradeConfig(DEFAULT_FINAL_GRADE_CONFIG);
     renderer.setManualGlitchIntensity(0.0);
     applyCalibrationToActiveScene(hybridState);
-    workbench.setState(hybridState, 'kuroji-micro-hd');
+    workbench.setState(hybridState, 'surface-ascii-3d');
     syncDebugState();
   };
 
@@ -338,12 +393,40 @@ export function mountAsciiEngine(container: HTMLElement): AsciiEngineHandle {
     onSelectScene: (sid) => switchToScene(sid, false),
     onRegenerateOpenWorld: regenerateOpenWorld,
     onToggleAudioMute: toggleAudioMute,
+    onToggleHeroHat: toggleHeroHat,
+    onSelectPlayerModelMode: (mode) => {
+      const active = sceneManager.getActiveScene();
+      if (active?.setPlayerModelMode) {
+        void active.setPlayerModelMode(mode).then(() => syncDebugState());
+      }
+    },
+    onUploadPlayerGlb: (file) => {
+      const active = sceneManager.getActiveScene();
+      if (active?.uploadPlayerGlb) {
+        void active.uploadPlayerGlb(file).then(() => syncDebugState());
+      }
+    },
+    onSpawnEnemyWave: spawnEnemyWave,
     onDrawerToggle: (open) => {
       survivalHud?.setRightInset(open);
     },
   });
   workbench.setWorldSeed(currentWorldSeed);
   const unsubAudioState = audioEngine.onStateChange(() => syncDebugState());
+
+  // Minimalist white circular dashed cursor reticle (pure CSS DOM, zero custom SVG)
+  const reticleEl = document.createElement('div');
+  reticleEl.className =
+    'pointer-events-none fixed top-0 left-0 z-30 w-6 h-6 rounded-full border-2 border-dashed border-[#F8FAFC]/90 flex items-center justify-center opacity-0 transition-opacity duration-75 shadow-[0_0_4px_rgba(2,6,12,0.95)]';
+  reticleEl.setAttribute('aria-hidden', 'true');
+  reticleEl.setAttribute('data-testid', 'cursor-aim-reticle');
+  const reticleDot = document.createElement('span');
+  reticleDot.className = 'block w-[3px] h-[3px] rounded-full bg-[#F8FAFC]';
+  reticleEl.appendChild(reticleDot);
+  container.appendChild(reticleEl);
+  let reticleVisible = false;
+  let lastReticleX = -9999;
+  let lastReticleY = -9999;
 
   const loadScene = (sceneId: SceneId): void => {
     if (survivalHud) {
@@ -352,6 +435,8 @@ export function mountAsciiEngine(container: HTMLElement): AsciiEngineHandle {
     }
 
     const isExplorationScene = sceneId === 'survival' || sceneId === 'openworld';
+    combatOverlay.clear();
+    combatOverlay.setArenaHudMode(sceneId === 'test');
     input.setEnabled(true);
     input.setMouseLookEnabled(isExplorationScene);
     input.resetAll();
@@ -359,6 +444,9 @@ export function mountAsciiEngine(container: HTMLElement): AsciiEngineHandle {
     if (isExplorationScene) {
       survivalHud = new SurvivalHUD(container, eventBus, {
         onSwitchToTestScene: () => switchToScene('test', false),
+        onCastSpell: (key) => {
+          sceneManager.getActiveScene()?.castSpell?.(key);
+        },
       });
       survivalHud.setRightInset(workbench.isDrawerOpen());
     }
@@ -382,7 +470,26 @@ export function mountAsciiEngine(container: HTMLElement): AsciiEngineHandle {
     onUpdate: (dt, elapsedTime) => {
       sceneManager.update(dt, elapsedTime);
       const active = sceneManager.getActiveScene();
+      const ptr = input.getPointerState();
+      const shouldShowReticle = ptr.insideCanvas && !ptr.overUi && !ptr.pointerLocked;
+      if (shouldShowReticle !== reticleVisible) {
+        reticleVisible = shouldShowReticle;
+        reticleEl.classList.toggle('opacity-0', !shouldShowReticle);
+        reticleEl.classList.toggle('opacity-100', shouldShowReticle);
+      }
+      if (shouldShowReticle && (ptr.clientX !== lastReticleX || ptr.clientY !== lastReticleY)) {
+        lastReticleX = ptr.clientX;
+        lastReticleY = ptr.clientY;
+        reticleEl.style.transform = `translate3d(${ptr.clientX - 12}px, ${ptr.clientY - 12}px, 0)`;
+      }
+
       if (active) {
+        combatOverlay.update(
+          dt,
+          active.camera,
+          Math.max(1, container.clientWidth || window.innerWidth),
+          Math.max(1, container.clientHeight || window.innerHeight)
+        );
         if (active.getZoomCellScale) {
           renderer.setZoomCellScale(active.getZoomCellScale());
         } else {
@@ -409,7 +516,7 @@ export function mountAsciiEngine(container: HTMLElement): AsciiEngineHandle {
               windSpeed: hybridState.windIntensity,
               rainIntensity: hybridState.rainIntensity,
               altitudeY: 1.0,
-              biome: active.id === 'survival' ? 'bamboo_forest' : 'highland_shrine',
+              biome: active.id === 'survival' ? 'shadow_forest' : 'highland_cliffs',
               nearProperty: active.id === 'test',
               nearestWater: active.id === 'test' ? { dist: 6, x: 0, z: 2 } : null,
             });
@@ -430,8 +537,8 @@ export function mountAsciiEngine(container: HTMLElement): AsciiEngineHandle {
   });
   gameLoop.start();
 
-  // Keyboard shortcuts: Tab/H (Studio), M (Matrix), R (Camera), I (Telemetry), F1/F2/F3 (Debug/Wireframe)
-  // Character movement & camera (WASD/Arrows, Shift, Space, Q/C, +/-, E, F) are handled by InputManager.
+  // Keyboard shortcuts: Tab (Studio), H (Toggle Kabuto), M (Matrix), Home (Reset Camera), I (Telemetry), F1/F2/F3 (Mode/Wireframe)
+  // Character movement & combat (WASD/Arrows, Shift, Space, Ctrl/RMB, LMB/J, Q/E/R Spells, Z/C Camera, +/-, F) are handled by InputManager.
   const onKeyDown = (event: KeyboardEvent): void => {
     if (event.key === 'Tab') {
       event.preventDefault();
@@ -454,7 +561,7 @@ export function mountAsciiEngine(container: HTMLElement): AsciiEngineHandle {
     if (event.key === 'F2') {
       event.preventDefault();
       setRenderMode(
-        renderer.getRenderMode() === 'LEGACY_SURFACE' ? 'PURE_ASCII' : 'LEGACY_SURFACE'
+        renderer.getRenderMode() === 'SURFACE_ASCII_3D' ? 'PURE_ASCII' : 'SURFACE_ASCII_3D'
       );
       return;
     }
@@ -465,7 +572,7 @@ export function mountAsciiEngine(container: HTMLElement): AsciiEngineHandle {
     }
     if (event.key === 'h' || event.key === 'H') {
       event.preventDefault();
-      workbench.toggleDrawer();
+      toggleHeroHat();
       return;
     }
     if (event.key === 'i' || event.key === 'I') {
@@ -473,7 +580,7 @@ export function mountAsciiEngine(container: HTMLElement): AsciiEngineHandle {
       workbench.toggleTelemetryPanel();
       return;
     }
-    if (event.key === 'r' || event.key === 'R') {
+    if (event.key === 'Home') {
       event.preventDefault();
       resetHeroCamera();
       return;
@@ -481,6 +588,11 @@ export function mountAsciiEngine(container: HTMLElement): AsciiEngineHandle {
     if (event.key === 'v' || event.key === 'V') {
       event.preventDefault();
       toggleAudioMute();
+      return;
+    }
+    if (event.key === 'k' || event.key === 'K') {
+      event.preventDefault();
+      spawnEnemyWave();
     }
   };
 
@@ -504,12 +616,18 @@ export function mountAsciiEngine(container: HTMLElement): AsciiEngineHandle {
     window.removeEventListener('keydown', onKeyDown);
     window.removeEventListener('resize', handleResize);
     unsubAudioState();
+    unsubChromaticPulse();
+    unsubSurvivalSpellSfx();
     ambientSoundscape.dispose();
     audioEngine.dispose();
     input.dispose();
     if (survivalHud) {
       survivalHud.dispose();
       survivalHud = null;
+    }
+    combatOverlay.dispose();
+    if (reticleEl.parentElement) {
+      reticleEl.parentElement.removeChild(reticleEl);
     }
     workbench.dispose();
     sceneManager.dispose();

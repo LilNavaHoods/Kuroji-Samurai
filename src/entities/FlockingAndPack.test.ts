@@ -4,12 +4,12 @@ import {
   BIOME_FLOCK_TUNING,
   FlockingBirdState,
   stepBirdFlock,
-} from './BirdFlockingSystem';
+} from './birdFlockAi';
 import {
   stepWolfPack,
   WolfPackData,
-} from './WolfPackSystem';
-import type { WildlifeStimulus } from './WildlifeSystem';
+} from './wolfPackAi';
+import type { WildlifeStimulus } from './wildlifeAi';
 
 const farStimulus: WildlifeStimulus = {
   playerX: 120,
@@ -28,7 +28,7 @@ describe('BirdFlockingSystem 3D Boids simulation', () => {
       {
         id: 'b0',
         flockId: 'f0',
-        biome: 'bamboo_forest',
+        biome: 'shadow_forest',
         style: 'canopy_crows',
         x: 0.0,
         y: 9.0,
@@ -47,7 +47,7 @@ describe('BirdFlockingSystem 3D Boids simulation', () => {
       {
         id: 'b1',
         flockId: 'f0',
-        biome: 'bamboo_forest',
+        biome: 'shadow_forest',
         style: 'canopy_crows',
         x: 0.35,
         y: 9.0,
@@ -78,7 +78,7 @@ describe('BirdFlockingSystem 3D Boids simulation', () => {
       {
         id: 'b0',
         flockId: 'f1',
-        biome: 'misty_valley',
+        biome: 'misty_wetlands',
         style: 'crane_glide',
         x: 0,
         y: 2.0, // dangerously low near terrain (ground = 1.0)
@@ -97,7 +97,7 @@ describe('BirdFlockingSystem 3D Boids simulation', () => {
       {
         id: 'b1',
         flockId: 'f1',
-        biome: 'misty_valley',
+        biome: 'misty_wetlands',
         style: 'crane_glide',
         x: 3.5,
         y: 9.5,
@@ -116,7 +116,7 @@ describe('BirdFlockingSystem 3D Boids simulation', () => {
       {
         id: 'b2',
         flockId: 'f1',
-        biome: 'misty_valley',
+        biome: 'misty_wetlands',
         style: 'crane_glide',
         x: 3.0,
         y: 9.8,
@@ -135,7 +135,7 @@ describe('BirdFlockingSystem 3D Boids simulation', () => {
     ];
 
     for (let step = 0; step < 25; step++) {
-      stepBirdFlock(birds, farStimulus, 0.03, flatGround, BIOME_FLOCK_TUNING.misty_valley.tuning);
+      stepBirdFlock(birds, farStimulus, 0.03, flatGround, BIOME_FLOCK_TUNING.misty_wetlands.tuning);
     }
 
     assert.ok(birds[0].y >= flatGround() + 3.6, 'low bird must climb cleanly above terrain clearance floor');
@@ -150,7 +150,7 @@ describe('BirdFlockingSystem 3D Boids simulation', () => {
       {
         id: 'b0',
         flockId: 'f2',
-        biome: 'highland_shrine',
+        biome: 'highland_cliffs',
         style: 'shrine_ravens',
         x: 4.0,
         y: 9.0,
@@ -192,7 +192,7 @@ describe('WolfPackSystem hierarchical pack dynamics', () => {
     return {
       id: 'pack_0',
       chunkKey: '0,0',
-      biome: 'bamboo_forest',
+      biome: 'shadow_forest',
       homeX: 0,
       homeZ: 0,
       patrolRadius: 8.0,

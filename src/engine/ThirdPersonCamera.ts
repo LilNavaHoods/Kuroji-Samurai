@@ -2,6 +2,7 @@ import * as THREE from 'three';
 import { PlayerMovementState } from '../core/EventBus';
 import { GAME_CONFIG, ThirdPersonCameraConfig } from '../core/GameConfig';
 import { CylinderObstacle, TerrainHeightSampler } from '../gameplay/player/PlayerMovement';
+import { computeSpellZoomMultiplier } from '../graphics/asciiMath';
 
 export interface CameraUpdateContext {
   velocity?: { x: number; y: number; z: number };
@@ -59,9 +60,16 @@ export class ThirdPersonCamera {
   private readonly isSoftwareGl: boolean;
 
   private yaw = 0; // 0 = camera sits at +Z looking toward -Z
-  private pitch = 0.22;
+  private pitch = 0.32;
   private distance: number;
+  private targetDistance: number;
   private currentSafeDistance: number;
+
+  // Smooth +12% combat spell zoom-out state
+  private spellZoomElapsed = 0;
+  private spellZoomDuration = 0;
+  private spellZoomBoost = 0.12;
+  private currentSpellZoom = 1.0;
 
   private readonly currentTarget = new THREE.Vector3();
   private readonly currentPosition = new THREE.Vector3();
@@ -99,8 +107,9 @@ export class ThirdPersonCamera {
     this.obstaclesProvider = options.obstaclesProvider;
     this.isSoftwareGl = isSoftwareGl;
     this.distance = this.config.distance;
+    this.targetDistance = this.config.distance;
     this.currentSafeDistance = this.distance;
-    this.currentFov = this.config.baseFov ?? 48;
+    this.currentFov = this.config.baseFov ?? 44;
     this.lastAppliedFov = this.currentFov;
     this.camera = new THREE.PerspectiveCamera(this.currentFov, Math.max(0.1, aspect), 0.2, 160);
   }
@@ -147,9 +156,9 @@ export class ThirdPersonCamera {
 
   public applyZoomDelta(wheelDeltaY: number): void {
     if (wheelDeltaY === 0) return;
-    this.distance = Math.max(
+    this.targetDistance = Math.max(
       this.config.minDistance,
-      Math.min(this.config.maxDistance, this.distance + wheelDeltaY * 0.004)
+      Math.min(this.config.maxDistance, this.targetDistance + wheelDeltaY * 0.004)
     );
   }
 
@@ -165,9 +174,24 @@ export class ThirdPersonCamera {
     }
   }
 
+  /**
+   * Triggers a smooth temporary +12% combat zoom-out so monumental spells and enemies remain fully framed.
+   */
+  public triggerSpellZoom(duration = 1.25, peakBoost = 0.12): void {
+    if (duration <= 0) return;
+    this.spellZoomElapsed = 0;
+    this.spellZoomDuration = Math.max(0.5, duration);
+    this.spellZoomBoost = Math.max(0, Math.min(0.28, peakBoost));
+  }
+
+  public getSpellZoomMultiplier(): number {
+    return this.currentSpellZoom;
+  }
+
   public resetBehindYaw(characterFacingYaw: number): void {
     this.yaw = characterFacingYaw + Math.PI;
-    this.pitch = 0.34;
+    this.pitch = 0.32;
+    this.targetDistance = this.config.distance;
     this.distance = this.config.distance;
   }
 
@@ -281,6 +305,27 @@ export class ThirdPersonCamera {
     const dirY = sinPitch;
     const dirZ = Math.cos(this.yaw) * cosPitch;
 
+    // Smoothly damp scroll-wheel target distance & combat spell +12% zoom-out
+    this.distance += (this.targetDistance - this.distance) * (1 - Math.exp(-10.5 * safeDt));
+    if (this.spellZoomDuration > 0) {
+      this.spellZoomElapsed += safeDt;
+      this.currentSpellZoom = computeSpellZoomMultiplier(
+        this.spellZoomElapsed,
+        this.spellZoomDuration,
+        this.spellZoomBoost
+      );
+      if (this.spellZoomElapsed >= this.spellZoomDuration) {
+        this.spellZoomDuration = 0;
+        this.currentSpellZoom = 1.0;
+      }
+    } else {
+      this.currentSpellZoom = 1.0;
+    }
+
+    const desiredCombatDist = Math.min(
+      this.config.maxDistance * 1.15,
+      this.distance * this.currentSpellZoom
+    );
     const pivotY = anchorPos.y + cfg.heightOffset;
     const targetSafeDist = this.computeSafeDistance(
       anchorPos.x,
@@ -289,7 +334,7 @@ export class ThirdPersonCamera {
       dirX,
       dirY,
       dirZ,
-      this.distance
+      desiredCombatDist
     );
 
     // Pull in rapidly when hitting terrain/walls, ease back out smoothly when clear

@@ -51,6 +51,10 @@ export class SceneLightRegistry {
 
   private readonly pointLights: Map<string, PointLightRegistration> = new Map();
   private readonly trackedMaterials: Set<AsciiSurfaceMaterial> = new Set();
+  private sceneryBrightnessScale = 1.0;
+  private foldContrast = 1.0;
+  private crimsonArmorGlow = 1.0;
+  private indigoArmorGlow = 1.0;
 
   constructor() {
     this.packedPositions = Array.from(
@@ -201,6 +205,15 @@ export class SceneLightRegistry {
 
     (uniforms.uFogColor.value as THREE.Color).copy(this.fogColor);
     uniforms.uFogDensity.value = this.fogDensity;
+    if (uniforms.uFoldContrast) {
+      uniforms.uFoldContrast.value = this.foldContrast;
+    }
+    if (uniforms.uCrimsonGlow) {
+      uniforms.uCrimsonGlow.value = this.crimsonArmorGlow;
+    }
+    if (uniforms.uIndigoGlow) {
+      uniforms.uIndigoGlow.value = this.indigoArmorGlow;
+    }
   }
 
   public update(dt: number, elapsedTime: number): void {
@@ -228,20 +241,62 @@ export class SceneLightRegistry {
     });
   }
 
+  public getSceneryBrightnessScale(): number {
+    return this.sceneryBrightnessScale;
+  }
+
+  public getFoldContrast(): number {
+    return this.foldContrast;
+  }
+
+  public setGlobalSceneryBrightness(brightness: number): void {
+    const clamped = Math.max(0.15, Math.min(0.55, brightness));
+    this.sceneryBrightnessScale = clamped / 0.42;
+    this.trackedMaterials.forEach((mat) => mat.setSceneryBrightnessScale(this.sceneryBrightnessScale));
+  }
+
+  public setGlobalFoldContrast(contrast: number): void {
+    this.foldContrast = Math.max(0.3, Math.min(2.2, contrast));
+    this.trackedMaterials.forEach((mat) => mat.setFoldContrast(this.foldContrast));
+  }
+
+  public getCrimsonArmorGlow(): number {
+    return this.crimsonArmorGlow;
+  }
+
+  public getIndigoArmorGlow(): number {
+    return this.indigoArmorGlow;
+  }
+
+  public setGlobalCrimsonArmorGlow(glow: number): void {
+    this.crimsonArmorGlow = Math.max(0.3, Math.min(2.2, glow));
+    this.trackedMaterials.forEach((mat) => mat.setArmorGlow(this.crimsonArmorGlow, this.indigoArmorGlow));
+  }
+
+  public setGlobalIndigoArmorGlow(glow: number): void {
+    this.indigoArmorGlow = Math.max(0.3, Math.min(2.2, glow));
+    this.trackedMaterials.forEach((mat) => mat.setArmorGlow(this.crimsonArmorGlow, this.indigoArmorGlow));
+  }
+
   public dispose(): void {
     this.pointLights.clear();
     this.trackedMaterials.clear();
   }
 }
 
+export type SurfaceMappingMode = 'uv' | 'triplanar' | 'polar';
+export type SurfaceRole = 'scenery' | 'character' | 'other';
+
 export interface AsciiSurfacePresetConfig {
   baseColor: number;
   bgColor: number;
+  underlayColor?: number;
   rimColor: number;
   rimStrength: number;
   rimPower: number;
   tileScale: [number, number];
   useTriplanar: boolean;
+  mappingMode?: SurfaceMappingMode;
   triplanarScale: number;
   minGlyph: number;
   maxGlyph: number;
@@ -249,10 +304,20 @@ export interface AsciiSurfacePresetConfig {
   cellJitter: number;
   contrast: number;
   gamma: number;
+  lumScale?: number;
   underlayStrength?: number;
   edgeBoost?: number;
   wetSpecularity?: number;
+  wetPuddleReflect?: number;
   clothSway?: number;
+  clothFolds?: number;
+  accentColor?: number;
+  accentStrength?: number;
+  armorZoneId?: number;
+  metallicSheen?: number;
+  odoshiBands?: number;
+  selfEmissive?: number;
+  autoZoneFromAlbedo?: boolean;
 }
 
 const roofPreset = ASCII_MATERIAL_PRESETS.roofSlate;
@@ -260,236 +325,898 @@ const paverPreset = ASCII_MATERIAL_PRESETS.wetStonePaver;
 const woodPreset = ASCII_MATERIAL_PRESETS.darkWood;
 const pillarPreset = ASCII_MATERIAL_PRESETS.shrinePillar;
 const cloakPreset = ASCII_MATERIAL_PRESETS.characterCloak;
+const wildlifeCoatPreset = ASCII_MATERIAL_PRESETS.wildlifeDarkCoat;
+const spiritFoxPreset = ASCII_MATERIAL_PRESETS.spiritFoxAmber;
+const ravenPreset = ASCII_MATERIAL_PRESETS.ravenSilhouette;
 
 export const ASCII_SURFACE_PRESETS: Record<string, AsciiSurfacePresetConfig> = {
+  heroGarment: {
+    baseColor: 0xf6f9fc,
+    bgColor: 0x020305,
+    underlayColor: 0x010203,
+    rimColor: 0xffffff,
+    rimStrength: 1.08,
+    rimPower: 1.85,
+    tileScale: [15, 14],
+    useTriplanar: false,
+    mappingMode: 'uv',
+    triplanarScale: 5.5,
+    minGlyph: 1,
+    maxGlyph: 12,
+    glyphSharpness: 0.94,
+    cellJitter: 0.03,
+    contrast: 1.82,
+    gamma: 0.74,
+    lumScale: 1.14,
+    underlayStrength: 0.12,
+    edgeBoost: 0.88,
+    wetSpecularity: 0.12,
+    clothSway: 0.050,
+    clothFolds: 0.062,
+  },
+  heroNeckDark: {
+    baseColor: 0x1d2530,
+    bgColor: 0x020305,
+    underlayColor: 0x020305,
+    rimColor: 0x526880,
+    rimStrength: 0.24,
+    rimPower: 2.9,
+    tileScale: [12, 14],
+    useTriplanar: false,
+    mappingMode: 'uv',
+    triplanarScale: 4.5,
+    minGlyph: 1,
+    maxGlyph: 7,
+    glyphSharpness: 0.8,
+    cellJitter: 0.04,
+    contrast: 1.22,
+    gamma: 1.0,
+    lumScale: 0.28,
+    underlayStrength: 0.18,
+    edgeBoost: 0.26,
+    wetSpecularity: 0.08,
+    clothSway: 0.0,
+    clothFolds: 0.0,
+  },
+  heroLegDark: {
+    baseColor: 0x3b4958,
+    bgColor: 0x030508,
+    underlayColor: 0x020305,
+    rimColor: 0x7b95b2,
+    rimStrength: 0.42,
+    rimPower: 2.5,
+    tileScale: [12, 16],
+    useTriplanar: false,
+    mappingMode: 'uv',
+    triplanarScale: 4.5,
+    minGlyph: 1,
+    maxGlyph: 9,
+    glyphSharpness: 0.82,
+    cellJitter: 0.05,
+    contrast: 1.28,
+    gamma: 0.94,
+    lumScale: 0.44,
+    underlayStrength: 0.22,
+    edgeBoost: 0.48,
+    wetSpecularity: 0.12,
+    clothSway: 0.0,
+    clothFolds: 0.0,
+  },
   characterCloak: {
     baseColor: cloakPreset.primaryColor,
-    bgColor: cloakPreset.secondaryColor,
+    bgColor: 0x030508,
+    underlayColor: 0x020305,
     rimColor: cloakPreset.rimColor ?? 0xd4ecff,
     rimStrength: cloakPreset.rimStrength ?? 0.76,
     rimPower: cloakPreset.rimPower ?? 2.15,
-    tileScale: cloakPreset.uvTileScale ?? [11, 14],
+    tileScale: cloakPreset.uvTileScale ?? [22, 26],
     useTriplanar: false,
+    mappingMode: 'uv',
     triplanarScale: 4.0,
-    minGlyph: cloakPreset.minGlyph ?? 4,
-    maxGlyph: cloakPreset.maxGlyph ?? 23,
-    glyphSharpness: cloakPreset.glyphSharpness ?? 0.76,
-    cellJitter: cloakPreset.glyphVariation,
+    minGlyph: 2,
+    maxGlyph: 12,
+    glyphSharpness: 0.88,
+    cellJitter: 0.05,
     contrast: cloakPreset.contrast,
     gamma: cloakPreset.gamma,
-    underlayStrength: cloakPreset.underlayStrength ?? 0.78,
+    lumScale: 0.98,
+    underlayStrength: 0.24,
     edgeBoost: cloakPreset.edgeBoost ?? 0.76,
     wetSpecularity: cloakPreset.wetSpecularity ?? 0.15,
     clothSway: cloakPreset.clothSway ?? 0.04,
+    clothFolds: 0.04,
   },
   heroCloak: {
-    baseColor: cloakPreset.primaryColor,
-    bgColor: cloakPreset.secondaryColor,
-    rimColor: cloakPreset.rimColor ?? 0xd4ecff,
-    rimStrength: cloakPreset.rimStrength ?? 0.76,
-    rimPower: cloakPreset.rimPower ?? 2.15,
-    tileScale: [11, 14],
+    baseColor: 0xeff5ff,
+    bgColor: 0x030508,
+    underlayColor: 0x020305,
+    rimColor: 0xffffff,
+    rimStrength: 0.96,
+    rimPower: 1.95,
+    tileScale: [22, 26],
     useTriplanar: false,
-    triplanarScale: 4.0,
-    minGlyph: 4,
-    maxGlyph: 23,
-    glyphSharpness: 0.76,
-    cellJitter: 0.1,
-    contrast: 1.44,
-    gamma: 0.84,
-    underlayStrength: 0.78,
-    edgeBoost: 0.76,
+    mappingMode: 'uv',
+    triplanarScale: 5.2,
+    minGlyph: 2,
+    maxGlyph: 12,
+    glyphSharpness: 0.88,
+    cellJitter: 0.05,
+    contrast: 1.56,
+    gamma: 0.80,
+    lumScale: 1.02,
+    underlayStrength: 0.22,
+    edgeBoost: 0.82,
     wetSpecularity: 0.15,
-    clothSway: 0.04,
+    clothSway: 0.046,
+    clothFolds: 0.054,
   },
   heroHat: {
-    baseColor: 0xcbd8e6,
-    bgColor: 0x101c2a,
-    rimColor: 0xffd98a,
-    rimStrength: 0.56,
-    rimPower: 2.35,
-    tileScale: [10, 10],
-    useTriplanar: true,
+    baseColor: 0xf2f7ff,
+    bgColor: 0x010204,
+    underlayColor: 0x010203,
+    rimColor: 0xe6be68,
+    rimStrength: 0.46,
+    rimPower: 2.45,
+    tileScale: [32, 9],
+    useTriplanar: false,
+    mappingMode: 'polar',
     triplanarScale: 4.2,
-    minGlyph: 4,
-    maxGlyph: 21,
-    glyphSharpness: 0.72,
-    cellJitter: 0.09,
-    contrast: 1.32,
-    gamma: 0.9,
-    underlayStrength: 0.72,
-    edgeBoost: 0.78,
-    wetSpecularity: 0.24,
+    minGlyph: 1,
+    maxGlyph: 12,
+    glyphSharpness: 0.94,
+    cellJitter: 0.02,
+    contrast: 1.68,
+    gamma: 0.78,
+    lumScale: 0.96,
+    underlayStrength: 0.08,
+    edgeBoost: 0.68,
+    wetSpecularity: 0.16,
     clothSway: 0.0,
+    clothFolds: 0.0,
   },
   npcCrimson: {
-    baseColor: 0xc95462,
-    bgColor: 0x1a0c12,
-    rimColor: 0xf798a4,
-    rimStrength: 0.48,
-    rimPower: 2.6,
-    tileScale: [11, 14],
+    baseColor: 0xd0dce8,
+    bgColor: 0x090d14,
+    underlayColor: 0x040609,
+    rimColor: 0xe4eef8,
+    rimStrength: 0.78,
+    rimPower: 2.1,
+    tileScale: [15, 22],
     useTriplanar: false,
-    triplanarScale: 4.0,
-    minGlyph: 4,
-    maxGlyph: 22,
-    glyphSharpness: 0.68,
+    mappingMode: 'uv',
+    triplanarScale: 4.5,
+    minGlyph: 1,
+    maxGlyph: 11,
+    glyphSharpness: 0.82,
     cellJitter: 0.08,
-    contrast: 1.4,
-    gamma: 0.86,
-    underlayStrength: 0.74,
-    edgeBoost: 0.65,
-    wetSpecularity: 0.12,
-    clothSway: 0.022,
+    contrast: 1.48,
+    gamma: 0.84,
+    lumScale: 0.88,
+    underlayStrength: 0.66,
+    edgeBoost: 0.74,
+    wetSpecularity: 0.14,
+    clothSway: 0.024,
+    clothFolds: 0.044,
+    accentColor: 0xa11d2f,
+    accentStrength: 0.94,
+  },
+  npcEmerald: {
+    baseColor: 0xd0dce8,
+    bgColor: 0x090d14,
+    underlayColor: 0x040609,
+    rimColor: 0xe4eef8,
+    rimStrength: 0.78,
+    rimPower: 2.1,
+    tileScale: [15, 22],
+    useTriplanar: false,
+    mappingMode: 'uv',
+    triplanarScale: 4.5,
+    minGlyph: 1,
+    maxGlyph: 11,
+    glyphSharpness: 0.82,
+    cellJitter: 0.08,
+    contrast: 1.48,
+    gamma: 0.84,
+    lumScale: 0.88,
+    underlayStrength: 0.66,
+    edgeBoost: 0.74,
+    wetSpecularity: 0.14,
+    clothSway: 0.024,
+    clothFolds: 0.044,
+    accentColor: 0x167856,
+    accentStrength: 0.94,
   },
   npcJade: {
-    baseColor: 0x52a38a,
-    bgColor: 0x0b1a18,
-    rimColor: 0x90e0c6,
-    rimStrength: 0.48,
-    rimPower: 2.6,
-    tileScale: [11, 14],
+    baseColor: 0xd0dce8,
+    bgColor: 0x090d14,
+    underlayColor: 0x040609,
+    rimColor: 0xe4eef8,
+    rimStrength: 0.78,
+    rimPower: 2.1,
+    tileScale: [15, 22],
     useTriplanar: false,
-    triplanarScale: 4.0,
-    minGlyph: 4,
-    maxGlyph: 22,
-    glyphSharpness: 0.68,
+    mappingMode: 'uv',
+    triplanarScale: 4.5,
+    minGlyph: 1,
+    maxGlyph: 11,
+    glyphSharpness: 0.82,
     cellJitter: 0.08,
-    contrast: 1.4,
-    gamma: 0.86,
-    underlayStrength: 0.74,
-    edgeBoost: 0.65,
-    wetSpecularity: 0.12,
-    clothSway: 0.022,
+    contrast: 1.48,
+    gamma: 0.84,
+    lumScale: 0.88,
+    underlayStrength: 0.66,
+    edgeBoost: 0.74,
+    wetSpecularity: 0.14,
+    clothSway: 0.024,
+    clothFolds: 0.044,
+    accentColor: 0x167856,
+    accentStrength: 0.94,
+  },
+  npcSilver: {
+    baseColor: 0xd0dce8,
+    bgColor: 0x090d14,
+    underlayColor: 0x040609,
+    rimColor: 0xe8f2fc,
+    rimStrength: 0.8,
+    rimPower: 2.08,
+    tileScale: [15, 22],
+    useTriplanar: false,
+    mappingMode: 'uv',
+    triplanarScale: 4.5,
+    minGlyph: 1,
+    maxGlyph: 11,
+    glyphSharpness: 0.82,
+    cellJitter: 0.08,
+    contrast: 1.48,
+    gamma: 0.84,
+    lumScale: 0.9,
+    underlayStrength: 0.68,
+    edgeBoost: 0.74,
+    wetSpecularity: 0.16,
+    clothSway: 0.024,
+    clothFolds: 0.044,
+    accentColor: 0x62758a,
+    accentStrength: 0.78,
+  },
+  stonePaver: {
+    baseColor: 0x94a6b8,
+    bgColor: 0x030508,
+    underlayColor: 0x020305,
+    rimColor: 0xb2cae0,
+    rimStrength: 0.28,
+    rimPower: 2.8,
+    tileScale: [8.5, 8.5],
+    useTriplanar: true,
+    mappingMode: 'triplanar',
+    triplanarScale: 8.4,
+    minGlyph: 4,
+    maxGlyph: 14,
+    glyphSharpness: 0.88,
+    cellJitter: 0.04,
+    contrast: 1.38,
+    gamma: 0.82,
+    lumScale: 0.36,
+    underlayStrength: 0.22,
+    edgeBoost: 0.62,
+    wetSpecularity: 0.42,
+    clothSway: 0.0,
   },
   wetStonePaver: {
-    baseColor: paverPreset.primaryColor,
-    bgColor: paverPreset.secondaryColor,
-    rimColor: paverPreset.rimColor ?? 0xbcd4e8,
-    rimStrength: paverPreset.rimStrength ?? 0.34,
-    rimPower: paverPreset.rimPower ?? 2.8,
-    tileScale: [6, 6],
+    baseColor: 0x94a6b8,
+    bgColor: 0x030508,
+    underlayColor: 0x020305,
+    rimColor: 0xb2cae0,
+    rimStrength: 0.28,
+    rimPower: 2.8,
+    tileScale: [8.5, 8.5],
     useTriplanar: true,
-    triplanarScale: 4.8,
-    minGlyph: paverPreset.minGlyph ?? 2,
-    maxGlyph: paverPreset.maxGlyph ?? 21,
-    glyphSharpness: paverPreset.glyphSharpness ?? 0.72,
-    cellJitter: paverPreset.glyphVariation,
-    contrast: paverPreset.contrast,
-    gamma: paverPreset.gamma,
-    underlayStrength: paverPreset.underlayStrength ?? 0.76,
-    edgeBoost: paverPreset.edgeBoost ?? 0.78,
-    wetSpecularity: paverPreset.wetSpecularity ?? 0.52,
+    mappingMode: 'triplanar',
+    triplanarScale: 8.4,
+    minGlyph: 4,
+    maxGlyph: 14,
+    glyphSharpness: 0.88,
+    cellJitter: 0.04,
+    contrast: 1.38,
+    gamma: 0.82,
+    lumScale: 0.36,
+    underlayStrength: 0.22,
+    edgeBoost: 0.62,
+    wetSpecularity: 0.42,
     clothSway: 0.0,
   },
   stoneSlab: {
-    baseColor: paverPreset.primaryColor,
-    bgColor: paverPreset.secondaryColor,
-    rimColor: paverPreset.rimColor ?? 0xbcd4e8,
-    rimStrength: paverPreset.rimStrength ?? 0.34,
-    rimPower: paverPreset.rimPower ?? 2.8,
-    tileScale: [6, 6],
-    useTriplanar: true,
-    triplanarScale: 4.8,
-    minGlyph: 2,
-    maxGlyph: 21,
-    glyphSharpness: 0.72,
-    cellJitter: 0.15,
-    contrast: 1.34,
-    gamma: 0.88,
-    underlayStrength: 0.76,
-    edgeBoost: 0.78,
-    wetSpecularity: 0.52,
+    baseColor: 0x9aa8b8,
+    bgColor: 0x030508,
+    underlayColor: 0x020305,
+    rimColor: 0xb8cde2,
+    rimStrength: 0.26,
+    rimPower: 2.8,
+    tileScale: [7.5, 7.5],
+    useTriplanar: false,
+    mappingMode: 'uv',
+    triplanarScale: 8.4,
+    minGlyph: 5,
+    maxGlyph: 14,
+    glyphSharpness: 0.88,
+    cellJitter: 0.03,
+    contrast: 1.32,
+    gamma: 0.86,
+    lumScale: 0.34,
+    underlayStrength: 0.2,
+    edgeBoost: 0.62,
+    wetSpecularity: 0.42,
     clothSway: 0.0,
   },
   roofSlate: {
-    baseColor: roofPreset.primaryColor,
-    bgColor: roofPreset.secondaryColor,
-    rimColor: roofPreset.rimColor ?? 0xbce0ff,
-    rimStrength: roofPreset.rimStrength ?? 0.52,
-    rimPower: roofPreset.rimPower ?? 2.35,
-    tileScale: [18, 14],
+    baseColor: 0x8eaed2,
+    bgColor: 0x030508,
+    underlayColor: 0x020305,
+    rimColor: 0xc2e2ff,
+    rimStrength: 0.44,
+    rimPower: 2.35,
+    tileScale: [13, 11],
     useTriplanar: true,
-    triplanarScale: 4.1,
-    minGlyph: roofPreset.minGlyph ?? 2,
-    maxGlyph: roofPreset.maxGlyph ?? 22,
-    glyphSharpness: roofPreset.glyphSharpness ?? 0.72,
-    cellJitter: roofPreset.glyphVariation,
-    contrast: roofPreset.contrast,
-    gamma: roofPreset.gamma,
-    underlayStrength: roofPreset.underlayStrength ?? 0.8,
-    edgeBoost: roofPreset.edgeBoost ?? 0.92,
-    wetSpecularity: roofPreset.wetSpecularity ?? 0.42,
+    mappingMode: 'triplanar',
+    triplanarScale: 7.4,
+    minGlyph: 4,
+    maxGlyph: 14,
+    glyphSharpness: 0.86,
+    cellJitter: 0.04,
+    contrast: 1.42,
+    gamma: 0.82,
+    lumScale: 0.42,
+    underlayStrength: 0.24,
+    edgeBoost: 0.86,
+    wetSpecularity: 0.52,
     clothSway: 0.0,
   },
-  darkWood: {
-    baseColor: woodPreset.primaryColor,
-    bgColor: woodPreset.secondaryColor,
-    rimColor: woodPreset.rimColor ?? 0xc99c74,
-    rimStrength: woodPreset.rimStrength ?? 0.28,
-    rimPower: woodPreset.rimPower ?? 2.8,
-    tileScale: [10, 12],
-    useTriplanar: true,
-    triplanarScale: 4.4,
-    minGlyph: woodPreset.minGlyph ?? 2,
-    maxGlyph: woodPreset.maxGlyph ?? 19,
-    glyphSharpness: woodPreset.glyphSharpness ?? 0.66,
-    cellJitter: woodPreset.glyphVariation,
-    contrast: woodPreset.contrast,
-    gamma: woodPreset.gamma,
-    underlayStrength: woodPreset.underlayStrength ?? 0.78,
-    edgeBoost: woodPreset.edgeBoost ?? 0.68,
-    wetSpecularity: woodPreset.wetSpecularity ?? 0.18,
-    clothSway: 0.0,
-  },
-  darkTimber: {
-    baseColor: woodPreset.primaryColor,
-    bgColor: woodPreset.secondaryColor,
-    rimColor: woodPreset.rimColor ?? 0xc99c74,
-    rimStrength: woodPreset.rimStrength ?? 0.28,
-    rimPower: woodPreset.rimPower ?? 2.8,
-    tileScale: [10, 12],
-    useTriplanar: true,
-    triplanarScale: 4.4,
-    minGlyph: 2,
-    maxGlyph: 19,
-    glyphSharpness: 0.66,
-    cellJitter: 0.12,
-    contrast: 1.28,
-    gamma: 0.92,
-    underlayStrength: 0.78,
-    edgeBoost: 0.68,
+  barkAscii: {
+    baseColor: 0x708796,
+    bgColor: 0x05090d,
+    underlayColor: 0x030508,
+    rimColor: 0x93cbe4,
+    rimStrength: 0.46,
+    rimPower: 2.25,
+    tileScale: [10, 6],
+    useTriplanar: false,
+    mappingMode: 'uv',
+    triplanarScale: 5.8,
+    minGlyph: 1,
+    maxGlyph: 7,
+    glyphSharpness: 0.82,
+    cellJitter: 0.14,
+    contrast: 1.42,
+    gamma: 0.84,
+    lumScale: 0.46,
+    underlayStrength: 0.52,
+    edgeBoost: 0.6,
     wetSpecularity: 0.18,
     clothSway: 0.0,
   },
-  shrinePillar: {
-    baseColor: pillarPreset.primaryColor,
-    bgColor: pillarPreset.secondaryColor,
-    rimColor: pillarPreset.rimColor ?? 0xf0ad7e,
-    rimStrength: pillarPreset.rimStrength ?? 0.42,
-    rimPower: pillarPreset.rimPower ?? 2.5,
+  darkWood: {
+    baseColor: 0x624d3f,
+    bgColor: 0x0b0807,
+    underlayColor: 0x040609,
+    rimColor: 0x997960,
+    rimStrength: 0.22,
+    rimPower: 3.0,
     tileScale: [10, 12],
     useTriplanar: true,
-    triplanarScale: 4.3,
-    minGlyph: pillarPreset.minGlyph ?? 3,
-    maxGlyph: pillarPreset.maxGlyph ?? 20,
-    glyphSharpness: pillarPreset.glyphSharpness ?? 0.7,
-    cellJitter: pillarPreset.glyphVariation,
-    contrast: pillarPreset.contrast,
-    gamma: pillarPreset.gamma,
-    underlayStrength: pillarPreset.underlayStrength ?? 0.82,
-    edgeBoost: pillarPreset.edgeBoost ?? 0.75,
-    wetSpecularity: pillarPreset.wetSpecularity ?? 0.28,
+    mappingMode: 'triplanar',
+    triplanarScale: 6.0,
+    minGlyph: 2,
+    maxGlyph: 14,
+    glyphSharpness: 0.72,
+    cellJitter: 0.12,
+    contrast: 1.22,
+    gamma: 0.96,
+    lumScale: 0.3,
+    underlayStrength: 0.54,
+    edgeBoost: 0.54,
+    wetSpecularity: 0.2,
     clothSway: 0.0,
   },
+  darkTimber: {
+    baseColor: 0x624d3f,
+    bgColor: 0x0b0807,
+    underlayColor: 0x040609,
+    rimColor: 0x997960,
+    rimStrength: 0.22,
+    rimPower: 3.0,
+    tileScale: [10, 12],
+    useTriplanar: true,
+    mappingMode: 'triplanar',
+    triplanarScale: 6.0,
+    minGlyph: 2,
+    maxGlyph: 14,
+    glyphSharpness: 0.72,
+    cellJitter: 0.12,
+    contrast: 1.22,
+    gamma: 0.96,
+    lumScale: 0.3,
+    underlayStrength: 0.54,
+    edgeBoost: 0.54,
+    wetSpecularity: 0.2,
+    clothSway: 0.0,
+  },
+  shrinePillar: {
+    baseColor: 0x824c44,
+    bgColor: 0x100809,
+    underlayColor: 0x040609,
+    rimColor: 0xc27b68,
+    rimStrength: 0.28,
+    rimPower: 2.8,
+    tileScale: [10, 12],
+    useTriplanar: true,
+    mappingMode: 'triplanar',
+    triplanarScale: 6.0,
+    minGlyph: 2,
+    maxGlyph: 14,
+    glyphSharpness: 0.72,
+    cellJitter: 0.11,
+    contrast: 1.26,
+    gamma: 0.92,
+    lumScale: 0.33,
+    underlayStrength: 0.58,
+    edgeBoost: 0.62,
+    wetSpecularity: 0.26,
+    clothSway: 0.0,
+  },
+  terrainDark: {
+    baseColor: 0x4e6461,
+    bgColor: 0x030607,
+    underlayColor: 0x020405,
+    rimColor: 0x3b5250,
+    rimStrength: 0.08,
+    rimPower: 3.8,
+    tileScale: [10, 10],
+    useTriplanar: true,
+    mappingMode: 'triplanar',
+    triplanarScale: 4.6,
+    minGlyph: 0,
+    maxGlyph: 10,
+    glyphSharpness: 0.66,
+    cellJitter: 0.28,
+    contrast: 1.08,
+    gamma: 1.08,
+    lumScale: 0.14,
+    underlayStrength: 0.32,
+    edgeBoost: 0.14,
+    wetSpecularity: 0.14,
+    clothSway: 0.0,
+  },
+  dashGlyph: {
+    baseColor: 0xe6f8ff,
+    bgColor: 0x02060a,
+    underlayColor: 0x010305,
+    rimColor: 0xffffff,
+    rimStrength: 1.42,
+    rimPower: 1.45,
+    tileScale: [6.8, 9.2],
+    useTriplanar: false,
+    mappingMode: 'uv',
+    triplanarScale: 4.0,
+    minGlyph: 1,
+    maxGlyph: 4,
+    glyphSharpness: 0.96,
+    cellJitter: 0.18,
+    contrast: 1.74,
+    gamma: 0.64,
+    lumScale: 1.14,
+    underlayStrength: 0.0,
+    edgeBoost: 0.92,
+    wetSpecularity: 0.0,
+    clothSway: 0.0,
+  },
+  wildlifeDarkCoat: {
+    baseColor: wildlifeCoatPreset.primaryColor,
+    bgColor: wildlifeCoatPreset.secondaryColor,
+    underlayColor: 0x030508,
+    rimColor: wildlifeCoatPreset.rimColor ?? 0xb6d2e8,
+    rimStrength: wildlifeCoatPreset.rimStrength ?? 0.64,
+    rimPower: wildlifeCoatPreset.rimPower ?? 2.25,
+    tileScale: [12, 12],
+    useTriplanar: true,
+    mappingMode: 'triplanar',
+    triplanarScale: 8.6,
+    minGlyph: 2,
+    maxGlyph: 11,
+    glyphSharpness: wildlifeCoatPreset.glyphSharpness ?? 0.82,
+    cellJitter: 0.07,
+    contrast: wildlifeCoatPreset.contrast,
+    gamma: wildlifeCoatPreset.gamma,
+    lumScale: 0.7,
+    underlayStrength: wildlifeCoatPreset.underlayStrength ?? 0.64,
+    edgeBoost: wildlifeCoatPreset.edgeBoost ?? 0.74,
+    wetSpecularity: wildlifeCoatPreset.wetSpecularity ?? 0.18,
+    clothSway: 0.0,
+    clothFolds: 0.0,
+  },
+  spiritFoxAmber: {
+    baseColor: spiritFoxPreset.primaryColor,
+    bgColor: spiritFoxPreset.secondaryColor,
+    underlayColor: 0x040303,
+    rimColor: spiritFoxPreset.rimColor ?? 0xffc876,
+    rimStrength: spiritFoxPreset.rimStrength ?? 0.86,
+    rimPower: spiritFoxPreset.rimPower ?? 2.0,
+    tileScale: [14, 14],
+    useTriplanar: true,
+    mappingMode: 'triplanar',
+    triplanarScale: 9.2,
+    minGlyph: 2,
+    maxGlyph: 12,
+    glyphSharpness: spiritFoxPreset.glyphSharpness ?? 0.86,
+    cellJitter: 0.06,
+    contrast: spiritFoxPreset.contrast,
+    gamma: spiritFoxPreset.gamma,
+    lumScale: 0.88,
+    underlayStrength: spiritFoxPreset.underlayStrength ?? 0.56,
+    edgeBoost: spiritFoxPreset.edgeBoost ?? 0.8,
+    wetSpecularity: spiritFoxPreset.wetSpecularity ?? 0.22,
+    clothSway: 0.0,
+    clothFolds: 0.0,
+  },
+  ravenSilhouette: {
+    baseColor: ravenPreset.primaryColor,
+    bgColor: ravenPreset.secondaryColor,
+    underlayColor: 0x020306,
+    rimColor: ravenPreset.rimColor ?? 0xa2cae8,
+    rimStrength: ravenPreset.rimStrength ?? 0.78,
+    rimPower: ravenPreset.rimPower ?? 2.05,
+    tileScale: [12, 12],
+    useTriplanar: true,
+    mappingMode: 'triplanar',
+    triplanarScale: 8.8,
+    minGlyph: 1,
+    maxGlyph: 10,
+    glyphSharpness: ravenPreset.glyphSharpness ?? 0.84,
+    cellJitter: 0.06,
+    contrast: ravenPreset.contrast,
+    gamma: ravenPreset.gamma,
+    lumScale: 0.58,
+    underlayStrength: ravenPreset.underlayStrength ?? 0.72,
+    edgeBoost: ravenPreset.edgeBoost ?? 0.84,
+    wetSpecularity: ravenPreset.wetSpecularity ?? 0.24,
+    clothSway: 0.0,
+    clothFolds: 0.0,
+  },
+  samuraiCrimsonLacquer: {
+    baseColor: 0xff462b,
+    bgColor: 0x140406,
+    underlayColor: 0x100305,
+    rimColor: 0xff9b42,
+    rimStrength: 0.96,
+    rimPower: 1.95,
+    tileScale: [16, 14],
+    useTriplanar: false,
+    mappingMode: 'uv',
+    triplanarScale: 8.0,
+    minGlyph: 2,
+    maxGlyph: 12,
+    glyphSharpness: 0.94,
+    cellJitter: 0.05,
+    contrast: 1.72,
+    gamma: 0.72,
+    lumScale: 1.14,
+    underlayStrength: 0.34,
+    edgeBoost: 0.94,
+    wetSpecularity: 0.46,
+    clothSway: 0.0,
+    clothFolds: 0.0,
+    armorZoneId: 1,
+    metallicSheen: 0.26,
+    odoshiBands: 0.52,
+    selfEmissive: 0.34,
+  },
+  samuraiIndigoSteel: {
+    baseColor: 0x4fd2ff,
+    bgColor: 0x050a14,
+    underlayColor: 0x040812,
+    rimColor: 0x8ce8ff,
+    rimStrength: 0.90,
+    rimPower: 2.02,
+    tileScale: [18, 12],
+    useTriplanar: false,
+    mappingMode: 'uv',
+    triplanarScale: 8.5,
+    minGlyph: 2,
+    maxGlyph: 10,
+    glyphSharpness: 0.95,
+    cellJitter: 0.03,
+    contrast: 1.68,
+    gamma: 0.76,
+    lumScale: 1.08,
+    underlayStrength: 0.30,
+    edgeBoost: 0.86,
+    wetSpecularity: 0.48,
+    clothSway: 0.0,
+    clothFolds: 0.0,
+    armorZoneId: 2,
+    metallicSheen: 0.34,
+    odoshiBands: 1.0,
+    selfEmissive: 0.26,
+  },
+  samuraiAgedGold: {
+    baseColor: 0xf5c542,
+    bgColor: 0x3b2608,
+    underlayColor: 0x342106,
+    rimColor: 0xffe48c,
+    rimStrength: 0.94,
+    rimPower: 1.85,
+    tileScale: [14, 14],
+    useTriplanar: false,
+    mappingMode: 'uv',
+    triplanarScale: 7.2,
+    minGlyph: 1,
+    maxGlyph: 4,
+    glyphSharpness: 0.88,
+    cellJitter: 0.03,
+    contrast: 1.40,
+    gamma: 0.84,
+    lumScale: 1.04,
+    underlayStrength: 0.88,
+    edgeBoost: 0.80,
+    wetSpecularity: 0.78,
+    clothSway: 0.0,
+    clothFolds: 0.0,
+    armorZoneId: 3,
+    metallicSheen: 0.90,
+    odoshiBands: 0.0,
+    selfEmissive: 0.18,
+  },
+  samuraiDarkIron: {
+    baseColor: 0xcfe2f5,
+    bgColor: 0x070a10,
+    underlayColor: 0x05080d,
+    rimColor: 0xeaf4ff,
+    rimStrength: 0.88,
+    rimPower: 1.9,
+    tileScale: [16, 14],
+    useTriplanar: false,
+    mappingMode: 'uv',
+    triplanarScale: 8.2,
+    minGlyph: 1,
+    maxGlyph: 12,
+    glyphSharpness: 0.95,
+    cellJitter: 0.04,
+    contrast: 1.66,
+    gamma: 0.78,
+    lumScale: 1.06,
+    underlayStrength: 0.22,
+    edgeBoost: 0.92,
+    wetSpecularity: 0.56,
+    clothSway: 0.0,
+    clothFolds: 0.0,
+    armorZoneId: 4,
+    metallicSheen: 0.56,
+    odoshiBands: 0.24,
+    selfEmissive: 0.22,
+  },
+  enemyJuggernautIron: {
+    baseColor: 0xb4c8dc,
+    bgColor: 0x06090e,
+    underlayColor: 0x04060a,
+    rimColor: 0xe6f0fa,
+    rimStrength: 0.92,
+    rimPower: 1.85,
+    tileScale: [14, 13],
+    useTriplanar: false,
+    mappingMode: 'uv',
+    triplanarScale: 6.4,
+    minGlyph: 2,
+    maxGlyph: 12,
+    glyphSharpness: 0.95,
+    cellJitter: 0.04,
+    contrast: 1.72,
+    gamma: 0.76,
+    lumScale: 1.06,
+    underlayStrength: 0.26,
+    edgeBoost: 0.94,
+    wetSpecularity: 0.52,
+    clothSway: 0.0,
+    clothFolds: 0.0,
+    armorZoneId: 4,
+    metallicSheen: 0.62,
+    odoshiBands: 0.45,
+    selfEmissive: 0.28,
+  },
+  enemyCrimsonCore: {
+    baseColor: 0xff3b2f,
+    bgColor: 0x1a0407,
+    underlayColor: 0x140305,
+    rimColor: 0xffa642,
+    rimStrength: 1.12,
+    rimPower: 1.6,
+    tileScale: [12, 12],
+    useTriplanar: false,
+    mappingMode: 'uv',
+    triplanarScale: 6.8,
+    minGlyph: 4,
+    maxGlyph: 12,
+    glyphSharpness: 0.96,
+    cellJitter: 0.06,
+    contrast: 1.82,
+    gamma: 0.68,
+    lumScale: 1.18,
+    underlayStrength: 0.36,
+    edgeBoost: 0.96,
+    wetSpecularity: 0.35,
+    clothSway: 0.032,
+    clothFolds: 0.038,
+    armorZoneId: 1,
+    metallicSheen: 0.18,
+    odoshiBands: 0.28,
+    selfEmissive: 0.72,
+  },
+  enemyVoidRobe: {
+    baseColor: 0xb197fc,
+    bgColor: 0x090516,
+    underlayColor: 0x05020d,
+    rimColor: 0xe9d5ff,
+    rimStrength: 1.24,
+    rimPower: 1.65,
+    tileScale: [16, 18],
+    useTriplanar: false,
+    mappingMode: 'uv',
+    triplanarScale: 7.0,
+    minGlyph: 2,
+    maxGlyph: 12,
+    glyphSharpness: 0.94,
+    cellJitter: 0.05,
+    contrast: 1.76,
+    gamma: 0.72,
+    lumScale: 1.18,
+    underlayStrength: 0.28,
+    edgeBoost: 0.94,
+    wetSpecularity: 0.28,
+    clothSway: 0.055,
+    clothFolds: 0.055,
+    accentColor: 0xc084fc,
+    accentStrength: 0.72,
+    selfEmissive: 0.56,
+  },
+  enemyVoidSigil: {
+    baseColor: 0xe9d5ff,
+    bgColor: 0x16082c,
+    underlayColor: 0x0c0418,
+    rimColor: 0xfaf5ff,
+    rimStrength: 1.32,
+    rimPower: 1.4,
+    tileScale: [12, 12],
+    useTriplanar: false,
+    mappingMode: 'uv',
+    triplanarScale: 7.5,
+    minGlyph: 5,
+    maxGlyph: 12,
+    glyphSharpness: 0.96,
+    cellJitter: 0.08,
+    contrast: 1.85,
+    gamma: 0.64,
+    lumScale: 1.28,
+    underlayStrength: 0.2,
+    edgeBoost: 0.98,
+    wetSpecularity: 0.15,
+    clothSway: 0.0,
+    clothFolds: 0.0,
+    selfEmissive: 1.05,
+  },
+  enemyShadowIron: {
+    baseColor: 0x9ac0dc,
+    bgColor: 0x050912,
+    underlayColor: 0x04070e,
+    rimColor: 0x67e8f9,
+    rimStrength: 1.26,
+    rimPower: 1.68,
+    tileScale: [16, 16],
+    useTriplanar: false,
+    mappingMode: 'uv',
+    triplanarScale: 7.5,
+    minGlyph: 2,
+    maxGlyph: 11,
+    glyphSharpness: 0.95,
+    cellJitter: 0.04,
+    contrast: 1.72,
+    gamma: 0.74,
+    lumScale: 1.12,
+    underlayStrength: 0.24,
+    edgeBoost: 0.94,
+    wetSpecularity: 0.46,
+    clothSway: 0.036,
+    clothFolds: 0.034,
+    accentColor: 0x38bdf8,
+    accentStrength: 0.52,
+    selfEmissive: 0.44,
+  },
+  enemyCyanEdge: {
+    baseColor: 0x67e8f9,
+    bgColor: 0x041822,
+    underlayColor: 0x031118,
+    rimColor: 0xe0f2fe,
+    rimStrength: 1.32,
+    rimPower: 1.35,
+    tileScale: [10, 14],
+    useTriplanar: false,
+    mappingMode: 'uv',
+    triplanarScale: 8.0,
+    minGlyph: 6,
+    maxGlyph: 12,
+    glyphSharpness: 0.98,
+    cellJitter: 0.04,
+    contrast: 1.9,
+    gamma: 0.62,
+    lumScale: 1.26,
+    underlayStrength: 0.16,
+    edgeBoost: 1.0,
+    wetSpecularity: 0.25,
+    clothSway: 0.0,
+    clothFolds: 0.0,
+    selfEmissive: 1.02,
+  },
+  wetFlagstone: {
+    baseColor: 0x546f82,
+    bgColor: 0x04070c,
+    underlayColor: 0x030508,
+    rimColor: 0x8ec4e2,
+    rimStrength: 0.34,
+    rimPower: 2.6,
+    tileScale: [1.0, 1.0],
+    useTriplanar: true,
+    mappingMode: 'triplanar',
+    triplanarScale: 4.9,
+    minGlyph: 1,
+    maxGlyph: 11,
+    glyphSharpness: 0.90,
+    cellJitter: 0.05,
+    contrast: 1.46,
+    gamma: 0.90,
+    lumScale: 0.34,
+    underlayStrength: 0.26,
+    edgeBoost: 0.58,
+    wetSpecularity: 0.94,
+    wetPuddleReflect: 1.05,
+    clothSway: 0.0,
+    clothFolds: 0.0,
+  },
 };
+
+export interface ProceduralPbrMapInput {
+  map?: THREE.Texture | null;
+  normalMap?: THREE.Texture | null;
+  roughnessMap?: THREE.Texture | null;
+}
 
 export interface AsciiSurfaceMaterialOptions extends Partial<AsciiSurfacePresetConfig> {
   atlas: GlyphAtlasGenerator;
   lightRegistry: SceneLightRegistry;
   preset?: keyof typeof ASCII_SURFACE_PRESETS;
+  surfaceRole?: SurfaceRole;
   side?: THREE.Side;
+  pbrSet?: ProceduralPbrMapInput;
+  map?: THREE.Texture | null;
+  normalMap?: THREE.Texture | null;
+  normalScale?: number;
+  roughnessMap?: THREE.Texture | null;
+  vertexColors?: boolean;
+  transparent?: boolean;
+  opacity?: number;
+  depthWrite?: boolean;
+  blending?: THREE.Blending;
+  /** Enables Three.js SkinnedMesh vertex skinning path (automatic on SkinnedMesh in WebGLRenderer). */
+  skinning?: boolean;
 }
+
+const SCENERY_PRESETS = new Set([
+  'stonePaver',
+  'wetStonePaver',
+  'wetFlagstone',
+  'stoneSlab',
+  'roofSlate',
+  'barkAscii',
+  'darkWood',
+  'darkTimber',
+  'shrinePillar',
+  'terrainDark',
+]);
 
 /**
  * Layer 1 Surface-Space 3D ASCII ShaderMaterial.
@@ -499,18 +1226,40 @@ export interface AsciiSurfaceMaterialOptions extends Partial<AsciiSurfacePresetC
  */
 export class AsciiSurfaceMaterial extends THREE.ShaderMaterial {
   private readonly lightRegistry: SceneLightRegistry;
+  private readonly surfaceRole: SurfaceRole;
+  private readonly baseLumScale: number;
   private disposed = false;
 
   constructor(options: AsciiSurfaceMaterialOptions) {
     const presetConfig = options.preset
       ? ASCII_SURFACE_PRESETS[options.preset]
       : ASCII_SURFACE_PRESETS.wetStonePaver;
+    const role: SurfaceRole =
+      options.surfaceRole ??
+      (options.preset && SCENERY_PRESETS.has(options.preset) ? 'scenery' : 'character');
+    const baseLumScale = options.lumScale ?? presetConfig.lumScale ?? 1.0;
+    const initialLumScale =
+      role === 'scenery' ? baseLumScale * options.lightRegistry.getSceneryBrightnessScale() : baseLumScale;
 
     const baseColor = options.baseColor ?? presetConfig.baseColor;
     const bgColor = options.bgColor ?? presetConfig.bgColor;
+    const underlayColor = options.underlayColor ?? presetConfig.underlayColor ?? 0x040609;
     const rimColor = options.rimColor ?? presetConfig.rimColor;
     const tileScale = options.tileScale ?? presetConfig.tileScale;
     const maxIndex = Math.max(0, options.atlas.glyphCount - 1);
+
+    const mapTex = options.map ?? options.pbrSet?.map ?? null;
+    const normalTex = options.normalMap ?? options.pbrSet?.normalMap ?? null;
+    const roughTex = options.roughnessMap ?? options.pbrSet?.roughnessMap ?? null;
+
+    const mappingModeStr: SurfaceMappingMode =
+      options.mappingMode ??
+      presetConfig.mappingMode ??
+      ((options.useTriplanar ?? presetConfig.useTriplanar) ? 'triplanar' : 'uv');
+    const mappingModeFloat =
+      mappingModeStr === 'polar' ? 2.0 : mappingModeStr === 'triplanar' ? 1.0 : 0.0;
+
+    const isTransparent = options.transparent ?? (typeof options.opacity === 'number' && options.opacity < 0.995);
 
     const pointPos = Array.from({ length: MAX_SURFACE_POINT_LIGHTS }, () => new THREE.Vector3());
     const pointCol = Array.from({ length: MAX_SURFACE_POINT_LIGHTS }, () => new THREE.Color(0, 0, 0));
@@ -522,17 +1271,28 @@ export class AsciiSurfaceMaterial extends THREE.ShaderMaterial {
       vertexShader: asciiSurfaceVert,
       fragmentShader: asciiSurfaceFrag,
       side: options.side ?? THREE.FrontSide,
+      vertexColors: options.vertexColors ?? false,
+      transparent: isTransparent,
+      depthWrite: options.depthWrite ?? !isTransparent,
+      blending: options.blending ?? THREE.NormalBlending,
       toneMapped: false,
       uniforms: {
         uTime: { value: 0 },
         uClothSway: { value: options.clothSway ?? presetConfig.clothSway ?? 0.0 },
+        uClothFolds: { value: options.clothFolds ?? presetConfig.clothFolds ?? 0.0 },
+        uFoldContrast: { value: options.lightRegistry.getFoldContrast() },
         uMoveSpeed: { value: 0.0 },
+        uClothVelocity: { value: new THREE.Vector3(0, 0, 0) },
+        uStridePhase: { value: 0.0 },
+        uClothFlare: { value: 0.0 },
+        uAttackFlare: { value: 0.0 },
 
         uGlyphAtlas: { value: options.atlas.surfaceTexture },
         uGlyphCount: { value: options.atlas.glyphCount },
         uTileScale: { value: new THREE.Vector2(tileScale[0], tileScale[1]) },
         uDensityMultiplier: { value: 1.0 },
-        uUseTriplanar: { value: (options.useTriplanar ?? presetConfig.useTriplanar) ? 1.0 : 0.0 },
+        uUseTriplanar: { value: mappingModeStr === 'triplanar' ? 1.0 : 0.0 },
+        uMappingMode: { value: mappingModeFloat },
         uTriplanarScale: { value: options.triplanarScale ?? presetConfig.triplanarScale },
         uMinGlyph: { value: Math.min(options.minGlyph ?? presetConfig.minGlyph, maxIndex) },
         uMaxGlyph: { value: Math.min(options.maxGlyph ?? presetConfig.maxGlyph, maxIndex) },
@@ -540,16 +1300,42 @@ export class AsciiSurfaceMaterial extends THREE.ShaderMaterial {
         uCellJitter: { value: options.cellJitter ?? presetConfig.cellJitter },
         uContrast: { value: options.contrast ?? presetConfig.contrast },
         uGamma: { value: options.gamma ?? presetConfig.gamma },
-        uRawMode: { value: 1.0 },
+        uRawMode: { value: 0.0 },
         uUnderlayStrength: { value: options.underlayStrength ?? presetConfig.underlayStrength ?? 0.72 },
         uEdgeBoost: { value: options.edgeBoost ?? presetConfig.edgeBoost ?? 0.65 },
         uWetSpecularity: { value: options.wetSpecularity ?? presetConfig.wetSpecularity ?? 0.25 },
+        uWetPuddleReflect: { value: options.wetPuddleReflect ?? presetConfig.wetPuddleReflect ?? 0.0 },
+        uLumScale: { value: initialLumScale },
+        uAlphaOpacity: { value: options.opacity ?? 1.0 },
+
+        uHasMap: { value: mapTex ? 1.0 : 0.0 },
+        uMap: { value: mapTex },
+        uHasNormalMap: { value: normalTex ? 1.0 : 0.0 },
+        uNormalMap: { value: normalTex },
+        uNormalScale: { value: options.normalScale ?? 1.0 },
+        uHasRoughnessMap: { value: roughTex ? 1.0 : 0.0 },
+        uRoughnessMap: { value: roughTex },
 
         uBaseColor: { value: new THREE.Color(baseColor) },
         uBgColor: { value: new THREE.Color(bgColor) },
+        uUnderlayColor: { value: new THREE.Color(underlayColor) },
         uRimColor: { value: new THREE.Color(rimColor) },
         uRimStrength: { value: options.rimStrength ?? presetConfig.rimStrength },
         uRimPower: { value: options.rimPower ?? presetConfig.rimPower },
+        uAccentColor: { value: new THREE.Color(options.accentColor ?? presetConfig.accentColor ?? baseColor) },
+        uAccentStrength: { value: options.accentStrength ?? presetConfig.accentStrength ?? 0.0 },
+        uAutoZoneFromAlbedo: {
+          value: (options.autoZoneFromAlbedo ?? presetConfig.autoZoneFromAlbedo ?? false) ? 1.0 : 0.0,
+        },
+        uArmorZoneId: { value: options.armorZoneId ?? presetConfig.armorZoneId ?? 0.0 },
+        uCrimsonGlow: { value: options.lightRegistry.getCrimsonArmorGlow() },
+        uIndigoGlow: { value: options.lightRegistry.getIndigoArmorGlow() },
+        uMetallicSheen: { value: options.metallicSheen ?? presetConfig.metallicSheen ?? 0.0 },
+        uOdoshiBands: { value: options.odoshiBands ?? presetConfig.odoshiBands ?? 0.0 },
+        uSelfEmissive: { value: options.selfEmissive ?? presetConfig.selfEmissive ?? 0.0 },
+        uHitFlash: { value: 0.0 },
+        uHitFlashColor: { value: new THREE.Color(1.35, 1.12, 0.72) },
+        uDissolve: { value: 0.0 },
 
         uDirLightDir: { value: options.lightRegistry.dirLightDir.clone() },
         uDirLightColor: { value: options.lightRegistry.dirLightColor.clone() },
@@ -571,6 +1357,8 @@ export class AsciiSurfaceMaterial extends THREE.ShaderMaterial {
     });
 
     this.lightRegistry = options.lightRegistry;
+    this.surfaceRole = role;
+    this.baseLumScale = baseLumScale;
     this.lightRegistry.attachMaterial(this);
     this.lightRegistry.applyToUniforms(this.uniforms);
   }
@@ -585,6 +1373,24 @@ export class AsciiSurfaceMaterial extends THREE.ShaderMaterial {
     this.uniforms.uMoveSpeed.value = Math.max(0, speed);
   }
 
+  public setClothMotion(
+    vx: number,
+    vy: number,
+    vz: number,
+    stridePhase: number,
+    clothFlare: number,
+    attackFlare: number
+  ): void {
+    (this.uniforms.uClothVelocity.value as THREE.Vector3).set(vx, vy, vz);
+    this.uniforms.uStridePhase.value = stridePhase;
+    this.uniforms.uClothFlare.value = clothFlare;
+    this.uniforms.uAttackFlare.value = attackFlare;
+  }
+
+  public setAlphaOpacity(opacity: number): void {
+    this.uniforms.uAlphaOpacity.value = Math.max(0, Math.min(1, opacity));
+  }
+
   public setDensityMultiplier(multiplier: number): void {
     this.uniforms.uDensityMultiplier.value = Math.max(0.25, Math.min(3.0, multiplier));
   }
@@ -596,6 +1402,35 @@ export class AsciiSurfaceMaterial extends THREE.ShaderMaterial {
 
   public setRawMode(raw: boolean): void {
     this.uniforms.uRawMode.value = raw ? 1.0 : 0.0;
+  }
+
+  public setSceneryBrightnessScale(scale: number): void {
+    if (this.surfaceRole !== 'scenery') return;
+    this.uniforms.uLumScale.value = this.baseLumScale * scale;
+  }
+
+  public setFoldContrast(contrast: number): void {
+    this.uniforms.uFoldContrast.value = Math.max(0.3, Math.min(2.2, contrast));
+  }
+
+  public setArmorGlow(crimsonGlow: number, indigoGlow: number): void {
+    if (this.uniforms.uCrimsonGlow) {
+      this.uniforms.uCrimsonGlow.value = Math.max(0.3, Math.min(2.2, crimsonGlow));
+    }
+    if (this.uniforms.uIndigoGlow) {
+      this.uniforms.uIndigoGlow.value = Math.max(0.3, Math.min(2.2, indigoGlow));
+    }
+  }
+
+  public setHitFlash(amount: number, colorHex?: number): void {
+    this.uniforms.uHitFlash.value = Math.max(0, Math.min(1, amount));
+    if (typeof colorHex === 'number') {
+      (this.uniforms.uHitFlashColor.value as THREE.Color).setHex(colorHex).multiplyScalar(1.35);
+    }
+  }
+
+  public setDissolve(amount: number): void {
+    this.uniforms.uDissolve.value = Math.max(0, Math.min(1, amount));
   }
 
   public setFog(color: THREE.Color | number, density: number): void {

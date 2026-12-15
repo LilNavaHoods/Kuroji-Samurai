@@ -158,18 +158,18 @@ export class AmbientSoundscape {
       this.waterGain?.gain.setTargetAtTime(0.0, now, 0.25);
     }
 
-    // 4. Nocturnal Crickets in bamboo_forest / misty_valley / settlement_plains
-    if (state.biome !== 'highland_shrine') {
+    // 4. Nocturnal Crickets in shadow_forest / misty_wetlands / moonlit_plains
+    if (state.biome !== 'highland_cliffs') {
       this.cricketCooldown -= dt;
       if (this.cricketCooldown <= 0) {
         this.cricketCooldown =
-          state.biome === 'bamboo_forest' ? 1.8 + Math.random() * 2.4 : 2.8 + Math.random() * 3.4;
+          state.biome === 'shadow_forest' ? 1.8 + Math.random() * 2.4 : 2.8 + Math.random() * 3.4;
         this.triggerCricketChirp(ctx);
       }
     }
 
-    // 5. Sparse Pentatonic Wind Chimes (furin) near shrines, highland shrines & properties
-    if (state.nearProperty || state.biome === 'highland_shrine') {
+    // 5. Sparse Pentatonic Wind Chimes (furin) near shrines, highland cliffs & properties
+    if (state.nearProperty || state.biome === 'highland_cliffs') {
       this.chimeCooldown -= dt * (0.7 + state.windSpeed * 0.5);
       if (this.chimeCooldown <= 0) {
         this.chimeCooldown = 4.2 + Math.random() * 5.2;

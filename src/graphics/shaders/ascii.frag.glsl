@@ -49,7 +49,13 @@ vec3 srgbToLinear(vec3 srgbColor) {
   return pow(max(srgbColor, vec3(0.0)), vec3(2.2));
 }
 
-const float BLACK_FLOOR = 0.035;
+const float BLACK_FLOOR = 0.042;
+
+float cellHash(vec2 p) {
+  vec3 p3 = fract(vec3(p.xyx) * 0.1031);
+  p3 += dot(p3, p3.yzx + 33.33);
+  return fract((p3.x + p3.y) * p3.z);
+}
 
 float applyHighlightSoftKnee(float luma, float knee) {
   float safeLuma = max(luma, 0.0);
@@ -65,16 +71,19 @@ float applyHighlightSoftKnee(float luma, float knee) {
  * Samples a glyph from the high-res 24x32 multi-semantic atlas with sharpness shaping
  * so even 2.5px-4.8px Ultra-HD Micro-ASCII cells stay razor-crisp without fusing into blocks.
  */
-float sampleSemanticAtlas(float colIdx, float rowIdx, vec2 localUv) {
-  vec2 safeUv = mix(vec2(0.04), vec2(0.96), localUv);
+float sampleSemanticAtlas(float colIdx, float rowIdx, vec2 localUv, float cellClarity) {
+  vec2 safeUv = mix(vec2(0.035), vec2(0.965), localUv);
   float u = (floor(colIdx) + safeUv.x) / max(uGlyphCols, 1.0);
   float flippedRow = (uGlyphRows - 1.0) - floor(rowIdx);
   float v = (flippedRow + safeUv.y) / max(uGlyphRows, 1.0);
   float raw = texture2D(uGlyphAtlas, vec2(u, v)).r;
 
-  // Higher center threshold (0.46) preserves clean open counters inside micro glyphs
-  float halfBand = mix(0.24, 0.048, clamp(uGlyphSharpness, 0.0, 1.0));
-  return smoothstep(0.46 - halfBand, 0.46 + halfBand, raw);
+  // Grainrad-inspired crisp stroke isolation: preserves inner glyph counters & separates adjacent cells
+  float halfBand = mix(0.19, 0.038, clamp(uGlyphSharpness, 0.0, 1.0));
+  float stroke = smoothstep(0.475 - halfBand, 0.475 + halfBand, raw);
+  vec2 cellMargin = smoothstep(vec2(0.0), vec2(0.045), localUv) * smoothstep(vec2(0.0), vec2(0.045), 1.0 - localUv);
+  float frameMask = mix(1.0, cellMargin.x * cellMargin.y, clamp(uGlyphSharpness * 0.55 * cellClarity, 0.0, 0.55));
+  return stroke * frameMask;
 }
 
 void main() {
@@ -86,9 +95,9 @@ void main() {
   vec2 cellCenterUv = clamp((cellOriginPx + safeCell * 0.5) / uResolution, 0.001, 0.999);
   vec2 cellStepUv = safeCell / uResolution;
 
-  // 1. Fast 2-tap diagonal HDR sampling + center depth (halves HDR texture bandwidth)
-  vec2 uv00 = clamp((cellOriginPx + safeCell * vec2(0.28, 0.28)) / uResolution, 0.001, 0.999);
-  vec2 uv11 = clamp((cellOriginPx + safeCell * vec2(0.72, 0.72)) / uResolution, 0.001, 0.999);
+  // 1. Fast 2-tap diagonal HDR sampling + center depth (captures intra-cell PBR normal/albedo micro-contrast)
+  vec2 uv00 = clamp((cellOriginPx + safeCell * vec2(0.24, 0.24)) / uResolution, 0.001, 0.999);
+  vec2 uv11 = clamp((cellOriginPx + safeCell * vec2(0.76, 0.76)) / uResolution, 0.001, 0.999);
 
   vec3 s00 = texture2D(uSceneTexture, uv00).rgb;
   vec3 s11 = texture2D(uSceneTexture, uv11).rgb;
@@ -97,38 +106,30 @@ void main() {
   vec3 avgLinear = (s00 + s11) * 0.5;
   vec3 minLinear = min(s00, s11);
   vec3 peakLinear = max(s00, s11);
-  vec3 hdrColor = mix(avgLinear, peakLinear, 0.12);
+  vec3 hdrColor = mix(avgLinear, peakLinear, 0.16);
   float localDarkDrop = max(0.0, dot(avgLinear - minLinear, vec3(0.333)));
+
+  // Preserve PBR bump/tile/mortar/armor-lame micro-contrast directly in ASCII glyph tonal articulation
+  float luma00 = dot(s00, vec3(0.2126, 0.7152, 0.0722));
+  float luma11 = dot(s11, vec3(0.2126, 0.7152, 0.0722));
+  float pbrMicroContrast = clamp(abs(luma00 - luma11) * 1.85, 0.0, 0.28);
 
   // 2. Emissive HDR threshold isolation (> 0.95 linear) for lanterns, shoji, blade, aura & ability
   float peakChannel = max(hdrColor.r, max(hdrColor.g, hdrColor.b));
   float emissiveFactor = smoothstep(0.95, 2.25, peakChannel);
 
-  // 3. Tone-map & Early Void Cutoff: eliminates 100% of grey sky noise & skips 9+ texture taps on empty sky
+  // 3. Tone-map & Banding-Free Early Void Cutoff (completely cleans nocturnal sky & horizon fade)
   vec3 mappedSrgb = linearToSrgb(acesToneMap(hdrColor * 1.06));
   float rawLuma = dot(mappedSrgb, vec3(0.2126, 0.7152, 0.0722));
 
-  bool isEmptySky = (dC >= 0.9992 && rawLuma < BLACK_FLOOR && emissiveFactor < 0.02);
+  float skyDither = (cellHash(cellCoord) - 0.5) * 0.010;
+  bool isEmptySky = (dC >= 0.9988 && rawLuma < (BLACK_FLOOR + 0.014 + skyDither) && emissiveFactor < 0.02);
   if (isEmptySky) {
     gl_FragColor = vec4(uBackgroundColor, 1.0);
     return;
   }
 
-  // Soft black-floor subtraction removes faint dark-fog speckle while preserving silhouettes
-  float floorLuma = max(rawLuma - BLACK_FLOOR * 0.85, 0.0) / (1.0 - BLACK_FLOOR * 0.85);
-  float shiftedLuma = max(floorLuma + uBrightness, 0.0);
-  float curvedLuma = pow(shiftedLuma, max(uGamma, 0.1)) * max(uContrast, 0.1);
-  float softLuma = applyHighlightSoftKnee(curvedLuma, uHighlightSoftClip);
-
-  // Cap non-emissive surface luminance below 0.78 so roofs & stones keep visible glyph structure
-  float nonEmissiveCeiling = mix(0.76, 0.985, emissiveFactor);
-  float boostedLuma = clamp(
-    min(softLuma, nonEmissiveCeiling) + emissiveFactor * 0.16 - localDarkDrop * 0.24,
-    0.0,
-    0.985
-  );
-
-  // 4. Clean Silhouette-Only Edge Detection (Depth Jumps + Sharp Normal Breaks > 45 deg)
+  // 4. Clean Silhouette Edge Detection + Lightweight Contact AO + Foreground/Horizon Depth Separation
   float linDC = linearizeDepth(dC);
 
   float linDL = linearizeDepth(texture2D(uDepthTexture, clamp(cellCenterUv + vec2(-cellStepUv.x, 0.0), 0.001, 0.999)).r);
@@ -141,6 +142,30 @@ void main() {
   float dGy = (linDU - linDD) * invDepth;
   float depthEdge = length(vec2(dGx, dGy));
 
+  // Subtle screen-space contact AO where structures/foundations/rocks meet the terrain
+  float avgNeighborDepth = (linDL + linDR + linDU + linDD) * 0.25;
+  float concaveDelta = clamp((linDC - avgNeighborDepth) * invDepth * 3.8, 0.0, 0.28);
+  float contactAo = 1.0 - concaveDelta * (1.0 - smoothstep(18.0, 52.0, linDC)) * (1.0 - emissiveFactor);
+
+  // Clean atmospheric depth contrast separation: crisp foreground vs serene distant ridges
+  float horizonDepthFade = smoothstep(26.0, 96.0, linDC);
+  float depthContrastMult = mix(1.06, 0.80, horizonDepthFade);
+
+  // Soft black-floor subtraction removes faint dark-fog speckle while preserving silhouettes
+  float floorLuma = max(rawLuma - BLACK_FLOOR * 0.85, 0.0) / (1.0 - BLACK_FLOOR * 0.85);
+  float shiftedLuma = max(floorLuma + uBrightness, 0.0);
+  float curvedLuma = pow(max(shiftedLuma, 1e-4), max(uGamma, 0.1)) * max(uContrast, 0.1) * depthContrastMult;
+  float softLuma = applyHighlightSoftKnee(curvedLuma, uHighlightSoftClip);
+
+  // Cap non-emissive surface luminance below 0.78 so roofs & stones keep crisp readable glyph structure
+  float nonEmissiveCeiling = mix(0.79, 0.985, emissiveFactor);
+  float microArticulation = (pbrMicroContrast * 0.40 - localDarkDrop * 0.24) * (1.0 - horizonDepthFade * 0.7);
+  float boostedLuma = clamp(
+    min(softLuma, nonEmissiveCeiling) * contactAo + emissiveFactor * 0.16 + microArticulation,
+    0.0,
+    0.985
+  );
+
   vec3 nC = normalize(texture2D(uNormalTexture, cellCenterUv).rgb * 2.0 - 1.0 + vec3(0.0, 0.0, 0.0001));
   vec3 nL = normalize(texture2D(uNormalTexture, clamp(cellCenterUv + vec2(-cellStepUv.x, 0.0), 0.001, 0.999)).rgb * 2.0 - 1.0 + vec3(0.0, 0.0, 0.0001));
   vec3 nR = normalize(texture2D(uNormalTexture, clamp(cellCenterUv + vec2( cellStepUv.x, 0.0), 0.001, 0.999)).rgb * 2.0 - 1.0 + vec3(0.0, 0.0, 0.0001));
@@ -151,13 +176,13 @@ void main() {
   float dotUD = 1.0 - clamp(dot(nU, nD), -1.0, 1.0);
   float normalBreak = max(dotLR, dotUD);
 
-  float depthSilhouette = smoothstep(0.15, 0.35, depthEdge);
-  float normalCrease = smoothstep(0.35, 0.72, normalBreak);
+  float depthSilhouette = smoothstep(0.14, 0.34, depthEdge);
+  float normalCrease = smoothstep(0.32, 0.68, normalBreak);
   float edgeDistFade = 1.0 - smoothstep(22.0, 62.0, linDC);
   float upAlign = dot(nC, normalize(uViewUpNormal));
   float flatFloorSuppress = 1.0 - smoothstep(0.91, 0.98, upAlign) * (1.0 - depthSilhouette);
 
-  float combinedEdge = max(depthSilhouette * 1.15, normalCrease * 0.82) * uEdgeStrength * edgeDistFade * flatFloorSuppress;
+  float combinedEdge = max(depthSilhouette * 1.15, normalCrease * 0.86) * uEdgeStrength * edgeDistFade * flatFloorSuppress;
 
   vec2 gradDir = vec2(
     dGx * 3.0 + (dot(nR, nC) - dot(nL, nC)) * 0.65,
@@ -179,8 +204,8 @@ void main() {
 
   bool isFlatWater =
     (upAlign > 0.955 && normalBreak < 0.08 && depthEdge < 0.08 &&
-     ((mappedSrgb.b > mappedSrgb.r * 1.05 && rawLuma < 0.45) ||
-      (rawLuma < 0.36 && mappedSrgb.b >= mappedSrgb.g * 0.92) ||
+     ((mappedSrgb.b > mappedSrgb.r * 1.05 && rawLuma < 0.48) ||
+      (rawLuma < 0.38 && mappedSrgb.b >= mappedSrgb.g * 0.92) ||
       (mappedSrgb.r > mappedSrgb.b * 1.18 && rawLuma > 0.10 && rawLuma < 0.66 && dC < 0.999)));
 
   bool isHeroOrEmissive =
@@ -220,23 +245,25 @@ void main() {
     glyphCol = edgeIdx;
   }
 
-  // Skip atlas lookup completely for dark void cells below black floor
-  if (rawLuma < BLACK_FLOOR && !useEdgeGlyph && emissiveFactor < 0.02) {
+  // Banding-free dark floor cutoff for empty void cells
+  if (rawLuma < (BLACK_FLOOR + skyDither * 0.65) && !useEdgeGlyph && emissiveFactor < 0.02) {
     gl_FragColor = vec4(uBackgroundColor, 1.0);
     return;
   }
 
-  // 7. Sample Crisp High-Res Glyph Mask (pure character strokes only!)
-  float glyphMask = sampleSemanticAtlas(glyphCol, chosenRow, localUv);
+  // 7. Sample Crisp High-Res Glyph Mask (pure Grainrad-framed character strokes)
+  float glyphMask = sampleSemanticAtlas(glyphCol, chosenRow, localUv, 1.0 - horizonDepthFade * 0.65);
 
   float visibilityMask = smoothstep(0.045, 0.115, boostedLuma + (useEdgeGlyph ? 0.16 : 0.0));
   glyphMask *= visibilityMask;
 
-  // 8. Cinematic True-Color Linear Character Output (controlled slate ceiling on roofs/stone)
+  // 8. Cinematic True-Color Linear Character Output (controlled slate ceiling + crisp chroma fidelity)
   vec3 normalizedTint = maxRgb > 0.004 ? (mappedSrgb / maxRgb) : vec3(0.56, 0.72, 0.86);
-  // Non-emissive ceiling keeps moonlit tiles/stone rich nocturnal blue-slate rather than flat white
-  float strokeBrightness = clamp(0.16 + pow(boostedLuma, 0.90) * 0.78, 0.0, 0.88);
-  vec3 glyphSrgb = mix(mappedSrgb * 1.04, normalizedTint * strokeBrightness, 0.50);
+  float strokeBrightness = clamp(0.18 + pow(max(boostedLuma, 1e-4), 0.88) * 0.80, 0.0, 0.90);
+  vec3 glyphSrgb = mix(mappedSrgb * 1.08, normalizedTint * strokeBrightness, 0.44);
+
+  // Subtle nocturnal blue atmospheric perspective on far horizon ridges
+  glyphSrgb = mix(glyphSrgb, vec3(0.24, 0.42, 0.58) * (0.38 + boostedLuma * 0.62), horizonDepthFade * 0.32);
 
   if (useEdgeGlyph) {
     vec3 edgeAccent = mix(vec3(0.58, 0.76, 0.90), glyphSrgb, 0.52);
@@ -244,7 +271,7 @@ void main() {
   }
 
   // Keep non-emissive strokes strictly below Bloom threshold (0.92)
-  vec3 glyphLinear = min(srgbToLinear(clamp(glyphSrgb, 0.0, 0.90)), vec3(0.76));
+  vec3 glyphLinear = min(srgbToLinear(clamp(glyphSrgb, 0.0, 0.90)), vec3(0.78));
 
   // Emissive characters (> 0.95 HDR) push into HDR linear space for selective Post-ASCII Bloom
   if (emissiveFactor > 0.001) {

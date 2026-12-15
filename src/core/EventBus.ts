@@ -1,5 +1,6 @@
 import type { NpcActionKind, NpcDialoguePayload } from '../entities/NpcSystem';
 import type { ActiveInteractionPrompt } from '../gameplay/InteractionSystem';
+import type { SpellCooldownMap, SpellType } from '../graphics/asciiMath';
 
 export type DangerLevel = 'SAFE' | 'CAUTION' | 'CRITICAL';
 
@@ -26,12 +27,59 @@ export interface VitalsSnapshot {
   dangerReason: string;
 }
 
+export interface SpellCastPayload {
+  type: SpellType;
+  origin: { x: number; y: number; z: number };
+  target: { x: number; y: number; z: number };
+  direction: { x: number; z: number };
+  radius: number;
+  damage: number;
+  knockback: number;
+  comboStep?: 1 | 2 | 3;
+}
+
+export interface CombatStatsSnapshot {
+  activeEnemies: number;
+  defeatedEnemies: number;
+  inCombat: boolean;
+  activeTelegraphs: number;
+}
+
+export interface PlayerDamagedPayload {
+  amount: number;
+  source: string;
+  remainingHealth: number;
+  maxHealth: number;
+  perfectDodge: boolean;
+  x: number;
+  y: number;
+  z: number;
+}
+
+export type FloatingCombatTextKind =
+  | 'damage'
+  | 'heavy'
+  | 'spell'
+  | 'dodge'
+  | 'player_hurt'
+  | 'kill';
+
+export interface FloatingCombatTextPayload {
+  worldX: number;
+  worldY: number;
+  worldZ: number;
+  text: string;
+  kind: FloatingCombatTextKind;
+}
+
 export interface CombatTelemetrySnapshot {
   state: PlayerMovementState;
   comboStep: 0 | 1 | 2 | 3;
   dashCooldownRatio: number;
   dashReady: boolean;
   cameraFov: number;
+  spells?: SpellCooldownMap;
+  activeSpell?: SpellType | null;
 }
 
 export type KurojiEventMap = {
@@ -41,6 +89,12 @@ export type KurojiEventMap = {
   'player:action': { x: number; y: number; z: number };
   'player:dash': { x: number; y: number; z: number; dirX: number; dirZ: number };
   'player:attack': { step: 1 | 2 | 3; x: number; y: number; z: number; yaw: number };
+  'combat:spellCast': SpellCastPayload;
+  'combat:statsChanged': CombatStatsSnapshot;
+  'combat:playerDamaged': PlayerDamagedPayload;
+  'combat:floatingText': FloatingCombatTextPayload;
+  'combat:enemyKilled': { archetype: string; x: number; y: number; z: number; totalDefeated: number };
+  'vfx:chromaticPulse': { strength: number; duration: number };
   'player:landed': { x: number; y: number; z: number; impactSpeed: number };
   'player:footstep': {
     x: number;

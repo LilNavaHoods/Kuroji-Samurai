@@ -1,3 +1,4 @@
+import * as THREE from 'three';
 import {
   CombatTelemetrySnapshot,
   EventBus,
@@ -6,7 +7,18 @@ import {
 } from '../../core/EventBus';
 import { InputManager } from '../../engine/InputManager';
 import { CameraUpdateContext, ThirdPersonCamera } from '../../engine/ThirdPersonCamera';
+import type { AsciiSpellVfx } from '../../graphics/AsciiSpellVfx';
 import type { SlashTrailHandle } from '../../graphics/EmissiveFxBuilder';
+import {
+  SPELL_DEFINITIONS,
+  SpellCooldownMap,
+  SpellKey,
+  computeAimYawFromPoints,
+  computeClampedSpellTarget,
+  createInitialSpellCooldowns,
+  stepSpellCooldowns,
+  triggerSpellCooldown,
+} from '../../graphics/asciiMath';
 import { SurvivalManager } from '../survival/SurvivalManager';
 import { Player, PlayerSyncExtras } from './Player';
 import { PlayerMovement } from './PlayerMovement';
@@ -31,6 +43,7 @@ export interface PlayerControllerOptions {
   zoneResolver: (x: number, z: number) => string;
   groundHeightSampler?: (x: number, z: number) => number;
   slashFx?: SlashTrailHandle;
+  spellVfx?: AsciiSpellVfx;
   locationMetadataResolver?: (
     x: number,
     y: number,
@@ -40,9 +53,9 @@ export interface PlayerControllerOptions {
 }
 
 /**
- * Orchestrates player input, kinematic movement, 12-state locomotion & combat FSM,
- * 3-hit combo chaining, directional dash, synchronized footsteps/landings,
- * survival vitals integration, and cinematic third-person camera tracking.
+ * Orchestrates player input, kinematic movement, cursor-aimed lunges/casts,
+ * 12-state locomotion & combat FSM, 3-hit combo chaining, monumental 3D-ASCII spells ([Q]/[E]/[R]),
+ * directional dash, survival vitals integration, and third-person follow camera tracking.
  */
 export class PlayerController {
   private readonly input: InputManager;
@@ -55,18 +68,16 @@ export class PlayerController {
   private readonly zoneResolver: (x: number, z: number) => string;
   private readonly groundHeightSampler?: (x: number, z: number) => number;
   private readonly slashFx?: SlashTrailHandle;
+  private readonly spellVfx?: AsciiSpellVfx;
   private readonly locationMetadataResolver?: PlayerControllerOptions['locationMetadataResolver'];
+  private readonly spellCooldowns: SpellCooldownMap = createInitialSpellCooldowns();
 
   // Pre-allocated scratch objects (zero per-frame allocations)
+  private readonly aimHitScratch = new THREE.Vector3();
+  private readonly cursorPointScratch = { x: 0, z: 0 };
   private readonly syncExtrasScratch: PlayerSyncExtras;
   private readonly cameraCtxScratch: CameraUpdateContext = {};
-  private readonly combatTelemetryScratch: CombatTelemetrySnapshot = {
-    state: 'IDLE',
-    comboStep: 0,
-    dashCooldownRatio: 0,
-    dashReady: true,
-    cameraFov: 48,
-  };
+  private readonly combatTelemetryScratch: CombatTelemetrySnapshot;
 
   private lastEmitX = Number.NaN;
   private lastEmitY = Number.NaN;
@@ -87,10 +98,23 @@ export class PlayerController {
     this.zoneResolver = options.zoneResolver;
     this.groundHeightSampler = options.groundHeightSampler;
     this.slashFx = options.slashFx;
+    this.spellVfx = options.spellVfx;
     this.locationMetadataResolver = options.locationMetadataResolver;
+
+    this.combatTelemetryScratch = {
+      state: 'IDLE',
+      comboStep: 0,
+      dashCooldownRatio: 0,
+      dashReady: true,
+      cameraFov: 48,
+      spells: this.spellCooldowns,
+      activeSpell: null,
+    };
 
     this.syncExtrasScratch = {
       verticalVelocity: 0,
+      velocityX: 0,
+      velocityZ: 0,
       grounded: true,
       bankAngle: 0,
       slopePitch: 0,
@@ -108,7 +132,6 @@ export class PlayerController {
       },
     };
 
-    // Emit initial location, state & combat telemetry immediately so HUD starts synced
     this.emitLocationIfChanged(true);
     this.eventBus.emit('player:stateChanged', {
       previous: 'IDLE',
@@ -133,13 +156,159 @@ export class PlayerController {
     return this.movement.isDashReady() && this.survival.canDash();
   }
 
+  public isDashing(): boolean {
+    return this.movement.isDashing();
+  }
+
+  public getFacingYaw(): number {
+    return this.movement.yaw;
+  }
+
+  public addCameraShake(intensity: number, duration: number): void {
+    this.thirdPersonCamera.addShake(intensity, duration);
+  }
+
+  public getSpellCooldowns(): Readonly<SpellCooldownMap> {
+    return this.spellCooldowns;
+  }
+
   public resetCameraBehindPlayer(): void {
     this.thirdPersonCamera.resetBehindYaw(this.movement.yaw);
   }
 
+  private resolveCursorWorldPoint(): { x: number; z: number } | undefined {
+    const pos = this.movement.position;
+    if (
+      !this.input.raycastPointerToHorizontalPlane(
+        this.thirdPersonCamera.camera,
+        pos.y,
+        this.aimHitScratch
+      )
+    ) {
+      return undefined;
+    }
+    this.cursorPointScratch.x = this.aimHitScratch.x;
+    this.cursorPointScratch.z = this.aimHitScratch.z;
+    return this.cursorPointScratch;
+  }
+
+  private resolveCursorAimYaw(): number | undefined {
+    const pos = this.movement.position;
+    const hit = this.resolveCursorWorldPoint();
+    if (!hit) return undefined;
+    const dx = hit.x - pos.x;
+    const dz = hit.z - pos.z;
+    if (dx * dx + dz * dz < 0.025) return undefined;
+    return computeAimYawFromPoints(pos.x, pos.z, hit.x, hit.z) ?? undefined;
+  }
+
+  /**
+   * Casts one of the 3 monumental ASCII spells (`flameCurtain` [Q], `spiritPillars` [E], `runeNova` [R])
+   * if its cooldown is ready, triggering VFX, camera feedback, and spatial `'combat:spellCast'` event.
+   */
+  public triggerSpell(key: SpellKey, ignoreCooldown = false): boolean {
+    if (this.disposed) return false;
+    if (!ignoreCooldown && !triggerSpellCooldown(this.spellCooldowns, key)) {
+      return false;
+    }
+    if (ignoreCooldown) {
+      this.spellCooldowns[key].remaining = this.spellCooldowns[key].duration;
+      this.spellCooldowns[key].ready = false;
+    }
+
+    const def = SPELL_DEFINITIONS[key];
+    const pos = this.movement.position;
+    const cursor = this.resolveCursorWorldPoint();
+
+    if (key === 'flameCurtain') {
+      const aimYaw = this.resolveCursorAimYaw();
+      if (aimYaw !== undefined) this.movement.setFacingYaw(aimYaw);
+      const yaw = this.movement.yaw;
+      const fx = Math.sin(yaw);
+      const fz = Math.cos(yaw);
+      this.stateMachine.notifyCastAbility();
+      this.spellVfx?.castFlameCurtain(pos, yaw);
+      this.thirdPersonCamera.addShake(0.14, 0.24);
+      this.eventBus.emit('combat:spellCast', {
+        type: 'flame_curtain',
+        origin: { x: pos.x, y: pos.y, z: pos.z },
+        target: { x: pos.x + fx * 4.5, y: pos.y, z: pos.z + fz * 4.5 },
+        direction: { x: fx, z: fz },
+        radius: def.radius,
+        damage: def.damage,
+        knockback: def.knockback,
+      });
+      this.emitCombatTelemetryIfChanged(true);
+      return true;
+    }
+
+    if (key === 'spiritPillars') {
+      const tgt = computeClampedSpellTarget(
+        pos.x,
+        pos.z,
+        this.movement.yaw,
+        cursor?.x,
+        cursor?.z,
+        def.range,
+        5.2
+      );
+      this.movement.setFacingYaw(tgt.yaw);
+      const yaw = this.movement.yaw;
+      const targetY = this.groundHeightSampler ? this.groundHeightSampler(tgt.x, tgt.z) : pos.y;
+      this.stateMachine.notifyCastAbility();
+      this.spellVfx?.castSpiritPillars({ x: tgt.x, y: targetY, z: tgt.z });
+      this.thirdPersonCamera.addShake(0.18, 0.3);
+      this.eventBus.emit('combat:spellCast', {
+        type: 'spirit_pillars',
+        origin: { x: pos.x, y: pos.y, z: pos.z },
+        target: { x: tgt.x, y: targetY, z: tgt.z },
+        direction: { x: Math.sin(yaw), z: Math.cos(yaw) },
+        radius: def.radius,
+        damage: def.damage,
+        knockback: def.knockback,
+      });
+      this.eventBus.emit('player:interact', {
+        x: pos.x,
+        y: pos.y,
+        z: pos.z,
+      });
+      this.emitCombatTelemetryIfChanged(true);
+      return true;
+    }
+
+    // key === 'runeNova' ([R])
+    const yaw = this.movement.yaw;
+    this.stateMachine.notifyCastAbility();
+    this.spellVfx?.castRuneNova(pos);
+    this.thirdPersonCamera.addShake(0.08, 0.24);
+    this.eventBus.emit('combat:spellCast', {
+      type: 'rune_nova',
+      origin: { x: pos.x, y: pos.y, z: pos.z },
+      target: { x: pos.x, y: pos.y, z: pos.z },
+      direction: { x: Math.sin(yaw), z: Math.cos(yaw) },
+      radius: def.radius,
+      damage: def.damage,
+      knockback: def.knockback,
+    });
+    this.emitCombatTelemetryIfChanged(true);
+    return true;
+  }
+
   private triggerAttackVisuals(step: 1 | 2 | 3): number {
     const pos = this.movement.position;
-    this.slashFx?.triggerSlash(step, pos, this.movement.yaw);
+    const yaw = this.movement.yaw;
+    const fx = Math.sin(yaw);
+    const fz = Math.cos(yaw);
+
+    this.slashFx?.triggerSlash(step, pos, yaw);
+    this.spellVfx?.spawnDirectionalSparks(
+      pos.x + fx * 1.15,
+      pos.y + 1.25,
+      pos.z + fz * 1.15,
+      yaw,
+      step === 3 ? 16 : 9,
+      'flame'
+    );
     if (step === 3) {
       this.thirdPersonCamera.addShake(0.16, 0.24);
       this.player.spawnAfterimage(false);
@@ -151,15 +320,26 @@ export class PlayerController {
       x: pos.x,
       y: pos.y,
       z: pos.z,
-      yaw: this.movement.yaw,
+      yaw,
     });
-    return step === 1 ? 3.2 : step === 2 ? 5.2 : 6.0;
+    this.eventBus.emit('combat:spellCast', {
+      type: 'sword_slash',
+      origin: { x: pos.x, y: pos.y, z: pos.z },
+      target: { x: pos.x + fx * 1.9, y: pos.y + 1.1, z: pos.z + fz * 1.9 },
+      direction: { x: fx, z: fz },
+      radius: step === 3 ? 3.2 : 2.3,
+      damage: step === 3 ? 34 : 18,
+      knockback: step === 3 ? 7.0 : 3.2,
+      comboStep: step,
+    });
+    return step === 1 ? 3.5 : step === 2 ? 5.5 : 6.2;
   }
 
   public update(dt: number, elapsedTime: number): void {
     if (this.disposed) return;
 
-    // 1. Apply mouse look, wheel zoom, and keyboard camera controls (Q/C, +/-)
+    stepSpellCooldowns(this.spellCooldowns, dt);
+
     const mouse = this.input.consumeMouseDelta();
     const keyTurn = this.input.getCameraTurnAxis();
     const turnDx = mouse.dx + keyTurn * 240 * dt;
@@ -174,21 +354,24 @@ export class PlayerController {
       this.thirdPersonCamera.applyZoomDelta(totalZoom);
     }
 
-    // 2. Advance timed combat/action state machine & handle queued 3-hit combo links
     let lungeImpulse = 0;
+    let aimYaw: number | undefined;
     const chainedStep = this.stateMachine.tickTimers(dt);
     if (chainedStep !== 0) {
+      aimYaw = this.resolveCursorAimYaw();
+      if (aimYaw !== undefined) this.movement.setFacingYaw(aimYaw);
       lungeImpulse = this.triggerAttackVisuals(chainedStep);
     }
 
     if (this.input.wasActionJustPressed('attack')) {
       const atkRes = this.stateMachine.requestAttack();
       if (atkRes.started && atkRes.step !== 0) {
+        aimYaw = this.resolveCursorAimYaw();
+        if (aimYaw !== undefined) this.movement.setFacingYaw(aimYaw);
         lungeImpulse = this.triggerAttackVisuals(atkRes.step);
       }
     }
 
-    // 3. Step kinematic movement relative to horizontal camera yaw (with coyote time, jump buffer & dash)
     const axes = this.input.getMovementAxes();
     const wantsSprint = this.input.isActionDown('sprint');
     const wantsJump = this.input.wasActionJustPressed('jump') && this.survival.canJump();
@@ -204,13 +387,13 @@ export class PlayerController {
       wantsDash,
       canDash: this.survival.canDash(),
       lungeImpulse,
+      aimYaw,
       speedMultiplier: this.stateMachine.isAttacking() ? 0.34 : 1.0,
     });
 
-    // 4. React to dash, jump takeoff, and weighted landing events
     if (stepResult.dashedThisStep) {
       this.stateMachine.notifyDashStarted();
-      this.player.spawnAfterimage(true);
+      this.player.spawnAfterimage(true, true);
       this.slashFx?.triggerGroundBurst(this.movement.position, 0.92, 'dash');
       this.thirdPersonCamera.addShake(0.08, 0.14);
       this.eventBus.emit('player:dash', {
@@ -250,15 +433,17 @@ export class PlayerController {
       });
     }
 
-    // 5. Contextual interaction / ability triggers (E / F)
-    if (this.input.wasActionJustPressed('interact')) {
-      this.stateMachine.notifyCastAbility();
-      this.thirdPersonCamera.addShake(0.22, 0.3);
-      this.eventBus.emit('player:interact', {
-        x: this.movement.position.x,
-        y: this.movement.position.y,
-        z: this.movement.position.z,
-      });
+    if (this.input.wasActionJustPressed('spellFlame')) {
+      this.triggerSpell('flameCurtain');
+    }
+    if (
+      this.input.wasActionJustPressed('spellPillars') ||
+      this.input.wasActionJustPressed('interact')
+    ) {
+      this.triggerSpell('spiritPillars');
+    }
+    if (this.input.wasActionJustPressed('spellNova')) {
+      this.triggerSpell('runeNova');
     }
     if (this.input.wasActionJustPressed('contextAction')) {
       this.stateMachine.notifyInteract();
@@ -269,7 +454,6 @@ export class PlayerController {
       });
     }
 
-    // 6. Evaluate 12-state locomotion & combat state machine
     const state = this.stateMachine.update({
       grounded: stepResult.grounded,
       verticalVelocity: stepResult.verticalVelocity,
@@ -278,7 +462,6 @@ export class PlayerController {
       isDashing: stepResult.isDashing,
     });
 
-    // 7. Update survival vitals (hunger, sprint/jump/dash stamina drain, recovery, danger)
     this.survival.update(dt, {
       isSprinting: stepResult.isSprinting,
       jumpedThisStep: stepResult.jumpedThisStep,
@@ -287,12 +470,13 @@ export class PlayerController {
       playerZ: this.movement.position.z,
     });
 
-    // 8. Sync articulated 3D character rig & cinematic follow camera (zero GC)
     const groundY = this.groundHeightSampler
       ? this.groundHeightSampler(this.movement.position.x, this.movement.position.z)
       : this.movement.position.y;
 
     this.syncExtrasScratch.verticalVelocity = stepResult.verticalVelocity;
+    this.syncExtrasScratch.velocityX = this.movement.velocity.x;
+    this.syncExtrasScratch.velocityZ = this.movement.velocity.z;
     this.syncExtrasScratch.grounded = stepResult.grounded;
     this.syncExtrasScratch.bankAngle = stepResult.bankAngle;
     this.syncExtrasScratch.slopePitch = stepResult.slopePitch;
@@ -325,10 +509,14 @@ export class PlayerController {
     const dashRatio = this.movement.getDashCooldownRatio();
     const dashReady = this.movement.isDashReady() && this.survival.canDash();
     const fov = this.thirdPersonCamera.getFov();
+    const activeSpell = this.spellVfx?.getActiveSpellType() ?? null;
 
     const ratioBucket = Math.round(dashRatio * 20);
     const fovBucket = Math.round(fov * 2);
-    const key = `${state}:${comboStep}:${ratioBucket}:${dashReady ? 1 : 0}:${fovBucket}`;
+    const qBucket = Math.ceil(this.spellCooldowns.flameCurtain.remaining * 10);
+    const eBucket = Math.ceil(this.spellCooldowns.spiritPillars.remaining * 10);
+    const rBucket = Math.ceil(this.spellCooldowns.runeNova.remaining * 10);
+    const key = `${state}:${comboStep}:${ratioBucket}:${dashReady ? 1 : 0}:${fovBucket}:${qBucket}:${eBucket}:${rBucket}:${activeSpell ?? ''}`;
     if (!force && key === this.lastTelemetryKey) return;
     this.lastTelemetryKey = key;
 
@@ -337,6 +525,8 @@ export class PlayerController {
     this.combatTelemetryScratch.dashCooldownRatio = dashRatio;
     this.combatTelemetryScratch.dashReady = dashReady;
     this.combatTelemetryScratch.cameraFov = fov;
+    this.combatTelemetryScratch.spells = this.spellCooldowns;
+    this.combatTelemetryScratch.activeSpell = activeSpell;
     this.eventBus.emit('player:combatTelemetry', this.combatTelemetryScratch);
   }
 

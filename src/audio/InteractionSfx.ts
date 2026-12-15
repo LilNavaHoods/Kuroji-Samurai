@@ -416,6 +416,429 @@ export class InteractionSfx {
     this.playNoiseBurst(ctx, sfxBus, pink, 1300, 1.4, 0.36, 0.15);
   }
 
+  /**
+   * [Q] Onda / Muralha de Chamas ASCII:
+   * Deep roaring fire sweep + 5 staggered high-frequency ember crackles.
+   */
+  public playFlameCurtainSfx(): void {
+    if (!this.engine.isReady()) return;
+    const ctx = this.engine.getContext();
+    const sfxBus = this.engine.getSfxBus();
+    const pink = this.engine.getPinkNoiseBuffer();
+    const white = this.engine.getWhiteNoiseBuffer();
+    if (!ctx || !sfxBus || !pink || !white) return;
+
+    const now = ctx.currentTime;
+
+    // Deep billowing fire roar sweep
+    const roarSrc = ctx.createBufferSource();
+    roarSrc.buffer = pink;
+    const roarFilter = ctx.createBiquadFilter();
+    roarFilter.type = 'bandpass';
+    roarFilter.frequency.setValueAtTime(190, now);
+    roarFilter.frequency.exponentialRampToValueAtTime(920, now + 0.22);
+    roarFilter.frequency.exponentialRampToValueAtTime(240, now + 0.92);
+    roarFilter.Q.value = 1.15;
+
+    const roarGain = ctx.createGain();
+    roarGain.gain.setValueAtTime(0.001, now);
+    roarGain.gain.linearRampToValueAtTime(0.32, now + 0.08);
+    roarGain.gain.exponentialRampToValueAtTime(0.0004, now + 0.98);
+
+    roarSrc.connect(roarFilter);
+    roarFilter.connect(roarGain);
+    roarGain.connect(sfxBus);
+    roarSrc.start(now, Math.random() * Math.max(0.1, pink.duration - 1.1), 1.02);
+
+    // Low thermal ignition punch
+    const sub = ctx.createOscillator();
+    const subGain = ctx.createGain();
+    sub.type = 'sine';
+    sub.frequency.setValueAtTime(132, now);
+    sub.frequency.exponentialRampToValueAtTime(44, now + 0.36);
+    subGain.gain.setValueAtTime(0.24, now);
+    subGain.gain.exponentialRampToValueAtTime(0.0004, now + 0.42);
+    sub.connect(subGain);
+    subGain.connect(sfxBus);
+    sub.start(now);
+    sub.stop(now + 0.44);
+
+    // 5 staggered advancing wall crackles
+    for (let i = 0; i < 5; i++) {
+      const t = now + i * 0.095;
+      const src = ctx.createBufferSource();
+      src.buffer = white;
+      const bp = ctx.createBiquadFilter();
+      bp.type = 'bandpass';
+      bp.frequency.setValueAtTime(2300 + i * 420 + Math.random() * 300, t);
+      bp.Q.value = 3.2;
+      const g = ctx.createGain();
+      g.gain.setValueAtTime(0.0005, t);
+      g.gain.linearRampToValueAtTime(0.11, t + 0.014);
+      g.gain.exponentialRampToValueAtTime(0.0004, t + 0.14);
+      src.connect(bp);
+      bp.connect(g);
+      g.connect(sfxBus);
+      src.start(t, Math.random() * Math.max(0.1, white.duration - 0.2), 0.16);
+    }
+  }
+
+  /**
+   * [E] Domo de Runas + Pilares Celestes:
+   * Resonant ethereal rune hum followed by 6 staggered crystalline-electric pillar strikes.
+   */
+  public playSpiritPillarsSfx(): void {
+    if (!this.engine.isReady()) return;
+    const ctx = this.engine.getContext();
+    const sfxBus = this.engine.getSfxBus();
+    const white = this.engine.getWhiteNoiseBuffer();
+    if (!ctx || !sfxBus || !white) return;
+
+    const now = ctx.currentTime;
+
+    // Phase 1: Tactical rune dome metallic resonance hum (0..0.38s)
+    const hum1 = ctx.createOscillator();
+    const hum2 = ctx.createOscillator();
+    const humGain = ctx.createGain();
+    hum1.type = 'triangle';
+    hum2.type = 'sine';
+    hum1.frequency.setValueAtTime(112, now);
+    hum1.frequency.exponentialRampToValueAtTime(168, now + 0.28);
+    hum2.frequency.setValueAtTime(336, now);
+    hum2.frequency.exponentialRampToValueAtTime(504, now + 0.28);
+    humGain.gain.setValueAtTime(0.001, now);
+    humGain.gain.linearRampToValueAtTime(0.16, now + 0.06);
+    humGain.gain.exponentialRampToValueAtTime(0.0004, now + 0.46);
+    hum1.connect(humGain);
+    hum2.connect(humGain);
+    humGain.connect(sfxBus);
+    hum1.start(now);
+    hum2.start(now);
+    hum1.stop(now + 0.48);
+    hum2.stop(now + 0.48);
+
+    // Phase 2: 6 cascading celestial pillar impacts
+    const chimeNotes = [1174.66, 1046.5, 1318.51, 987.77, 1396.91, 880.0];
+    for (let i = 0; i < 6; i++) {
+      const t = now + 0.24 + i * 0.078;
+
+      // Sub-impact drop
+      const drop = ctx.createOscillator();
+      const dGain = ctx.createGain();
+      drop.type = 'sine';
+      drop.frequency.setValueAtTime(190 - i * 10, t);
+      drop.frequency.exponentialRampToValueAtTime(42, t + 0.22);
+      dGain.gain.setValueAtTime(0.0005, t);
+      dGain.gain.linearRampToValueAtTime(0.19, t + 0.012);
+      dGain.gain.exponentialRampToValueAtTime(0.0004, t + 0.26);
+      drop.connect(dGain);
+      dGain.connect(sfxBus);
+      drop.start(t);
+      drop.stop(t + 0.28);
+
+      // Crystalline cyan/violet harmonic chime
+      const chime = ctx.createOscillator();
+      const cGain = ctx.createGain();
+      chime.type = 'triangle';
+      const f = chimeNotes[i];
+      chime.frequency.setValueAtTime(f * 1.12, t);
+      chime.frequency.exponentialRampToValueAtTime(f * 0.68, t + 0.32);
+      cGain.gain.setValueAtTime(0.0005, t);
+      cGain.gain.linearRampToValueAtTime(0.085, t + 0.01);
+      cGain.gain.exponentialRampToValueAtTime(0.0003, t + 0.36);
+      chime.connect(cGain);
+      cGain.connect(sfxBus);
+      chime.start(t);
+      chime.stop(t + 0.38);
+
+      // Crisp electric spark crack
+      const spark = ctx.createBufferSource();
+      spark.buffer = white;
+      const hp = ctx.createBiquadFilter();
+      hp.type = 'bandpass';
+      hp.frequency.setValueAtTime(3600 + i * 240, t);
+      hp.Q.value = 2.4;
+      const sGain = ctx.createGain();
+      sGain.gain.setValueAtTime(0.0005, t);
+      sGain.gain.linearRampToValueAtTime(0.08, t + 0.008);
+      sGain.gain.exponentialRampToValueAtTime(0.0004, t + 0.09);
+      spark.connect(hp);
+      hp.connect(sGain);
+      sGain.connect(sfxBus);
+      spark.start(t, Math.random() * Math.max(0.1, white.duration - 0.14), 0.11);
+    }
+  }
+
+  /**
+   * [R] Selo de Impacto / Nova Rúnica:
+   * 0.35s ascending harmonic convergence charge culminating in a heavy sub-bass shockwave boom.
+   */
+  public playRuneNovaSfx(): void {
+    if (!this.engine.isReady()) return;
+    const ctx = this.engine.getContext();
+    const sfxBus = this.engine.getSfxBus();
+    const pink = this.engine.getPinkNoiseBuffer();
+    if (!ctx || !sfxBus || !pink) return;
+
+    const now = ctx.currentTime;
+    const detonateAt = now + 0.35;
+
+    // Phase 1: Converging harmonic charge (0..0.35s)
+    const charge1 = ctx.createOscillator();
+    const charge2 = ctx.createOscillator();
+    const chargeGain = ctx.createGain();
+    charge1.type = 'sine';
+    charge2.type = 'triangle';
+    charge1.frequency.setValueAtTime(220, now);
+    charge1.frequency.exponentialRampToValueAtTime(880, detonateAt);
+    charge2.frequency.setValueAtTime(330, now);
+    charge2.frequency.exponentialRampToValueAtTime(1320, detonateAt);
+    chargeGain.gain.setValueAtTime(0.001, now);
+    chargeGain.gain.linearRampToValueAtTime(0.16, detonateAt - 0.02);
+    chargeGain.gain.exponentialRampToValueAtTime(0.0004, detonateAt + 0.05);
+    charge1.connect(chargeGain);
+    charge2.connect(chargeGain);
+    chargeGain.connect(sfxBus);
+    charge1.start(now);
+    charge2.start(now);
+    charge1.stop(detonateAt + 0.06);
+    charge2.stop(detonateAt + 0.06);
+
+    // Phase 2: Sub-bass detonation shockwave at t + 0.35s
+    const boom = ctx.createOscillator();
+    const boomGain = ctx.createGain();
+    boom.type = 'sine';
+    boom.frequency.setValueAtTime(135, detonateAt);
+    boom.frequency.exponentialRampToValueAtTime(28, detonateAt + 0.65);
+    boomGain.gain.setValueAtTime(0.001, detonateAt);
+    boomGain.gain.linearRampToValueAtTime(0.36, detonateAt + 0.015);
+    boomGain.gain.exponentialRampToValueAtTime(0.0003, detonateAt + 0.72);
+    boom.connect(boomGain);
+    boomGain.connect(sfxBus);
+    boom.start(detonateAt);
+    boom.stop(detonateAt + 0.75);
+
+    // Metallic violet-silver ring resonance
+    const ring = ctx.createOscillator();
+    const ringGain = ctx.createGain();
+    ring.type = 'triangle';
+    ring.frequency.setValueAtTime(620, detonateAt);
+    ring.frequency.exponentialRampToValueAtTime(210, detonateAt + 0.55);
+    ringGain.gain.setValueAtTime(0.001, detonateAt);
+    ringGain.gain.linearRampToValueAtTime(0.13, detonateAt + 0.02);
+    ringGain.gain.exponentialRampToValueAtTime(0.0003, detonateAt + 0.62);
+    ring.connect(ringGain);
+    ringGain.connect(sfxBus);
+    ring.start(detonateAt);
+    ring.stop(detonateAt + 0.65);
+
+    // Wide shockwave air blast
+    const blast = ctx.createBufferSource();
+    blast.buffer = pink;
+    const lp = ctx.createBiquadFilter();
+    lp.type = 'lowpass';
+    lp.frequency.setValueAtTime(2800, detonateAt);
+    lp.frequency.exponentialRampToValueAtTime(320, detonateAt + 0.62);
+    const bGain = ctx.createGain();
+    bGain.gain.setValueAtTime(0.001, detonateAt);
+    bGain.gain.linearRampToValueAtTime(0.28, detonateAt + 0.02);
+    bGain.gain.exponentialRampToValueAtTime(0.0004, detonateAt + 0.68);
+    blast.connect(lp);
+    lp.connect(bGain);
+    bGain.connect(sfxBus);
+    blast.start(detonateAt, Math.random() * Math.max(0.1, pink.duration - 0.8), 0.72);
+  }
+
+  /**
+   * Metallic impact crunch + spark ping when sword or spell strikes an enemy.
+   */
+  public playBladeHitImpact(heavy = false): void {
+    if (!this.engine.isReady()) return;
+    const ctx = this.engine.getContext();
+    const sfxBus = this.engine.getSfxBus();
+    const white = this.engine.getWhiteNoiseBuffer();
+    if (!ctx || !sfxBus || !white) return;
+
+    const now = ctx.currentTime;
+    const punch = ctx.createOscillator();
+    const pGain = ctx.createGain();
+    punch.type = heavy ? 'sawtooth' : 'triangle';
+    punch.frequency.setValueAtTime(heavy ? 185 : 240, now);
+    punch.frequency.exponentialRampToValueAtTime(heavy ? 46 : 72, now + (heavy ? 0.16 : 0.1));
+    pGain.gain.setValueAtTime(heavy ? 0.28 : 0.19, now);
+    pGain.gain.exponentialRampToValueAtTime(0.0004, now + (heavy ? 0.18 : 0.11));
+    punch.connect(pGain);
+    pGain.connect(sfxBus);
+    punch.start(now);
+    punch.stop(now + (heavy ? 0.19 : 0.12));
+
+    const clang = ctx.createOscillator();
+    const cGain = ctx.createGain();
+    clang.type = 'sine';
+    clang.frequency.setValueAtTime(heavy ? 1480 : 1860, now);
+    clang.frequency.exponentialRampToValueAtTime(heavy ? 620 : 940, now + 0.14);
+    cGain.gain.setValueAtTime(heavy ? 0.12 : 0.08, now);
+    cGain.gain.exponentialRampToValueAtTime(0.0004, now + 0.16);
+    clang.connect(cGain);
+    cGain.connect(sfxBus);
+    clang.start(now);
+    clang.stop(now + 0.17);
+
+    this.playNoiseBurst(ctx, sfxBus, white, heavy ? 2200 : 3100, 2.0, heavy ? 0.11 : 0.07, heavy ? 0.18 : 0.12);
+  }
+
+  /**
+   * Seismic heavy cleave slam for the Iron Juggernaut.
+   */
+  public playJuggernautSlamSfx(): void {
+    if (!this.engine.isReady()) return;
+    const ctx = this.engine.getContext();
+    const sfxBus = this.engine.getSfxBus();
+    const pink = this.engine.getPinkNoiseBuffer();
+    if (!ctx || !sfxBus || !pink) return;
+
+    const now = ctx.currentTime;
+    const sub = ctx.createOscillator();
+    const sGain = ctx.createGain();
+    sub.type = 'sine';
+    sub.frequency.setValueAtTime(112, now);
+    sub.frequency.exponentialRampToValueAtTime(29, now + 0.38);
+    sGain.gain.setValueAtTime(0.36, now);
+    sGain.gain.exponentialRampToValueAtTime(0.0004, now + 0.44);
+    sub.connect(sGain);
+    sGain.connect(sfxBus);
+    sub.start(now);
+    sub.stop(now + 0.46);
+
+    const iron = ctx.createOscillator();
+    const iGain = ctx.createGain();
+    iron.type = 'triangle';
+    iron.frequency.setValueAtTime(420, now);
+    iron.frequency.exponentialRampToValueAtTime(155, now + 0.28);
+    iGain.gain.setValueAtTime(0.14, now);
+    iGain.gain.exponentialRampToValueAtTime(0.0004, now + 0.31);
+    iron.connect(iGain);
+    iGain.connect(sfxBus);
+    iron.start(now);
+    iron.stop(now + 0.33);
+
+    this.playNoiseBurst(ctx, sfxBus, pink, 540, 1.1, 0.34, 0.26);
+  }
+
+  /**
+   * Arcane violet pulse for Void Channeler casts and bursts.
+   */
+  public playChannelerCastSfx(): void {
+    if (!this.engine.isReady()) return;
+    const ctx = this.engine.getContext();
+    const sfxBus = this.engine.getSfxBus();
+    if (!ctx || !sfxBus) return;
+
+    const now = ctx.currentTime;
+    const osc1 = ctx.createOscillator();
+    const osc2 = ctx.createOscillator();
+    const gain = ctx.createGain();
+    osc1.type = 'triangle';
+    osc2.type = 'sine';
+    osc1.frequency.setValueAtTime(340, now);
+    osc1.frequency.exponentialRampToValueAtTime(760, now + 0.14);
+    osc1.frequency.exponentialRampToValueAtTime(260, now + 0.32);
+    osc2.frequency.setValueAtTime(680, now);
+    osc2.frequency.exponentialRampToValueAtTime(1140, now + 0.16);
+    gain.gain.setValueAtTime(0.001, now);
+    gain.gain.linearRampToValueAtTime(0.16, now + 0.025);
+    gain.gain.exponentialRampToValueAtTime(0.0004, now + 0.34);
+    osc1.connect(gain);
+    osc2.connect(gain);
+    gain.connect(sfxBus);
+    osc1.start(now);
+    osc2.start(now);
+    osc1.stop(now + 0.36);
+    osc2.stop(now + 0.36);
+  }
+
+  /**
+   * Crisp harmonic time-slip chime when player evades an enemy hit during Dash i-frames.
+   */
+  public playPerfectDodgeSfx(): void {
+    if (!this.engine.isReady()) return;
+    const ctx = this.engine.getContext();
+    const uiBus = this.engine.getUiBus();
+    if (!ctx || !uiBus) return;
+
+    const now = ctx.currentTime;
+    const notes = [880, 1318.5, 1760];
+    for (let i = 0; i < notes.length; i++) {
+      const t = now + i * 0.032;
+      const osc = ctx.createOscillator();
+      const gain = ctx.createGain();
+      osc.type = 'sine';
+      osc.frequency.setValueAtTime(notes[i], t);
+      gain.gain.setValueAtTime(0.001, t);
+      gain.gain.linearRampToValueAtTime(0.11, t + 0.01);
+      gain.gain.exponentialRampToValueAtTime(0.0003, t + 0.22);
+      osc.connect(gain);
+      gain.connect(uiBus);
+      osc.start(t);
+      osc.stop(t + 0.24);
+    }
+  }
+
+  /**
+   * Ascending glitchy ASCII shatter when an enemy dissolves at 0 HP.
+   */
+  public playEnemyDissolveSfx(): void {
+    if (!this.engine.isReady()) return;
+    const ctx = this.engine.getContext();
+    const sfxBus = this.engine.getSfxBus();
+    const white = this.engine.getWhiteNoiseBuffer();
+    if (!ctx || !sfxBus || !white) return;
+
+    const now = ctx.currentTime;
+    const freqs = [320, 480, 640, 960, 1440];
+    for (let i = 0; i < freqs.length; i++) {
+      const t = now + i * 0.055;
+      const osc = ctx.createOscillator();
+      const gain = ctx.createGain();
+      osc.type = 'square';
+      osc.frequency.setValueAtTime(freqs[i], t);
+      gain.gain.setValueAtTime(0.001, t);
+      gain.gain.linearRampToValueAtTime(0.075, t + 0.01);
+      gain.gain.exponentialRampToValueAtTime(0.0004, t + 0.14);
+      osc.connect(gain);
+      gain.connect(sfxBus);
+      osc.start(t);
+      osc.stop(t + 0.16);
+    }
+    this.playNoiseBurst(ctx, sfxBus, white, 2800, 1.8, 0.36, 0.14);
+  }
+
+  /**
+   * Visceral low thud when the player takes combat damage.
+   */
+  public playPlayerHurtSfx(): void {
+    if (!this.engine.isReady()) return;
+    const ctx = this.engine.getContext();
+    const sfxBus = this.engine.getSfxBus();
+    const pink = this.engine.getPinkNoiseBuffer();
+    if (!ctx || !sfxBus || !pink) return;
+
+    const now = ctx.currentTime;
+    const osc = ctx.createOscillator();
+    const gain = ctx.createGain();
+    osc.type = 'sawtooth';
+    osc.frequency.setValueAtTime(145, now);
+    osc.frequency.exponentialRampToValueAtTime(42, now + 0.22);
+    gain.gain.setValueAtTime(0.24, now);
+    gain.gain.exponentialRampToValueAtTime(0.0004, now + 0.25);
+    osc.connect(gain);
+    gain.connect(sfxBus);
+    osc.start(now);
+    osc.stop(now + 0.27);
+
+    this.playNoiseBurst(ctx, sfxBus, pink, 780, 1.4, 0.16, 0.18);
+  }
+
   public playMatrixGlitch(): void {
     if (!this.engine.isReady()) return;
     const ctx = this.engine.getContext();

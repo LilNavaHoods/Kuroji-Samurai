@@ -74,6 +74,17 @@ export class SurvivalManager {
     this.publishIfChanged(false);
   }
 
+  public applyDamage(amount: number): number {
+    const dealt = this.vitals.takeDamage(amount);
+    this.publishIfChanged(true);
+    return dealt;
+  }
+
+  public rewardPerfectDodge(staminaBonus = 24): void {
+    this.vitals.restoreStamina(staminaBonus);
+    this.publishIfChanged(false);
+  }
+
   public getSnapshot(): Readonly<VitalsSnapshot> {
     return this.vitals.getSnapshot(this.currentSnapshot);
   }

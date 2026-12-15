@@ -58,9 +58,10 @@ test('resolveAsciiWorldPreset merges overrides and clamps out-of-range inputs sa
   assert.equal(custom.primaryColor, ASCII_WORLD_PRESETS.ROCK.primaryColor);
 });
 
-test('resolveSceneIdFromSearch defaults to test scene and routes ?scene=survival cleanly', () => {
+test('resolveSceneIdFromSearch defaults to test scene and routes survival and openworld cleanly', () => {
   assert.equal(resolveSceneIdFromSearch(''), 'test');
   assert.equal(resolveSceneIdFromSearch('?foo=bar'), 'test');
   assert.equal(resolveSceneIdFromSearch('?scene=survival'), 'survival');
   assert.equal(resolveSceneIdFromSearch('?scene=SURVIVAL'), 'survival');
+  assert.equal(resolveSceneIdFromSearch('?scene=openworld'), 'openworld');
 });

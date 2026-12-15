@@ -33,6 +33,10 @@ export class AsciiMaterialFactory {
     this.lightRegistry = lightRegistry;
   }
 
+  public getLightRegistry(): SceneLightRegistry {
+    return this.lightRegistry;
+  }
+
   /**
    * Returns a shared cached material for the preset when no overrides are given,
    * or creates a tracked specialized material when overrides are provided.

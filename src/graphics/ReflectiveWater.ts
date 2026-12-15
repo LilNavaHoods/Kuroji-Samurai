@@ -1,5 +1,11 @@
 import * as THREE from 'three';
 import { Reflector } from 'three/addons/objects/Reflector.js';
+import { GlyphAtlasGenerator } from './GlyphAtlasGenerator';
+import {
+  SURFACE_WATER_RAMP,
+  WaterRippleSlot,
+  pushWaterRipple,
+} from './asciiMath';
 
 export interface ReflectiveWaterOptions {
   radius?: number;
@@ -7,16 +13,31 @@ export interface ReflectiveWaterOptions {
   fogColor?: number;
   fogDensity?: number;
   isSoftwareGl?: boolean;
+  waterAtlas?: GlyphAtlasGenerator;
+  maxAnisotropy?: number;
 }
 
 const DARK_WATER_REFLECTOR_SHADER = {
   uniforms: {
-    color: { value: new THREE.Color(0x040b12) },
+    color: { value: new THREE.Color(0x000000) },
     tDiffuse: { value: null as THREE.Texture | null },
     textureMatrix: { value: new THREE.Matrix4() },
+    uPondCenter: { value: new THREE.Vector3(5.4, 0.025, 4.9) },
     uTime: { value: 0 },
     uFogColor: { value: new THREE.Color(0x060e18) },
     uFogDensity: { value: 0.022 },
+    uWaterAtlas: { value: null as THREE.Texture | null },
+    uWaterGlyphCount: { value: SURFACE_WATER_RAMP.length },
+    uRipples: {
+      value: Array.from({ length: 8 }, () => new THREE.Vector4(0, 0, -100, 0)),
+    },
+    uReflectors: {
+      value: Array.from({ length: 4 }, () => new THREE.Vector4(0, 0, 0, 0)),
+    },
+    uPlayerPos: { value: new THREE.Vector3(0, -100, 0) },
+    uPlayerFacing: { value: new THREE.Vector2(0, 1) },
+    uPlayerSpeed: { value: 0 },
+    uPlayerGlow: { value: 0 },
   },
   vertexShader: /* glsl */ `
     uniform mat4 textureMatrix;
@@ -39,9 +60,19 @@ const DARK_WATER_REFLECTOR_SHADER = {
 
     uniform vec3 color;
     uniform sampler2D tDiffuse;
+    uniform mat4 textureMatrix;
+    uniform vec3 uPondCenter;
     uniform float uTime;
     uniform vec3 uFogColor;
     uniform float uFogDensity;
+    uniform sampler2D uWaterAtlas;
+    uniform float uWaterGlyphCount;
+    uniform vec4 uRipples[8];     // x, z, startTime, strength
+    uniform vec4 uReflectors[4];  // x, z, radius, yaw
+    uniform vec3 uPlayerPos;
+    uniform vec2 uPlayerFacing;
+    uniform float uPlayerSpeed;
+    uniform float uPlayerGlow;
 
     varying vec4 vUvReflect;
     varying vec2 vLocalUv;
@@ -71,9 +102,7 @@ const DARK_WATER_REFLECTOR_SHADER = {
       );
     }
 
-    // Evaluates one tiled layer of expanding concentric raindrop rings, returning
-    // (dx, dy, ringSpecularStrength)
-    vec3 evalRainRingLayer(vec2 worldXZ, float scale, float speed, float seedOffset) {
+    float evalRainRingCell(vec2 worldXZ, float scale, float speed, float seedOffset) {
       vec2 gv = worldXZ * scale;
       vec2 cell = floor(gv);
       vec2 local = fract(gv);
@@ -81,102 +110,246 @@ const DARK_WATER_REFLECTOR_SHADER = {
       vec2 rnd = hash22(cell + seedOffset);
       float life = fract(uTime * speed + rnd.x * 7.31 + rnd.y * 3.17);
       vec2 dropCenter = vec2(0.24, 0.24) + rnd * 0.52;
-      vec2 delta = local - dropCenter;
-      float d = length(delta);
+      float d = length(local - dropCenter);
 
       float ringRadius = life * 0.44;
-      float ringWidth = 0.018 + life * 0.012;
+      float ringWidth = 0.024 + life * 0.012;
       float ringDist = d - ringRadius;
 
-      // Crisp delicate expanding crest + fine secondary concentric echo
       float wave1 = exp(-(ringDist * ringDist) / (ringWidth * ringWidth));
-      float ringDist2 = d - max(0.0, ringRadius - 0.075);
-      float wave2 = exp(-(ringDist2 * ringDist2) / (ringWidth * ringWidth * 0.55)) * 0.36 * smoothstep(0.2, 0.45, life);
+      float ringDist2 = d - max(0.0, ringRadius - 0.085);
+      float wave2 = exp(-(ringDist2 * ringDist2) / (ringWidth * ringWidth * 0.6)) * 0.42 * smoothstep(0.18, 0.44, life);
 
-      // Only spawn active ripples on ~55% of cells at a time so water stays serene and readable
-      float activeMask = step(0.42, hash21(cell + seedOffset * 1.9));
+      float activeMask = step(0.52, hash21(cell + seedOffset * 1.9));
       float fade = smoothstep(0.0, 0.06, life) * pow(1.0 - life, 1.85) * activeMask;
-      float strength = (wave1 + wave2) * fade;
-      vec2 dir = delta / max(d, 0.001);
-      float slope = -sin(clamp(ringDist / max(ringWidth, 0.001), -1.5, 1.5) * 2.1) * strength;
+      return (wave1 + wave2) * fade;
+    }
 
-      return vec3(dir * slope, strength);
+    float sampleWaterGlyph(float glyphIdx, vec2 localUv) {
+      vec2 safeUv = mix(vec2(0.06), vec2(0.94), localUv);
+      float clampedIdx = floor(clamp(glyphIdx, 0.0, max(uWaterGlyphCount - 1.0, 0.0)));
+      float u = (clampedIdx + safeUv.x) / max(uWaterGlyphCount, 1.0);
+      float raw = texture2D(uWaterAtlas, vec2(u, safeUv.y)).r;
+      return smoothstep(0.32, 0.56, raw);
     }
 
     void main() {
-      // 1. Organic noisy shoreline alpha fade blending water gently into damp mossy soil
+      // 1. Organic shoreline boundary fade
       vec2 centered = (vLocalUv - 0.5) * 2.0;
       float radial = length(centered);
       float shoreNoise =
         vnoise(vWorldPos.xz * 0.85) * 0.16 +
         vnoise(vWorldPos.xz * 2.1 + 4.3) * 0.07;
       float noisyEdge = radial + (shoreNoise - 0.11);
-      float shoreMask = 1.0 - smoothstep(0.64, 0.98, noisyEdge);
+      float shoreMask = 1.0 - smoothstep(0.68, 0.98, noisyEdge);
       if (shoreMask < 0.01) discard;
 
-      // Calm near the shore, gently deeper organic swells toward the center of the pond
-      float centerWeight = smoothstep(0.95, 0.25, noisyEdge);
+      // 2. Strict Monospace Character Grid Quantization over Pure #000000 Black Mirror
+      // SURFACE_WATER_RAMP = ' :-=+oaeX#HG' (indices: 1 ':', 2 '-', 3 '=', 4 '+', 5 'o', 6 'a', 7 'e', 8 'X', 9 '#', 10 'H', 11 'G')
+      vec2 cellScale = vec2(8.0, 5.2);
+      vec2 charGrid = vWorldPos.xz * cellScale;
+      vec2 cellId = floor(charGrid);
+      vec2 cellUv = fract(charGrid);
+      vec2 cellWorldXZ = (cellId + 0.5) / cellScale;
 
-      // 2. Smooth low-frequency organic surface waves (no jagged high-frequency zig-zag)
-      float w1 = vnoise(vWorldPos.xz * 0.95 + vec2(uTime * 0.22, uTime * 0.16));
-      float w2 = vnoise(vWorldPos.xz * 1.85 - vec2(uTime * 0.18, -uTime * 0.24));
-      vec2 organicSlope = vec2(w1 - 0.5, w2 - 0.5) * (0.003 + 0.007 * centerWeight);
+      // Low-frequency horizontal water row oscillation (calm nocturnal current)
+      float rowOsc = sin(cellId.y * 1.15 - uTime * 2.05 + vnoise(cellId * 0.24) * 3.14159) * 0.068;
+      float swell = vnoise(cellWorldXZ * 0.92 + vec2(uTime * 0.22, uTime * 0.15));
+      vec2 sampleXZ = cellWorldXZ + vec2(rowOsc + (swell - 0.5) * 0.04, (swell - 0.5) * 0.025);
 
-      // 3. Multi-layer procedural concentric raindrop rings
-      vec3 rainA = evalRainRingLayer(vWorldPos.xz, 0.58, 0.48, 1.7);
-      vec3 rainB = evalRainRingLayer(vWorldPos.xz + vec2(3.7, -2.1), 0.88, 0.58, 19.3);
-      vec3 rainC = evalRainRingLayer(vWorldPos.xz + vec2(-5.2, 4.4), 1.18, 0.66, 41.9);
+      // Quantized projective planar reflection sample strictly at cell center (zero pixel-level blur)
+      vec3 localCell = vec3(sampleXZ.x - uPondCenter.x, uPondCenter.z - sampleXZ.y, 0.0);
+      vec4 cellProjUv = textureMatrix * vec4(localCell, 1.0);
+      vec3 reflected = cellProjUv.w > 0.0001 ? texture2DProj(tDiffuse, cellProjUv).rgb : vec3(0.0);
 
-      vec2 rainSlope = (rainA.xy + rainB.xy * 0.75 + rainC.xy * 0.55) * (0.004 + 0.0045 * centerWeight);
-      float ringHighlight = clamp((rainA.z + rainB.z * 0.75 + rainC.z * 0.55) * (0.4 + 0.6 * shoreMask), 0.0, 1.0);
+      float reflLum = dot(reflected, vec3(0.24, 0.68, 0.16));
+      float warmRefl = clamp((reflected.r - reflected.b) * 1.45 + reflected.r * 0.4, 0.0, 1.0);
 
-      // Sample planar reflection with smooth organic + raindrop refraction
-      vec4 projUv = vUvReflect;
-      projUv.x += (organicSlope.x + rainSlope.x) * projUv.w;
-      projUv.y += (organicSlope.y + rainSlope.y) * projUv.w;
-      vec3 reflected = texture2DProj(tDiffuse, projUv).rgb;
+      // 3. Inverted Vertical Character Reflection Directly Below Protagonist (horizontal monospace rows: H G X a e o + = - :)
+      float actorEnergy = 0.0;
+      float actorGlyphBias = 0.0;
+      vec3 actorTint = vec3(0.88, 0.94, 1.0);
 
-      // Fresnel grazing reflection over deep nocturnal petrol-blue ink water
-      vec3 V = normalize(cameraPosition - vWorldPos);
-      float fresnel = pow(1.0 - max(V.y, 0.0), 2.1);
-      float reflStrength = mix(0.44, 0.84, fresnel) * (0.58 + 0.42 * shoreMask);
+      // Primary high-detail inverted player reflection projected under feet
+      if (uPlayerPos.y > -50.0) {
+        float footClearance = max(0.0, uPlayerPos.y - uPondCenter.y);
+        float heightFade = 1.0 - smoothstep(0.45, 2.2, footClearance);
+        if (heightFade > 0.01) {
+          vec2 camDir = normalize(cameraPosition.xz - uPlayerPos.xz + vec2(0.0001, 0.0));
+          vec2 sideDir = vec2(-camDir.y, camDir.x);
+          vec2 delta = cellWorldXZ - uPlayerPos.xz;
+          float along = dot(delta, camDir) - footClearance * 0.45;
+          if (along >= -0.08 && along <= 2.45) {
+            float bodyT = clamp(along / 2.30, 0.0, 1.0);
+            float waveFreq = 3.6 + min(uPlayerSpeed, 9.0) * 0.34;
+            float shimmer = sin(cellId.y * 1.48 - uTime * waveFreq + bodyT * 4.5) * (0.055 + 0.075 * bodyT);
+            float side = dot(delta, sideDir) + shimmer;
 
-      float swellMod = 0.94 + 0.10 * (w1 + w2) * 0.5;
-      vec3 waterCol = mix(color, reflected * swellMod * 1.18, reflStrength);
+            // Layered inverted silhouette: flared bell coat hem -> narrow golden obi -> torso -> neck -> wide gat hat brim
+            float coatW = mix(0.46, 0.28, smoothstep(0.0, 0.48, bodyT)) * (1.0 - smoothstep(0.68, 0.80, bodyT));
+            float torsoW = smoothstep(0.40, 0.56, bodyT) * (1.0 - smoothstep(0.72, 0.80, bodyT)) * 0.31;
+            float neckW = exp(-pow((bodyT - 0.79) / 0.045, 2.0)) * 0.14;
+            float hatW = exp(-pow((bodyT - 0.89) / 0.058, 2.0)) * 0.58;
+            float silHalfW = max(max(coatW, torsoW), max(neckW, hatW));
 
-      // Delicate raindrop rings catch golden lantern reflections, crimson/magenta glint, and moonlight
-      float warmRefl = clamp(reflected.r * 1.48 + reflected.g * 0.78, 0.0, 1.0);
-      float magRefl = clamp((reflected.r + reflected.b) * 1.1 - reflected.g * 0.55, 0.0, 1.0);
-      vec3 ringGold = vec3(1.0, 0.82, 0.44);
-      vec3 ringMagenta = vec3(1.0, 0.34, 0.64);
-      vec3 ringMoon = vec3(0.56, 0.82, 1.0);
+            // Subtle central leg/coat slit near feet while walking/running
+            float slitMask = (1.0 - smoothstep(0.0, 0.24, bodyT)) * (1.0 - smoothstep(0.02, 0.085, abs(side))) * min(1.0, uPlayerSpeed * 0.25);
+            float coreProfile = (1.0 - smoothstep(silHalfW * 0.52, silHalfW * 1.04, abs(side))) * (1.0 - slitMask * 0.55);
+            float endFade = smoothstep(-0.08, 0.12, along) * (1.0 - smoothstep(1.92, 2.45, along));
 
-      vec3 ringTint = mix(ringMoon, ringGold, clamp(0.28 + warmRefl * 0.72, 0.0, 1.0));
-      ringTint = mix(ringTint, ringMagenta, clamp(magRefl * 0.75, 0.0, 0.65));
-      float glintBoost = 0.20 + 0.30 * warmRefl + 0.24 * magRefl + 0.16 * fresnel;
-      waterCol += ringTint * ringHighlight * glintBoost;
+            // Crisp horizontal row scanline rhythm so reflection clearly reads as stacked character lines
+            float rowBand = 0.72 + 0.28 * sin(cellId.y * 2.15 - uTime * 2.8);
+            float centerWeight = 0.62 + 0.38 * (1.0 - abs(side) / max(silHalfW, 0.02));
+            float energy = coreProfile * endFade * heightFade * centerWeight * rowBand;
 
-      // Allow brightest warm reflected lantern glints to lightly reach post-ASCII bloom threshold
-      waterCol = min(waterCol, vec3(1.16));
+            if (energy > actorEnergy) {
+              actorEnergy = energy;
+              actorGlyphBias = centerWeight;
+              float obiBand = exp(-pow((bodyT - 0.46) / 0.055, 2.0));
+              float hatRimBand = exp(-pow((bodyT - 0.89) / 0.042, 2.0)) * smoothstep(0.28, 0.56, abs(side));
+              float bladeSide = smoothstep(0.14, 0.44, side) * smoothstep(0.24, 0.78, bodyT) * uPlayerGlow;
+              float goldAcc = clamp(obiBand * 0.82 + hatRimBand * 0.90 + bladeSide * 0.75, 0.0, 0.92);
+              vec3 coatCol = mix(vec3(0.76, 0.86, 0.96), vec3(0.95, 0.98, 1.0), centerWeight);
+              vec3 warmCol = mix(vec3(1.0, 0.82, 0.42), vec3(1.0, 0.62, 0.22), bladeSide);
+              actorTint = mix(coatCol, warmCol, goldAcc);
+            }
+          }
+        }
+      }
+
+      // Secondary reflectors (NPCs / shrines)
+      for (int i = 0; i < 4; i++) {
+        vec4 rf = uReflectors[i];
+        if (rf.z > 0.01) {
+          vec2 camDir = normalize(cameraPosition.xz - rf.xy + vec2(0.0001, 0.0));
+          vec2 sideDir = vec2(-camDir.y, camDir.x);
+          vec2 delta = cellWorldXZ - rf.xy;
+          float along = dot(delta, camDir);
+          if (along >= -0.15 && along <= 2.35) {
+            float bodyT = clamp(along / 2.25, 0.0, 1.0);
+            float shimmer = sin(cellId.y * 1.35 - uTime * 3.8 + float(i) * 1.9) * 0.10 * (0.35 + bodyT * 0.65);
+            float side = dot(delta, sideDir) + shimmer;
+            float coatHalfW = mix(0.45, 0.25, smoothstep(0.0, 0.65, bodyT));
+            float hatHalfW = exp(-pow((bodyT - 0.88) / 0.08, 2.0)) * 0.54;
+            float silHalfW = max(coatHalfW, hatHalfW) * rf.z;
+            float inside = 1.0 - smoothstep(silHalfW * 0.64, silHalfW * 1.04, abs(side));
+            float taperFade = smoothstep(-0.1, 0.18, along) * (1.0 - smoothstep(1.65, 2.35, along));
+            float energy = inside * taperFade * (0.64 + 0.36 * (1.0 - abs(side) / max(silHalfW, 0.01)));
+            if (energy > actorEnergy) {
+              actorEnergy = energy;
+              actorGlyphBias = 0.72;
+              float goldBand = exp(-pow((bodyT - 0.42) / 0.09, 2.0)) + exp(-pow((bodyT - 0.86) / 0.06, 2.0));
+              actorTint = mix(vec3(0.84, 0.92, 1.0), vec3(1.0, 0.86, 0.52), clamp(goldBand * 0.72, 0.0, 0.82));
+            }
+          }
+        }
+      }
+
+      // 4. Concentric Step/Land/Slash ASCII Ripples (uRipples[8], bold 3-ring wave crowns over pure black)
+      float footRippleEnergy = 0.0;
+      for (int i = 0; i < 8; i++) {
+        vec4 rp = uRipples[i];
+        if (rp.w > 0.01) {
+          float age = uTime - rp.z;
+          if (age >= 0.0 && age < 1.65) {
+            float d = length(cellWorldXZ - rp.xy);
+            float waveR = 0.28 + age * 2.55;
+            float ringA = exp(-pow((d - waveR) / 0.115, 2.0));
+            float ringB = exp(-pow((d - max(0.10, waveR - 0.52)) / 0.105, 2.0)) * 0.72 * smoothstep(0.14, 0.32, age);
+            float ringC = exp(-pow((d - max(0.08, waveR - 0.98)) / 0.095, 2.0)) * 0.48 * smoothstep(0.32, 0.54, age);
+            float fade = smoothstep(0.0, 0.035, age) * pow(max(1.0 - age / 1.65, 0.0), 1.18) * rp.w;
+            footRippleEnergy += (ringA + ringB + ringC) * fade;
+          }
+        }
+      }
+
+      float rA = evalRainRingCell(cellWorldXZ, 0.55, 0.46, 1.7);
+      float rB = evalRainRingCell(cellWorldXZ + vec2(3.7, -2.1), 0.82, 0.56, 19.3);
+      float rainRipple = clamp((rA + rB * 0.7) * (0.4 + 0.6 * shoreMask), 0.0, 1.0);
+
+      // 5. Quantize EVERYTHING onto Pure Black Mirror (#000000) + Crisp Monospace Glyphs
+      vec3 waterCol = color;
+
+      // Reflection character pass (maps reflected pagoda windows, lanterns & inverted hero into horizontal ASCII rows)
+      float reflStrength = clamp(reflLum * 1.38, 0.0, 1.0);
+      float totalActorOrRefl = max(reflStrength, actorEnergy);
+
+      if (totalActorOrRefl > 0.06) {
+        float rowWave = 0.5 + 0.5 * sin(cellId.y * 0.9 - uTime * 2.4 + hash21(cellId) * 1.8);
+        float isActor = step(reflStrength, actorEnergy);
+        // Actor inverted reflection favors legible high-density horizontal glyphs ('=', '+', 'o', 'a', 'e', 'X', 'H', 'G')
+        float glyphT = clamp(
+          mix(totalActorOrRefl * (0.84 + 0.16 * rowWave), 0.24 + actorEnergy * (0.64 + 0.16 * actorGlyphBias), isActor),
+          0.0,
+          0.99
+        );
+        float reflIdx = 1.0 + floor(glyphT * 10.99);
+        float reflMask = sampleWaterGlyph(reflIdx, cellUv);
+
+        vec3 envReflCol = mix(
+          vec3(0.56, 0.72, 0.88),
+          max(reflected * 1.42, vec3(0.96, 0.74, 0.38)),
+          clamp(warmRefl * 0.8 + smoothstep(0.28, 0.78, reflLum) * 0.5, 0.0, 1.0)
+        );
+        vec3 glyphInk = mix(envReflCol, actorTint, isActor);
+        float inkVis = clamp(0.36 + totalActorOrRefl * 0.68, 0.0, 1.0);
+        waterCol = mix(waterCol, glyphInk * inkVis, reflMask);
+      }
+
+      // Concentric ripple crown pass (bold monochrome silver-white ':', '-', '=', '#', 'H' rings)
+      float combinedRipples = clamp(footRippleEnergy * 1.45 + rainRipple * 0.22, 0.0, 1.0);
+      if (combinedRipples > 0.08) {
+        float ripStep = floor(clamp(combinedRipples, 0.0, 0.99) * 5.0);
+        float ripIdx = ripStep < 0.5 ? 1.0 : ripStep < 1.5 ? 2.0 : ripStep < 2.5 ? 3.0 : ripStep < 3.5 ? 9.0 : 10.0;
+        float ripMask = sampleWaterGlyph(ripIdx, cellUv);
+        vec3 rippleInk = mix(vec3(0.86, 0.92, 0.98), vec3(1.0, 0.96, 0.88), warmRefl * 0.28);
+        waterCol = mix(waterCol, rippleInk * (0.48 + combinedRipples * 0.62), ripMask);
+      }
+
+      // Quantized glyph-only shoreline fringe (':', '-')
+      float shoreCellEdge = length((cellWorldXZ - uPondCenter.xz) / 4.6);
+      float shoreBand = smoothstep(0.82, 0.91, noisyEdge) * (1.0 - smoothstep(0.91, 0.97, noisyEdge));
+      float foamOsc = 0.5 + 0.5 * sin(shoreCellEdge * 22.0 - uTime * 2.0 + swell * 3.5);
+      float foamMask = shoreBand * smoothstep(0.55, 0.92, foamOsc);
+      if (foamMask > 0.1) {
+        float shoreGlyph = sampleWaterGlyph(foamMask > 0.58 ? 2.0 : 1.0, cellUv);
+        waterCol = mix(waterCol, vec3(0.24, 0.38, 0.46), shoreMask * foamMask * shoreGlyph * 0.42);
+      }
+
+      waterCol = min(waterCol, vec3(1.10));
 
       float fogFactor = 1.0 - exp(-uFogDensity * uFogDensity * vViewDist * vViewDist);
       vec3 finalCol = mix(waterCol, uFogColor, clamp(fogFactor, 0.0, 1.0));
 
-      gl_FragColor = vec4(finalCol, shoreMask * 0.95);
+      gl_FragColor = vec4(finalCol, shoreMask * 0.98);
     }
   `,
 };
 
 /**
- * Layer 4b: Nocturnal Reflective Pond with smooth shore-calm organic waves,
- * procedural noisy shoreline fade, and multi-layer concentric raindrop rings catching
- * warm golden/magenta reflection glints.
+ * Layer 4b: 100% Character-Quantized Nocturnal Black Mirror Pond (`#020305`) with oscillating
+ * horizontal reflection rows, inverted actor glyphs (`uReflectors[4]`), and sharp 1.4s concentric
+ * ASCII ripple crowns (`uRipples[8]`).
  */
 export class ReflectiveWater {
   public readonly mesh: Reflector;
 
   private readonly geometry: THREE.CircleGeometry;
   private readonly material: THREE.ShaderMaterial;
+  private readonly waterAtlas: GlyphAtlasGenerator;
+  private readonly ownsAtlas: boolean;
+
+  private readonly rippleSlots: WaterRippleSlot[] = Array.from({ length: 8 }, () => ({
+    x: 0,
+    z: 0,
+    startTime: -100,
+    strength: 0,
+  }));
+  private readonly rippleUniformVecs: THREE.Vector4[];
+  private readonly reflectorUniformVecs: THREE.Vector4[];
+  private readonly hiddenForReflection: THREE.Object3D[] = [];
+  private nextRippleIdx = 0;
+  private lastRippleTime = -10;
   private disposed = false;
 
   constructor(options: ReflectiveWaterOptions = {}) {
@@ -184,9 +357,20 @@ export class ReflectiveWater {
     const isSoftwareGl = options.isSoftwareGl ?? false;
     const texSize = isSoftwareGl ? 256 : 512;
 
+    this.ownsAtlas = !options.waterAtlas;
+    this.waterAtlas =
+      options.waterAtlas ??
+      GlyphAtlasGenerator.createSurfaceStripAtlas(
+        SURFACE_WATER_RAMP,
+        options.maxAnisotropy ?? 4,
+        680,
+        0.28,
+        false
+      );
+
     this.geometry = new THREE.CircleGeometry(radius, 44);
     this.mesh = new Reflector(this.geometry, {
-      color: 0x040b12,
+      color: 0x000000,
       textureWidth: texSize,
       textureHeight: texSize,
       clipBias: 0.004,
@@ -204,8 +388,33 @@ export class ReflectiveWater {
     this.material.transparent = true;
     this.material.depthWrite = false;
     this.material.toneMapped = false;
-    // Allow AsciiPostProcess normal pass to skip recursive Reflector rendering
+    (this.material.uniforms.uPondCenter.value as THREE.Vector3).copy(this.mesh.position);
+    // Use non-mipmapped NearestFilter screenTexture for crisp typographic water strokes
+    this.material.uniforms.uWaterAtlas.value = this.waterAtlas.screenTexture;
+    this.material.uniforms.uWaterGlyphCount.value = this.waterAtlas.glyphCount;
+    this.rippleUniformVecs = this.material.uniforms.uRipples.value as THREE.Vector4[];
+    this.reflectorUniformVecs = this.material.uniforms.uReflectors.value as THREE.Vector4[];
+
     this.mesh.userData.isReflector = true;
+
+    const baseOnBeforeRender = this.mesh.onBeforeRender;
+    this.mesh.onBeforeRender = (renderer, scene, camera, geometry, material, group) => {
+      this.hiddenForReflection.length = 0;
+      scene.traverse((obj) => {
+        if (obj.visible && obj.userData.skipWaterReflection === true) {
+          obj.visible = false;
+          this.hiddenForReflection.push(obj);
+        }
+      });
+      try {
+        baseOnBeforeRender.call(this.mesh, renderer, scene, camera, geometry, material, group);
+      } finally {
+        for (let i = 0; i < this.hiddenForReflection.length; i++) {
+          this.hiddenForReflection[i].visible = true;
+        }
+        this.hiddenForReflection.length = 0;
+      }
+    };
 
     if (typeof options.fogColor === 'number') {
       (this.material.uniforms.uFogColor.value as THREE.Color).setHex(options.fogColor);
@@ -213,6 +422,44 @@ export class ReflectiveWater {
     if (typeof options.fogDensity === 'number') {
       this.material.uniforms.uFogDensity.value = options.fogDensity;
     }
+  }
+
+  public triggerRipple(x: number, z: number, elapsedTime: number, strength = 1.0, minInterval = 0.14): void {
+    if (this.disposed) return;
+    if (elapsedTime - this.lastRippleTime < minInterval) return;
+    this.lastRippleTime = elapsedTime;
+    this.nextRippleIdx = pushWaterRipple(
+      this.rippleSlots,
+      this.nextRippleIdx,
+      x,
+      z,
+      elapsedTime,
+      strength
+    );
+    for (let i = 0; i < this.rippleSlots.length; i++) {
+      const s = this.rippleSlots[i];
+      this.rippleUniformVecs[i].set(s.x, s.z, s.startTime, s.strength);
+    }
+  }
+
+  public setReflector(index: number, x: number, z: number, radius: number, yaw = 0): void {
+    if (this.disposed || index < 0 || index >= this.reflectorUniformVecs.length) return;
+    this.reflectorUniformVecs[index].set(x, z, radius, yaw);
+  }
+
+  public setPlayerState(
+    x: number,
+    y: number,
+    z: number,
+    yaw: number,
+    speed: number,
+    glow = 0
+  ): void {
+    if (this.disposed) return;
+    (this.material.uniforms.uPlayerPos.value as THREE.Vector3).set(x, y, z);
+    (this.material.uniforms.uPlayerFacing.value as THREE.Vector2).set(Math.sin(yaw), Math.cos(yaw));
+    this.material.uniforms.uPlayerSpeed.value = speed;
+    this.material.uniforms.uPlayerGlow.value = glow;
   }
 
   public setFog(color: THREE.Color | number, density: number): void {
@@ -229,6 +476,7 @@ export class ReflectiveWater {
   public update(_dt: number, elapsedTime: number): void {
     if (this.disposed) return;
     this.material.uniforms.uTime.value = elapsedTime;
+    (this.material.uniforms.uPondCenter.value as THREE.Vector3).copy(this.mesh.position);
   }
 
   public dispose(): void {
@@ -237,5 +485,8 @@ export class ReflectiveWater {
     this.mesh.dispose();
     this.geometry.dispose();
     this.material.dispose();
+    if (this.ownsAtlas) {
+      this.waterAtlas.dispose();
+    }
   }
 }

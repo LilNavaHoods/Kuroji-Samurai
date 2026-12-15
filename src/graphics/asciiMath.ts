@@ -66,19 +66,19 @@ export const DEFAULT_ASCII_CALIBRATION: AsciiCalibrationConfig = {
   cellHeight: 4.8,
   renderScale: 1.0,
   charset: 'precision',
-  glyphSharpness: 0.72,
+  glyphSharpness: 0.84,
   brightness: 0.0,
-  contrast: 1.14,
-  gamma: 0.98,
+  contrast: 1.18,
+  gamma: 0.96,
   highlightSoftClip: 0.68,
   scanlineIntensity: 0.04,
   grainIntensity: 0.012,
   vignetteIntensity: 0.24,
   emissiveBoost: 1.42,
-  edgeStrength: 0.54,
-  edgeThreshold: 0.76,
+  edgeStrength: 0.58,
+  edgeThreshold: 0.74,
   colorMode: 'true-color',
-  saturation: 1.06,
+  saturation: 1.08,
 };
 
 export interface GridDimensions {
@@ -291,4 +291,400 @@ export function computePointLightAttenuation(
   const normDist = Math.min(1, Math.max(0, distance / maxDistance));
   const smoothFalloff = Math.pow(1 - normDist * normDist, 2);
   return smoothFalloff / (1 + Math.pow(distance, Math.max(decay, 1)) * 0.14);
+}
+
+/**
+ * Specialized 3D Surface-Space ASCII glyph ramps tuned for high-density mesh projection:
+ * - Hero/NPC garments: crisp bright uppercase & structural folds (`@ # H A m n = + - : .`)
+ * - Stone & Architecture: subtle lowercase charcoal surface detail (`c o u n s w a e 8 0`)
+ * - Reactive Ripple Water: concentric glyph crests & vertical reflections (`# H X = - : o G a`)
+ * - Typographic Dash Clones & Rings: bold kinetic symbols (`Z S M N`)
+ * - ASCII Flame Particles: crisp ember & fire glyphs (`* # ^ + o`)
+ */
+export const SURFACE_HERO_RAMP = ' .:-=+mnuAH#@';
+export const SURFACE_STONE_RAMP = ' .,:;icounswaem0';
+export const SURFACE_BARK_RAMP = ' .,:;!|#';
+export const SURFACE_WATER_RAMP = ' :-=+oaeX#HG';
+export const SURFACE_DASH_RAMP = ' ZSMN';
+export const SURFACE_FLAME_RAMP = ' .~+*^#';
+
+export interface WaterRippleSlot {
+  x: number;
+  z: number;
+  startTime: number;
+  strength: number;
+}
+
+/**
+ * Computes player facing yaw (rotation.y where local +Z points along (sin(yaw), 0, cos(yaw)))
+ * from a world origin toward a cursor-aim target point on the XZ plane.
+ */
+export function computeAimYawFromPoints(
+  originX: number,
+  originZ: number,
+  targetX: number,
+  targetZ: number
+): number | null {
+  const dx = targetX - originX;
+  const dz = targetZ - originZ;
+  if (dx * dx + dz * dz < 1e-6) return null;
+  return Math.atan2(dx, dz);
+}
+
+/**
+ * Pushes a water ripple event into a fixed-size ring buffer without allocations.
+ */
+export function pushWaterRipple(
+  ring: WaterRippleSlot[],
+  nextIndex: number,
+  x: number,
+  z: number,
+  elapsedTime: number,
+  strength = 1.0
+): number {
+  if (ring.length === 0) return 0;
+  const safeIdx = ((nextIndex % ring.length) + ring.length) % ring.length;
+  const slot = ring[safeIdx];
+  slot.x = x;
+  slot.z = z;
+  slot.startTime = elapsedTime;
+  slot.strength = Math.max(0.05, Math.min(2.0, strength));
+  return (safeIdx + 1) % ring.length;
+}
+
+/**
+ * Pure reference evaluator matching the concentric ASCII ripple wave in ReflectiveWater / chunk water.
+ */
+export function evaluateWaterRippleAmplitude(
+  sampleX: number,
+  sampleZ: number,
+  elapsedTime: number,
+  ripples: readonly WaterRippleSlot[],
+  maxAge = 1.4
+): number {
+  let energy = 0;
+  for (let i = 0; i < ripples.length; i++) {
+    const r = ripples[i];
+    if (r.strength <= 0.001) continue;
+    const age = elapsedTime - r.startTime;
+    if (age < 0 || age >= maxAge) continue;
+    const radius = age * 2.75 + 0.14;
+    const dist = Math.hypot(sampleX - r.x, sampleZ - r.z);
+    const band = Math.exp(-Math.pow((dist - radius) * 3.1, 2));
+    const wave = 0.5 + 0.5 * Math.cos((dist - radius) * 14.0);
+    const fade = Math.pow(1 - age / maxAge, 1.35) * r.strength;
+    energy += band * (0.55 + 0.45 * wave) * fade;
+  }
+  return Math.min(1.5, energy);
+}
+
+export interface BloomConfig {
+  threshold: number;
+  strength: number;
+  radius: number;
+}
+
+export const DEFAULT_BLOOM_CONFIG: BloomConfig = {
+  threshold: 0.98,
+  strength: 0.34,
+  radius: 0.4,
+};
+
+/**
+ * Pure deterministic toroidal wrap helper: maps a repeating integer grid slot `slotIndex` in `[0, span)`
+ * to the nearest world cell coordinate centered around `centerIndex`.
+ * Guarantees output stays strictly inside `[centerIndex - Math.floor(span / 2), centerIndex + Math.ceil(span / 2))`.
+ */
+export function wrapToroidalCoord(slotIndex: number, centerIndex: number, span: number): number {
+  const safeSpan = Math.max(1, Math.floor(span));
+  const half = Math.floor(safeSpan / 2);
+  const minCell = centerIndex - half;
+  const offset = (((slotIndex - minCell) % safeSpan) + safeSpan) % safeSpan;
+  return minCell + offset;
+}
+
+/** Dedicated Samurai armor & footprint telemetry ASCII ramps (index 0 = space). */
+export const SURFACE_CRIMSON_RAMP = ' .:-=+*168R$%#';
+export const SURFACE_INDIGO_RAMP = ' .:-10*#%=X';
+export const SURFACE_GOLD_RAMP = ' .:=+';
+export const SURFACE_FOOTPRINT_RAMP = ' -+=08$';
+
+export type SamuraiArmorZone = 'crimson' | 'indigo' | 'gold' | 'iron';
+
+/**
+ * Classifies a linear/sRGB albedo sample into one of the 4 Samurai multi-zone ASCII bands:
+ * - `crimson`: lacquered crimson armor plates (`#%$860=+*`)
+ * - `gold`: aged gold crest, rivets, and obi cord (`+:=.`)
+ * - `indigo`: abyssal blue steel odoshi lacing & scabbard (`X=%#01:-`)
+ * - `iron`: graphite kabuto steel, gauntlets, and war boots
+ * Mirrors the GLSL `uAutoZoneFromAlbedo` classifier in `asciiSurface.frag.glsl`.
+ */
+export function classifyArmorZoneFromRgb(r: number, g: number, b: number): SamuraiArmorZone {
+  const cr = Math.max(0, Math.min(1, r));
+  const cg = Math.max(0, Math.min(1, g));
+  const cb = Math.max(0, Math.min(1, b));
+
+  // Aged Gold: warm yellow-amber high R+G, low B
+  if (cr > 0.42 && cg > 0.28 && cb < cg * 0.65 && cr - cb > 0.18 && cg > cr * 0.52) {
+    return 'gold';
+  }
+  // Crimson Lacquer: red clearly dominant over green & blue
+  if (cr > cg * 1.32 && cr > cb * 1.32 && cr > 0.20) {
+    return 'crimson';
+  }
+  // Indigo Steel: genuinely blue/cyan dominant over red (cool neutral gray stays iron)
+  if (cb > cr * 1.30 && (cb - cr) > 0.10 && cb > 0.18) {
+    return 'indigo';
+  }
+  return 'iron';
+}
+
+/**
+ * Computes uniform scale factor to normalize an imported GLB character's height
+ * (e.g. Mixamo cm units -> 1.85m hero scale) safely guarding against zero/degenerate boxes.
+ */
+export function computeNormalizedGlbScale(boxHeight: number, targetHeight = 1.85): number {
+  if (!Number.isFinite(boxHeight) || boxHeight <= 1e-4) return 1.0;
+  return Math.max(0.0005, Math.min(500.0, targetHeight / boxHeight));
+}
+
+export type SkinnedAnimationSlot = 'idle' | 'walk' | 'run' | 'jump' | 'dash' | 'attack' | 'cast';
+
+/**
+ * Maps arbitrary Mixamo / Blender AnimationClip names into canonical Kuroji locomotion/combat slots.
+ */
+export function mapClipNameToStateKey(clipName: string): SkinnedAnimationSlot | null {
+  const n = clipName.trim().toLowerCase();
+  if (!n) return null;
+  if (/(dash|dodge|roll|evade|blink|step_fast)/.test(n)) return 'dash';
+  if (/(attack|slash|swing|combo|strike|cut|melee)/.test(n)) return 'attack';
+  if (/(cast|skill|spell|ability|channel|magic|power)/.test(n)) return 'cast';
+  if (/(jump|fall|air|leap|land)/.test(n)) return 'jump';
+  if (/(run|sprint|jog|charge)/.test(n)) return 'run';
+  if (/(walk|stride|move|locomotion)/.test(n)) return 'walk';
+  if (/(idle|stand|breath|wait|guard|ready)/.test(n)) return 'idle';
+  return null;
+}
+
+/**
+ * Dedicated 16-glyph monumental ASCII Spell VFX strip atlas:
+ *  0:' '  1:'-'  2:'='  3:'/'  4:'\'  5:'|'  6:'I'  7:'['
+ *  8:']'  9:'0' 10:'8' 11:'#' 12:'%' 13:'@' 14:'*' 15:'+'
+ */
+export const SURFACE_SPELL_RAMP = ' -=/\\|I[]08#%@*+';
+
+export type SpellKey = 'flameCurtain' | 'spiritPillars' | 'runeNova';
+export type SpellType = 'sword_slash' | 'flame_curtain' | 'spirit_pillars' | 'rune_nova';
+
+export interface SpellDefinition {
+  key: SpellKey;
+  type: SpellType;
+  hotkey: 'Q' | 'E' | 'R';
+  label: string;
+  iconGlyph: string;
+  cooldown: number;
+  radius: number;
+  range: number;
+  damage: number;
+  knockback: number;
+}
+
+export const SPELL_DEFINITIONS: Readonly<Record<SpellKey, SpellDefinition>> = {
+  flameCurtain: {
+    key: 'flameCurtain',
+    type: 'flame_curtain',
+    hotkey: 'Q',
+    label: 'Chamas',
+    iconGlyph: '|#%',
+    cooldown: 3.5,
+    radius: 8.0,
+    range: 8.0,
+    damage: 42,
+    knockback: 6.5,
+  },
+  spiritPillars: {
+    key: 'spiritPillars',
+    type: 'spirit_pillars',
+    hotkey: 'E',
+    label: 'Pilares',
+    iconGlyph: '[|]',
+    cooldown: 4.5,
+    radius: 4.8,
+    range: 10.5,
+    damage: 56,
+    knockback: 5.0,
+  },
+  runeNova: {
+    key: 'runeNova',
+    type: 'rune_nova',
+    hotkey: 'R',
+    label: 'Selo',
+    iconGlyph: '(@)',
+    cooldown: 6.0,
+    radius: 6.8,
+    range: 0.0,
+    damage: 75,
+    knockback: 11.5,
+  },
+};
+
+export interface SpellCooldownState {
+  remaining: number;
+  duration: number;
+  ready: boolean;
+}
+
+export interface SpellCooldownMap {
+  flameCurtain: SpellCooldownState;
+  spiritPillars: SpellCooldownState;
+  runeNova: SpellCooldownState;
+}
+
+export function createInitialSpellCooldowns(): SpellCooldownMap {
+  return {
+    flameCurtain: { remaining: 0, duration: SPELL_DEFINITIONS.flameCurtain.cooldown, ready: true },
+    spiritPillars: { remaining: 0, duration: SPELL_DEFINITIONS.spiritPillars.cooldown, ready: true },
+    runeNova: { remaining: 0, duration: SPELL_DEFINITIONS.runeNova.cooldown, ready: true },
+  };
+}
+
+export function stepSpellCooldowns(state: SpellCooldownMap, dt: number): boolean {
+  const safeDt = Math.max(0, Math.min(dt, 0.1));
+  let changed = false;
+  const keys: SpellKey[] = ['flameCurtain', 'spiritPillars', 'runeNova'];
+  for (let i = 0; i < keys.length; i++) {
+    const slot = state[keys[i]];
+    if (slot.remaining > 0) {
+      slot.remaining = Math.max(0, slot.remaining - safeDt);
+      if (slot.remaining <= 1e-4) {
+        slot.remaining = 0;
+        slot.ready = true;
+      }
+      changed = true;
+    }
+  }
+  return changed;
+}
+
+export function triggerSpellCooldown(state: SpellCooldownMap, key: SpellKey): boolean {
+  const slot = state[key];
+  if (!slot.ready || slot.remaining > 0) return false;
+  slot.remaining = slot.duration;
+  slot.ready = false;
+  return true;
+}
+
+/**
+ * Resolves a spell target coordinate on the XZ plane clamped to `maxRange` from the caster.
+ * Falls back to `defaultForwardDist` along caster `yaw` when cursor coordinates are omitted.
+ */
+export function computeClampedSpellTarget(
+  originX: number,
+  originZ: number,
+  yaw: number,
+  cursorX: number | undefined,
+  cursorZ: number | undefined,
+  maxRange: number,
+  defaultForwardDist = 5.2
+): { x: number; z: number; yaw: number } {
+  const safeMax = Math.max(0, maxRange);
+  if (safeMax <= 1e-4) {
+    return { x: originX, z: originZ, yaw };
+  }
+  if (typeof cursorX === 'number' && typeof cursorZ === 'number' && Number.isFinite(cursorX) && Number.isFinite(cursorZ)) {
+    const dx = cursorX - originX;
+    const dz = cursorZ - originZ;
+    const dist = Math.hypot(dx, dz);
+    if (dist > 0.25) {
+      const clampedDist = Math.min(dist, safeMax);
+      const scale = clampedDist / dist;
+      return {
+        x: originX + dx * scale,
+        z: originZ + dz * scale,
+        yaw: Math.atan2(dx, dz),
+      };
+    }
+  }
+  const dist = Math.min(defaultForwardDist, safeMax);
+  return {
+    x: originX + Math.sin(yaw) * dist,
+    z: originZ + Math.cos(yaw) * dist,
+    yaw,
+  };
+}
+
+/**
+ * Crisp attack/exponential-decay envelope [0..1] for brief chromatic aberration impact pulses.
+ */
+export function computeChromaticPulseEnvelope(elapsed: number, duration = 0.28): number {
+  if (elapsed < 0 || duration <= 0 || elapsed >= duration) return 0;
+  const t = elapsed / duration;
+  const attack = Math.min(1, t / 0.12);
+  const decay = Math.pow(1 - t, 1.85);
+  return Math.max(0, Math.min(1, attack * decay));
+}
+
+export interface FountainSpec {
+  x: number;
+  y: number;
+  z: number;
+  scale?: number;
+}
+
+export interface BrazierSpec {
+  id?: string;
+  x: number;
+  y: number;
+  z: number;
+  scale?: number;
+  /** Whether this brazier registers a flickering PointLight in SceneLightRegistry. */
+  registerLight?: boolean;
+  lightIntensity?: number;
+  lightDistance?: number;
+}
+
+export interface BannerSpec {
+  x: number;
+  y: number;
+  z: number;
+  yaw?: number;
+  scale?: number;
+}
+
+/**
+ * Pure deterministic organic flame flicker factor bounded strictly within [0.80, 1.24].
+ */
+export function computeBrazierFlicker(elapsedTime: number, phaseSeed: number): number {
+  const t = elapsedTime + phaseSeed * 1.73;
+  const wave =
+    Math.sin(t * 7.3) * 0.48 +
+    Math.sin(t * 13.7 + 1.1) * 0.32 +
+    Math.cos(t * 21.1 + phaseSeed * 3.1) * 0.2;
+  return Math.max(0.8, Math.min(1.24, 1.02 + wave * 0.22));
+}
+
+/**
+ * Pure smooth combat spell zoom-out multiplier (+12% default peak distance boost).
+ * Rises quickly at cast onset, holds wide framing through the monumental peak, then eases cleanly back to 1.0.
+ */
+export function computeSpellZoomMultiplier(
+  elapsedSinceCast: number,
+  duration: number,
+  peakBoost = 0.12
+): number {
+  if (duration <= 0 || elapsedSinceCast <= 0 || elapsedSinceCast >= duration) {
+    return 1.0;
+  }
+  const u = elapsedSinceCast / duration;
+  let envelope: number;
+  if (u < 0.18) {
+    const t = u / 0.18;
+    envelope = 1.0 - Math.pow(1.0 - t, 3);
+  } else if (u < 0.58) {
+    envelope = 1.0;
+  } else {
+    const t = (u - 0.58) / 0.42;
+    envelope = 0.5 * (1.0 + Math.cos(t * Math.PI));
+  }
+  return 1.0 + Math.max(0, peakBoost) * Math.max(0, Math.min(1, envelope));
 }

@@ -25,6 +25,8 @@ export interface MovementStepInput {
   canDash?: boolean;
   /** Optional forward combat step-in impulse along player facing (e.g. attack lunge). */
   lungeImpulse?: number;
+  /** Optional cursor-derived world aim yaw in radians for combat lunges & casts. */
+  aimYaw?: number;
   /** Optional horizontal speed scalar while performing committed actions (default 1.0). */
   speedMultiplier?: number;
 }
@@ -46,6 +48,8 @@ export interface MovementStepResult {
   slopeRoll: number;
   dashDirX: number;
   dashDirZ: number;
+  waterDepth: number;
+  isInShallowWater: boolean;
 }
 
 export interface PlayerMovementOptions {
@@ -57,6 +61,14 @@ export interface PlayerMovementOptions {
   maxClimbSlope?: number;
   /** Minimum walkable ground height (blocks walking into deep water). */
   minWalkableHeight?: number;
+  /** Optional world water surface Y level for shallow-water wading speed reduction & deep-water guard. */
+  waterLevel?: number;
+  /** Maximum depth considered shallow water (default 0.75 m). */
+  maxShallowWaterDepth?: number;
+  /** Maximum depth player may wade into before deep-water blocking kicks in (default 1.2 m). */
+  maxWadeableWaterDepth?: number;
+  /** Horizontal speed multiplier while wading in shallow water (default 0.85 -> ~15% slower). */
+  shallowWaterSpeedScale?: number;
 }
 
 function normalizeAngle(rad: number): number {
@@ -95,6 +107,10 @@ export class PlayerMovement {
   private readonly infiniteWorld: boolean;
   private readonly maxClimbSlope: number;
   private readonly minWalkableHeight: number;
+  private readonly waterLevel: number;
+  private readonly maxShallowWaterDepth: number;
+  private readonly maxWadeableWaterDepth: number;
+  private readonly shallowWaterSpeedScale: number;
 
   private coyoteTimer = 0;
   private jumpBufferTimer = 0;
@@ -120,6 +136,8 @@ export class PlayerMovement {
     slopeRoll: 0,
     dashDirX: 0,
     dashDirZ: -1,
+    waterDepth: 0,
+    isInShallowWater: false,
   };
 
   constructor(
@@ -135,7 +153,17 @@ export class PlayerMovement {
     this.obstaclesProvider = options.obstaclesProvider;
     this.infiniteWorld = options.infiniteWorld ?? false;
     this.maxClimbSlope = options.maxClimbSlope ?? Number.POSITIVE_INFINITY;
-    this.minWalkableHeight = options.minWalkableHeight ?? Number.NEGATIVE_INFINITY;
+    this.waterLevel = options.waterLevel ?? Number.NEGATIVE_INFINITY;
+    this.maxShallowWaterDepth = options.maxShallowWaterDepth ?? 0.75;
+    this.maxWadeableWaterDepth = options.maxWadeableWaterDepth ?? 1.2;
+    this.shallowWaterSpeedScale = options.shallowWaterSpeedScale ?? 0.85;
+    if (options.minWalkableHeight !== undefined) {
+      this.minWalkableHeight = options.minWalkableHeight;
+    } else if (Number.isFinite(this.waterLevel)) {
+      this.minWalkableHeight = this.waterLevel - this.maxWadeableWaterDepth;
+    } else {
+      this.minWalkableHeight = Number.NEGATIVE_INFINITY;
+    }
     const groundY = this.terrainSampler(initialPosition.x, initialPosition.z);
     this.position = {
       x: initialPosition.x,
@@ -151,6 +179,16 @@ export class PlayerMovement {
 
   public isDashReady(): boolean {
     return this.dashCooldownTimer <= 0 && this.dashTimer <= 0;
+  }
+
+  public isDashing(): boolean {
+    return this.dashTimer > 0;
+  }
+
+  public setFacingYaw(yaw: number): void {
+    if (Number.isFinite(yaw)) {
+      this.yaw = normalizeAngle(yaw);
+    }
   }
 
   public getDashCooldownRatio(): number {
@@ -235,14 +273,20 @@ export class PlayerMovement {
     const isDashing = this.dashTimer > 0;
     const speedMult = input.speedMultiplier ?? 1.0;
 
-    // 3. Optional attack lunge step-in along player facing (or wish direction if held)
+    // 3. Optional attack lunge step-in along cursor aim or player facing
     if (!isDashing && input.lungeImpulse && input.lungeImpulse > 0) {
-      const lx = hasMoveInput ? wishX : Math.sin(this.yaw);
-      const lz = hasMoveInput ? wishZ : Math.cos(this.yaw);
-      this.velocity.x = lx * input.lungeImpulse;
-      this.velocity.z = lz * input.lungeImpulse;
-      if (hasMoveInput) {
-        this.yaw = Math.atan2(lx, lz);
+      if (typeof input.aimYaw === 'number' && Number.isFinite(input.aimYaw)) {
+        this.yaw = normalizeAngle(input.aimYaw);
+        this.velocity.x = Math.sin(this.yaw) * input.lungeImpulse;
+        this.velocity.z = Math.cos(this.yaw) * input.lungeImpulse;
+      } else {
+        const lx = hasMoveInput ? wishX : Math.sin(this.yaw);
+        const lz = hasMoveInput ? wishZ : Math.cos(this.yaw);
+        this.velocity.x = lx * input.lungeImpulse;
+        this.velocity.z = lz * input.lungeImpulse;
+        if (hasMoveInput) {
+          this.yaw = Math.atan2(lx, lz);
+        }
       }
     }
 
@@ -257,9 +301,31 @@ export class PlayerMovement {
       this.velocity.x = this.dashDirX * curDashSpeed;
       this.velocity.z = this.dashDirZ * curDashSpeed;
     } else {
+      // Shallow water (~15% speed drag in waterDepth <= 0.75m, smoothly deepening toward 1.2m)
+      // while allowing player to walk and sprint freely across rivers and wetlands
+      let waterSpeedFactor = 1.0;
+      if (this.grounded && Number.isFinite(this.waterLevel)) {
+        const curGroundY = this.terrainSampler(this.position.x, this.position.z);
+        const curDepth = this.waterLevel - curGroundY;
+        if (curDepth > 0.03) {
+          if (curDepth <= this.maxShallowWaterDepth) {
+            const t = clamp((curDepth - 0.03) / 0.15, 0, 1);
+            waterSpeedFactor = 1.0 + (this.shallowWaterSpeedScale - 1.0) * t;
+          } else {
+            const extraT = clamp(
+              (curDepth - this.maxShallowWaterDepth) /
+                Math.max(0.1, this.maxWadeableWaterDepth - this.maxShallowWaterDepth),
+              0,
+              1
+            );
+            waterSpeedFactor = this.shallowWaterSpeedScale * (1.0 - 0.15 * extraT);
+          }
+        }
+      }
+
       isSprinting =
         hasMoveInput && input.wantsSprint && input.canSprint && this.grounded && speedMult >= 0.9;
-      const baseSpeed = isSprinting ? cfg.runSpeed : cfg.walkSpeed;
+      const baseSpeed = (isSprinting ? cfg.runSpeed : cfg.walkSpeed) * waterSpeedFactor;
       const targetSpeed = hasMoveInput ? baseSpeed * speedMult : 0;
       const targetVx = wishX * targetSpeed;
       const targetVz = wishZ * targetSpeed;
@@ -484,6 +550,10 @@ export class PlayerMovement {
     this.slopePitch += (targetPitch - this.slopePitch) * slopeAlpha;
     this.slopeRoll += (targetRoll - this.slopeRoll) * slopeAlpha;
 
+    const finalWaterDepth = Number.isFinite(this.waterLevel)
+      ? Math.max(0, this.waterLevel - groundY)
+      : 0;
+
     this.stepResult.horizontalSpeed = horizontalSpeed;
     this.stepResult.verticalVelocity = this.velocity.y;
     this.stepResult.grounded = this.grounded;
@@ -500,6 +570,9 @@ export class PlayerMovement {
     this.stepResult.slopeRoll = this.slopeRoll;
     this.stepResult.dashDirX = this.dashDirX;
     this.stepResult.dashDirZ = this.dashDirZ;
+    this.stepResult.waterDepth = finalWaterDepth;
+    this.stepResult.isInShallowWater =
+      finalWaterDepth > 0 && finalWaterDepth <= this.maxShallowWaterDepth;
     return this.stepResult;
   }
 }

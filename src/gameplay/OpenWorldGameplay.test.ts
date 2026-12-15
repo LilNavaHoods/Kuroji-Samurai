@@ -6,12 +6,23 @@ import {
   generateNpcProfile,
   NpcPropertyContext,
   NpcStateSnapshot,
-} from '../entities/NpcSystem';
+} from '../entities/npcAi';
 import {
   stepWildlifeEntityAi,
   WildlifeEntityState,
   WildlifeStimulus,
-} from '../entities/WildlifeSystem';
+} from '../entities/wildlifeAi';
+import { TerrainHeightfield } from '../world/TerrainHeightfield';
+import {
+  ALL_STRUCTURE_ARCHETYPES,
+  STRUCTURE_REGION_CHUNKS,
+  StructureArchetypeId,
+} from '../world/StructurePlanner';
+import { buildChunkStructures } from '../world/BuildingGenerator';
+import {
+  ASCII_MATERIAL_PRESETS,
+  resolveAsciiMaterialPreset,
+} from '../graphics/asciiWorldPresets';
 
 describe('InteractionSystem', () => {
   it('selects the nearest forward-facing target within range and ignores out-of-range targets', () => {
@@ -171,16 +182,16 @@ describe('NpcSystem state machine & deterministic dialogue profiles', () => {
       radius: 8.5,
     };
 
-    const monkA = generateNpcProfile('n1', 'monk', 12345, 'highland_shrine', prop);
-    const monkB = generateNpcProfile('n1', 'monk', 12345, 'highland_shrine', prop);
+    const monkA = generateNpcProfile('n1', 'monk', 12345, 'highland_cliffs', prop);
+    const monkB = generateNpcProfile('n1', 'monk', 12345, 'highland_cliffs', prop);
     assert.deepEqual(monkA, monkB);
     assert.equal(monkA.actionKind, 'bless_stamina');
     assert.ok(monkA.lore.includes('Santuário da Névoa'));
 
-    const guardian = generateNpcProfile('n2', 'guardian', 54321, 'bamboo_forest', prop);
+    const guardian = generateNpcProfile('n2', 'guardian', 54321, 'shadow_forest', prop);
     assert.equal(guardian.actionKind, 'light_lanterns');
 
-    const merchant = generateNpcProfile('n3', 'merchant', 777, 'misty_valley', prop);
+    const merchant = generateNpcProfile('n3', 'merchant', 777, 'misty_wetlands', prop);
     assert.equal(merchant.actionKind, 'mark_landmark');
   });
 });
@@ -328,3 +339,147 @@ describe('WildlifeSystem AI state machine', () => {
     assert.equal(fled, true);
   });
 });
+
+describe('Module B: Macro-Region StructurePlanner & Biome Diversity', () => {
+  it('enforces at most 1 structure per 3x3 macro-region and keeps >=80% of chunks pure wilderness', () => {
+    const terrain = new TerrainHeightfield('KUROJI-7713');
+    const regionCounts = new Map<string, number>();
+    let totalChunks = 0;
+    let occupiedChunks = 0;
+
+    for (let cx = -7; cx <= 7; cx++) {
+      for (let cz = -7; cz <= 7; cz++) {
+        totalChunks++;
+        const spec = terrain.getChunkPropertySpec(cx, cz);
+        if (spec) {
+          occupiedChunks++;
+          const regKey = `${Math.floor(cx / STRUCTURE_REGION_CHUNKS)},${Math.floor(cz / STRUCTURE_REGION_CHUNKS)}`;
+          regionCounts.set(regKey, (regionCounts.get(regKey) ?? 0) + 1);
+          assert.equal(spec.chunkX, cx);
+          assert.equal(spec.chunkZ, cz);
+        }
+      }
+    }
+
+    const wildernessRatio = (totalChunks - occupiedChunks) / totalChunks;
+    assert.ok(
+      wildernessRatio >= 0.8,
+      `expected >=80% wilderness chunks, got ${(wildernessRatio * 100).toFixed(1)}% (${occupiedChunks}/${totalChunks} occupied)`
+    );
+
+    for (const [regKey, count] of regionCounts.entries()) {
+      assert.ok(count <= 1, `macro-region ${regKey} exceeded max 1 structure (found ${count})`);
+    }
+
+    // Origin region (0,0) always yields a welcoming dry starter landmark on chunk (0,0)
+    const starter = terrain.getChunkPropertySpec(0, 0);
+    assert.ok(starter, 'expected guaranteed starter landmark on chunk (0,0)');
+    assert.ok(starter.padHeight > terrain.waterLevel + 0.5, 'starter landmark must sit above waterLevel');
+    assert.equal(starter.flattenTerrain, true);
+
+    // Determinism check
+    const terrainClone = new TerrainHeightfield('KUROJI-7713');
+    assert.deepEqual(terrainClone.getChunkPropertySpec(0, 0), starter);
+  });
+
+  it('generates multiple distinct biome-aligned archetypes with rare grand_pagoda_shrine and non-flattening river_crossing', () => {
+    const counts = new Map<StructureArchetypeId, number>();
+    let highlandTotal = 0;
+    let highlandPagodas = 0;
+    let totalStructures = 0;
+
+    const seeds = ['KUROJI-7713', 'SHOGUN-2026', 'HIGHLAND-42', 'WETLANDS-99'];
+    for (const seed of seeds) {
+      const terrain = new TerrainHeightfield(seed);
+      for (let cx = -15; cx <= 15; cx++) {
+        for (let cz = -15; cz <= 15; cz++) {
+          const spec = terrain.getChunkPropertySpec(cx, cz);
+          if (!spec) continue;
+          totalStructures++;
+          counts.set(spec.archetype, (counts.get(spec.archetype) ?? 0) + 1);
+
+          if (spec.biome === 'highland_cliffs') {
+            highlandTotal++;
+            if (spec.archetype === 'grand_pagoda_shrine') highlandPagodas++;
+          }
+
+          if (spec.archetype === 'river_crossing') {
+            assert.equal(spec.flattenTerrain, false, 'river_crossing must not flatten its river channel dry');
+          } else {
+            assert.equal(spec.flattenTerrain, true, `${spec.archetype} must flatten its foundation pad`);
+          }
+        }
+      }
+    }
+
+    assert.ok(totalStructures >= 40, `expected broad structure sample, got ${totalStructures}`);
+    assert.ok(
+      counts.size >= 5,
+      `expected at least 5 of 6 distinct archetypes across world sweep, got ${counts.size}: ${Array.from(counts.keys()).join(', ')}`
+    );
+
+    const pagodaCount = counts.get('grand_pagoda_shrine') ?? 0;
+    assert.ok(pagodaCount >= 1, 'grand_pagoda_shrine should still appear as a rare landmark');
+    assert.ok(
+      pagodaCount / totalStructures < 0.22,
+      `grand_pagoda_shrine must remain rare (got ${pagodaCount}/${totalStructures})`
+    );
+    if (highlandTotal >= 10) {
+      assert.ok(
+        highlandPagodas / highlandTotal < 0.35,
+        `grand_pagoda_shrine should be rare even inside highland_cliffs (${highlandPagodas}/${highlandTotal})`
+      );
+    }
+
+    // Sanity check catalog completeness
+    assert.equal(ALL_STRUCTURE_ARCHETYPES.length, 6);
+  });
+
+  it('defines dedicated ASCII fauna material presets with dark nocturnal and amber spirit palettes', () => {
+    const faunaPresets = ['wildlifeDarkCoat', 'spiritFoxAmber', 'ravenSilhouette'] as const;
+    for (const id of faunaPresets) {
+      assert.ok(ASCII_MATERIAL_PRESETS[id], `missing ASCII fauna preset ${id}`);
+      const resolved = resolveAsciiMaterialPreset(id);
+      assert.ok(resolved.density >= 0.5 && resolved.density <= 8.0);
+      assert.ok(resolved.charScale >= 0.05 && resolved.charScale <= 4.0);
+      assert.ok(resolved.primaryColor !== 0xffffff, `fauna preset ${id} must not be plain white plastic`);
+    }
+    assert.ok(
+      (ASCII_MATERIAL_PRESETS.spiritFoxAmber.emissiveLift ?? 0) > 0 &&
+        (ASCII_MATERIAL_PRESETS.spiritFoxAmber.rimStrength ?? 0) >= 0.7,
+      'spiritFoxAmber should carry subtle amber luminescence and rim glow'
+    );
+  });
+
+  it('builds valid merged geometries with finite bounding spheres (zero NaNs) across generated archetypes', () => {
+    const builtArchetypes = new Set<StructureArchetypeId>();
+    const terrain = new TerrainHeightfield('KUROJI-7713');
+
+    for (let cx = -12; cx <= 12 && builtArchetypes.size < 6; cx++) {
+      for (let cz = -12; cz <= 12 && builtArchetypes.size < 6; cz++) {
+        const spec = terrain.getChunkPropertySpec(cx, cz);
+        if (!spec || builtArchetypes.has(spec.archetype)) continue;
+        builtArchetypes.add(spec.archetype);
+
+        const res = buildChunkStructures(cx, cz, terrain);
+        const geos = [
+          res.stoneGeometry,
+          res.timberGeometry,
+          res.roofSlateGeometry,
+          res.emissiveWarmGeometry,
+        ];
+        for (const g of geos) {
+          if (!g) continue;
+          g.computeBoundingSphere();
+          assert.ok(
+            g.boundingSphere && Number.isFinite(g.boundingSphere.radius),
+            `archetype ${spec.archetype} produced non-finite boundingSphere radius`
+          );
+          g.dispose();
+        }
+      }
+    }
+    assert.ok(builtArchetypes.size >= 4, `expected to validate >=4 archetypes, got ${builtArchetypes.size}`);
+  });
+});
+

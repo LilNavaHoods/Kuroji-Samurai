@@ -1,13 +1,26 @@
 import * as THREE from 'three';
-import { SceneLightRegistry } from '../graphics/AsciiSurfaceMaterial';
-import { GlyphAtlasGenerator } from '../graphics/GlyphAtlasGenerator';
+import { AsciiSurfaceMaterial, SceneLightRegistry } from '../graphics/AsciiSurfaceMaterial';
+import {
+  BannerSpec,
+  BrazierSpec,
+  CinematicPropsSystem,
+  FountainSpec,
+} from '../graphics/CinematicPropsSystem';
+import { EmissiveFxBuilder } from '../graphics/EmissiveFxBuilder';
+import { GlyphAtlasGenerator, SurfaceAtlasBundle } from '../graphics/GlyphAtlasGenerator';
 import {
   CanopyPadSpec,
   CharacterCanopyCloud,
   CharacterGrassField,
 } from '../graphics/OrganicFoliageSystem';
+import { ProceduralTextureLibrary } from '../graphics/ProceduralTextureLibrary';
+import {
+  SURFACE_WATER_RAMP,
+  WaterRippleSlot,
+  pushWaterRipple,
+} from '../graphics/asciiMath';
 import { CylinderObstacle } from '../gameplay/player/PlayerMovement';
-import { BIOME_DEFINITIONS, BiomeId } from './BiomeSystem';
+import { BIOME_DEFINITIONS, BiomeId, createBiomeWeights } from './BiomeSystem';
 import {
   BellSpec,
   GateSpec,
@@ -19,12 +32,13 @@ import {
   OPEN_WORLD_CHUNK_SIZE,
   OPEN_WORLD_WATER_LEVEL,
   TerrainHeightfield,
+  createTerrainSample,
 } from './TerrainHeightfield';
 import { hash2DInt, mulberry32 } from './WorldSeed';
 
 export interface InteractiveLanternHandle {
   spec: LanternSpec;
-  mesh: THREE.Mesh;
+  chunkKey: string;
 }
 
 export interface InteractiveGateHandle {
@@ -58,6 +72,9 @@ export interface OpenWorldChunkManagerOptions {
   heightfield: TerrainHeightfield;
   lightRegistry: SceneLightRegistry;
   foliageAtlas: GlyphAtlasGenerator;
+  surfaceBundle?: SurfaceAtlasBundle;
+  pbrTextures?: ProceduralTextureLibrary;
+  maxAnisotropy?: number;
   activeRadius?: number;
   onChunkLoaded?: (event: ChunkLifecycleEvent) => void;
   onChunkUnloaded?: (chunkKey: string) => void;
@@ -70,10 +87,16 @@ interface LoadedChunk {
   biome: BiomeId;
   group: THREE.Group;
   disposableGeometries: THREE.BufferGeometry[];
+  instancedMeshes: THREE.InstancedMesh[];
+  litLanternInstanced: THREE.InstancedMesh | null;
+  unlitLanternInstanced: THREE.InstancedMesh | null;
   grassField: CharacterGrassField | null;
   canopyCloud: CharacterCanopyCloud | null;
   obstacles: CylinderObstacle[];
   lanterns: InteractiveLanternHandle[];
+  fountains: FountainSpec[];
+  braziers: BrazierSpec[];
+  banners: BannerSpec[];
   gate: InteractiveGateHandle | null;
   bell: InteractiveBellHandle | null;
   property: PropertyMetadata | null;
@@ -81,13 +104,205 @@ interface LoadedChunk {
 
 const _dummy = new THREE.Object3D();
 const _tmpColor = new THREE.Color();
+const _sampleScratch = createTerrainSample();
+const _weightsScratch = createBiomeWeights();
+
+const OPEN_WORLD_WATER_VERT = /* glsl */ `
+  attribute float aWaterDepth;
+
+  varying vec3 vWorldPos;
+  varying float vWaterDepth;
+  varying float vViewDist;
+
+  void main() {
+    vWaterDepth = aWaterDepth;
+    vec4 worldPos = modelMatrix * vec4(position, 1.0);
+    vWorldPos = worldPos.xyz;
+    vViewDist = length(cameraPosition - worldPos.xyz);
+    gl_Position = projectionMatrix * viewMatrix * worldPos;
+  }
+`;
+
+const OPEN_WORLD_WATER_FRAG = /* glsl */ `
+  precision highp float;
+
+  uniform float uTime;
+  uniform vec3 uFogColor;
+  uniform float uFogDensity;
+  uniform sampler2D uWaterAtlas;
+  uniform float uWaterGlyphCount;
+  uniform vec4 uRipples[8]; // x, z, startTime, strength
+  uniform vec3 uPlayerPos;
+  uniform vec2 uPlayerFacing;
+  uniform float uPlayerSpeed;
+  uniform float uPlayerGlow;
+
+  varying vec3 vWorldPos;
+  varying float vWaterDepth;
+  varying float vViewDist;
+
+  float hash21(vec2 p) {
+    p = fract(p * vec2(127.1, 311.7));
+    p += dot(p, p + 34.43);
+    return fract(p.x * p.y);
+  }
+
+  vec2 hash22(vec2 p) {
+    vec3 p3 = fract(vec3(p.xyx) * vec3(0.1031, 0.1030, 0.0973));
+    p3 += dot(p3, p3.yzx + 33.33);
+    return fract((p3.xx + p3.yz) * p3.zy);
+  }
+
+  float vnoise(vec2 p) {
+    vec2 i = floor(p);
+    vec2 f = fract(p);
+    vec2 u = f * f * (3.0 - 2.0 * f);
+    return mix(
+      mix(hash21(i), hash21(i + vec2(1.0, 0.0)), u.x),
+      mix(hash21(i + vec2(0.0, 1.0)), hash21(i + vec2(1.0, 1.0)), u.x),
+      u.y
+    );
+  }
+
+  float evalRainRing(vec2 xz, float scale, float speed, float seed) {
+    vec2 gv = xz * scale;
+    vec2 cell = floor(gv);
+    vec2 local = fract(gv);
+    vec2 rnd = hash22(cell + seed);
+    float life = fract(uTime * speed + rnd.x * 6.91 + rnd.y * 2.83);
+    vec2 center = vec2(0.24) + rnd * 0.52;
+    float d = length(local - center);
+    float radius = life * 0.42;
+    float width = 0.022 + life * 0.012;
+    float diff = d - radius;
+    float wave = exp(-(diff * diff) / (width * width));
+    float isRingActive = step(0.46, hash21(cell + seed * 1.7));
+    return wave * smoothstep(0.0, 0.08, life) * pow(1.0 - life, 1.75) * isRingActive;
+  }
+
+  float sampleWaterGlyph(float glyphIdx, vec2 localUv) {
+    vec2 safeUv = mix(vec2(0.08), vec2(0.92), localUv);
+    float clampedIdx = floor(clamp(glyphIdx, 0.0, max(uWaterGlyphCount - 1.0, 0.0)));
+    float u = (clampedIdx + safeUv.x) / max(uWaterGlyphCount, 1.0);
+    float raw = texture2D(uWaterAtlas, vec2(u, safeUv.y)).r;
+    return smoothstep(0.28, 0.62, raw);
+  }
+
+  void main() {
+    // Discard water pixels strictly under dry banks so shallow foam hugs true shoreline contour
+    if (vWaterDepth < -0.06) discard;
+
+    // 1. Strict Monospace Character Grid Quantization over Pure #000000 Black Mirror
+    vec2 cellScale = vec2(7.6, 5.1);
+    vec2 charGrid = vWorldPos.xz * cellScale;
+    vec2 cellId = floor(charGrid);
+    vec2 cellUv = fract(charGrid);
+    vec2 cellWorldXZ = (cellId + 0.5) / cellScale;
+
+    float w1 = vnoise(cellWorldXZ * 0.52 + vec2(uTime * 0.24, uTime * 0.16));
+    float w2 = vnoise(cellWorldXZ * 1.25 - vec2(uTime * 0.18, -uTime * 0.26));
+    vec3 waterCol = vec3(0.0);
+
+    // 1b. Inverted Vertical Character Reflection Directly Below Protagonist (H G X a e o + = - :)
+    if (uPlayerPos.y > -50.0) {
+      float footClearance = max(0.0, uPlayerPos.y - vWorldPos.y);
+      float heightFade = 1.0 - smoothstep(0.55, 2.35, footClearance);
+      if (heightFade > 0.01) {
+        vec2 camDir = normalize(cameraPosition.xz - uPlayerPos.xz + vec2(0.0001, 0.0));
+        vec2 sideDir = vec2(-camDir.y, camDir.x);
+        vec2 delta = cellWorldXZ - uPlayerPos.xz;
+        float along = dot(delta, camDir) - footClearance * 0.42;
+        if (along >= -0.08 && along <= 2.45) {
+          float bodyT = clamp(along / 2.30, 0.0, 1.0);
+          float waveFreq = 3.6 + min(uPlayerSpeed, 9.0) * 0.34;
+          float shimmer = sin(cellId.y * 1.48 - uTime * waveFreq + bodyT * 4.5) * (0.055 + 0.075 * bodyT);
+          float side = dot(delta, sideDir) + shimmer;
+
+          float coatW = mix(0.46, 0.28, smoothstep(0.0, 0.48, bodyT)) * (1.0 - smoothstep(0.68, 0.80, bodyT));
+          float torsoW = smoothstep(0.40, 0.56, bodyT) * (1.0 - smoothstep(0.72, 0.80, bodyT)) * 0.31;
+          float neckW = exp(-pow((bodyT - 0.79) / 0.045, 2.0)) * 0.14;
+          float hatW = exp(-pow((bodyT - 0.89) / 0.058, 2.0)) * 0.58;
+          float silHalfW = max(max(coatW, torsoW), max(neckW, hatW));
+
+          float slitMask = (1.0 - smoothstep(0.0, 0.24, bodyT)) * (1.0 - smoothstep(0.02, 0.085, abs(side))) * min(1.0, uPlayerSpeed * 0.25);
+          float coreProfile = (1.0 - smoothstep(silHalfW * 0.52, silHalfW * 1.04, abs(side))) * (1.0 - slitMask * 0.55);
+          float endFade = smoothstep(-0.08, 0.12, along) * (1.0 - smoothstep(1.92, 2.45, along));
+          float rowBand = 0.72 + 0.28 * sin(cellId.y * 2.15 - uTime * 2.8);
+          float centerWeight = 0.62 + 0.38 * (1.0 - abs(side) / max(silHalfW, 0.02));
+          float reflEnergy = coreProfile * endFade * heightFade * centerWeight * rowBand;
+
+          if (reflEnergy > 0.07) {
+            float glyphT = clamp(0.24 + reflEnergy * (0.64 + 0.16 * centerWeight), 0.0, 0.99);
+            float reflIdx = 1.0 + floor(glyphT * 10.99);
+            float reflMask = sampleWaterGlyph(reflIdx, cellUv);
+
+            float obiBand = exp(-pow((bodyT - 0.46) / 0.055, 2.0));
+            float hatRimBand = exp(-pow((bodyT - 0.89) / 0.042, 2.0)) * smoothstep(0.28, 0.56, abs(side));
+            float bladeSide = smoothstep(0.14, 0.44, side) * smoothstep(0.24, 0.78, bodyT) * uPlayerGlow;
+            float goldAcc = clamp(obiBand * 0.82 + hatRimBand * 0.90 + bladeSide * 0.75, 0.0, 0.92);
+            vec3 coatCol = mix(vec3(0.76, 0.86, 0.96), vec3(0.95, 0.98, 1.0), centerWeight);
+            vec3 warmCol = mix(vec3(1.0, 0.82, 0.42), vec3(1.0, 0.62, 0.22), bladeSide);
+            vec3 reflInk = mix(coatCol, warmCol, goldAcc);
+            waterCol = mix(waterCol, reflInk * clamp(0.38 + reflEnergy * 0.68, 0.0, 1.0), reflMask);
+          }
+        }
+      }
+    }
+
+    // 2. Reactive Concentric Footstep/Wade ASCII Ripples (uRipples[8], 1.65s)
+    float footRippleEnergy = 0.0;
+    for (int i = 0; i < 8; i++) {
+      vec4 rp = uRipples[i];
+      if (rp.w > 0.01) {
+        float age = uTime - rp.z;
+        if (age >= 0.0 && age < 1.65) {
+          float d = length(cellWorldXZ - rp.xy);
+          float waveR = 0.28 + age * 2.55;
+          float ringA = exp(-pow((d - waveR) / 0.115, 2.0));
+          float ringB = exp(-pow((d - max(0.10, waveR - 0.52)) / 0.105, 2.0)) * 0.72 * smoothstep(0.14, 0.32, age);
+          float ringC = exp(-pow((d - max(0.08, waveR - 0.98)) / 0.095, 2.0)) * 0.48 * smoothstep(0.32, 0.54, age);
+          float fade = smoothstep(0.0, 0.035, age) * pow(max(1.0 - age / 1.65, 0.0), 1.18) * rp.w;
+          footRippleEnergy += (ringA + ringB + ringC) * fade;
+        }
+      }
+    }
+
+    float rA = evalRainRing(cellWorldXZ, 0.34, 0.44, 3.1);
+    float rB = evalRainRing(cellWorldXZ + vec2(4.2, -3.1), 0.56, 0.56, 17.7);
+    float rainGlint = clamp((rA + rB * 0.75) * smoothstep(0.04, 0.35, vWaterDepth), 0.0, 1.0);
+
+    float combinedRipples = clamp(footRippleEnergy * 1.45 + rainGlint * 0.22, 0.0, 1.0);
+    if (combinedRipples > 0.08) {
+      float ripStep = floor(clamp(combinedRipples, 0.0, 0.99) * 5.0);
+      float ripIdx = ripStep < 0.5 ? 1.0 : ripStep < 1.5 ? 2.0 : ripStep < 2.5 ? 3.0 : ripStep < 3.5 ? 9.0 : 10.0;
+      float glyphMask = sampleWaterGlyph(ripIdx, cellUv);
+      vec3 rippleInk = mix(vec3(0.76, 0.86, 0.96), vec3(0.94, 0.98, 1.0), combinedRipples);
+      waterCol = mix(waterCol, rippleInk * (0.48 + combinedRipples * 0.62), glyphMask);
+    }
+
+    // 3. Narrow glyph-only shoreline edge where water meets terrain bank
+    float shoreNoise = (w2 - 0.5) * 0.06;
+    float shoreBand = (1.0 - smoothstep(0.0, 0.12, vWaterDepth + shoreNoise)) * smoothstep(-0.04, 0.02, vWaterDepth);
+    float shoreWave = 0.5 + 0.5 * sin(vWaterDepth * 30.0 - uTime * 2.2 + w1 * 3.8);
+    float foam = shoreBand * smoothstep(0.45, 0.88, shoreWave);
+    if (foam > 0.10) {
+      float foamGlyph = sampleWaterGlyph(foam > 0.58 ? 2.0 : 1.0, cellUv);
+      waterCol = mix(waterCol, vec3(0.24, 0.38, 0.46), foam * foamGlyph * 0.42);
+    }
+
+    float fogFactor = 1.0 - exp(-uFogDensity * uFogDensity * vViewDist * vViewDist);
+    vec3 finalCol = mix(waterCol, uFogColor, clamp(fogFactor, 0.0, 0.95));
+    gl_FragColor = vec4(finalCol, 1.0);
+  }
+`;
 
 /**
  * Infinite Open-World Chunk Streaming Manager (48×48 m chunks, amortized max 1 build/frame):
- * - Streams elevated vertex-colored terrain, valley water planes, merged traditional buildings
- *   & fenced properties, instanced boulders/trunks, and Layer-2 overlapping 3D `I` grass & canopy
- *   strictly aligned to `TerrainHeightfield`.
- * - Strictly disposes every GPU buffer on chunk unload (zero memory leak).
+ * - Zero-seam elevated terrain using exact `TerrainHeightfield` finite-difference normals + world UVs
+ * - 3D Surface-Space ASCII materials (`terrainDark`, `stonePaver`, `darkTimber`, `roofSlate`, `bark`, `rock`)
+ * - Obsidian `#020408` valley water with reactive concentric ASCII ripples & shoreline glyph contours
+ * - Batched InstancedMesh lanterns + frustum-culled Layer-2 grass/canopy keeping OpenWorld strictly `< 110 DC`
+ * - Strict GPU buffer disposal on chunk unload (zero VRAM leaks).
  */
 export class OpenWorldChunkManager {
   public readonly group = new THREE.Group();
@@ -95,6 +310,10 @@ export class OpenWorldChunkManager {
 
   private readonly lightRegistry: SceneLightRegistry;
   private readonly foliageAtlas: GlyphAtlasGenerator;
+  private readonly ownsSurfaceBundle: boolean;
+  private readonly surfaceBundle: SurfaceAtlasBundle;
+  private readonly ownsPbrTextures: boolean;
+  private readonly pbrTextures: ProceduralTextureLibrary;
   private readonly activeRadius: number;
   private readonly onChunkLoadedCb?: (event: ChunkLifecycleEvent) => void;
   private readonly onChunkUnloadedCb?: (chunkKey: string) => void;
@@ -104,16 +323,23 @@ export class OpenWorldChunkManager {
   private readonly pendingBuildQueue: Array<{ cx: number; cz: number; key: string }> = [];
   private readonly pendingKeys = new Set<string>();
 
-  // Shared materials across all chunks (keeps shader compilation & draw state minimal)
-  private readonly terrainMaterial: THREE.MeshStandardMaterial;
-  private readonly waterMaterial: THREE.MeshStandardMaterial;
-  private readonly woodStoneMaterial: THREE.MeshStandardMaterial;
-  private readonly roofSlateMaterial: THREE.MeshStandardMaterial;
-  private readonly emissiveWarmMaterial: THREE.MeshStandardMaterial;
+  // Shared 3D Surface ASCII & shader materials across all chunks
+  private readonly terrainMaterial: AsciiSurfaceMaterial;
+  private readonly waterMaterial: THREE.ShaderMaterial;
+  private readonly stoneMaterial: AsciiSurfaceMaterial;
+  private readonly timberMaterial: AsciiSurfaceMaterial;
+  private readonly roofSlateMaterial: AsciiSurfaceMaterial;
+  private readonly emissiveFx: EmissiveFxBuilder;
+  private readonly emissiveWarmMaterial: THREE.ShaderMaterial;
+  private readonly lanternLitMaterial: THREE.MeshStandardMaterial;
   private readonly lanternUnlitMaterial: THREE.MeshStandardMaterial;
   private readonly bellBronzeMaterial: THREE.MeshStandardMaterial;
-  private readonly barkMaterial: THREE.MeshStandardMaterial;
-  private readonly rockMaterial: THREE.MeshStandardMaterial;
+  private readonly barkMaterial: AsciiSurfaceMaterial;
+  private readonly rockMaterial: AsciiSurfaceMaterial;
+  private readonly cinematicProps: CinematicPropsSystem;
+  private readonly pooledFountains: FountainSpec[] = [];
+  private readonly pooledBraziers: BrazierSpec[] = [];
+  private readonly pooledBanners: BannerSpec[] = [];
 
   // Shared instanced & interactive base geometries
   private readonly trunkGeo: THREE.CylinderGeometry;
@@ -121,6 +347,16 @@ export class OpenWorldChunkManager {
   private readonly lanternCoreGeo: THREE.BoxGeometry;
   private readonly gateDoorGeo: THREE.BoxGeometry;
   private readonly bellBodyGeo: THREE.CylinderGeometry;
+
+  private readonly rippleSlots: WaterRippleSlot[] = Array.from({ length: 8 }, () => ({
+    x: 0,
+    z: 0,
+    startTime: -100,
+    strength: 0,
+  }));
+  private readonly rippleUniformVecs: THREE.Vector4[];
+  private nextRippleIdx = 0;
+  private lastRippleTime = -10;
 
   private markedLandmark: { x: number; z: number } | null = null;
   private lastCenterCx = Number.NaN;
@@ -133,44 +369,99 @@ export class OpenWorldChunkManager {
     this.heightfield = options.heightfield;
     this.lightRegistry = options.lightRegistry;
     this.foliageAtlas = options.foliageAtlas;
+    const maxAniso = options.maxAnisotropy ?? 4;
+    this.ownsSurfaceBundle = !options.surfaceBundle;
+    this.surfaceBundle =
+      options.surfaceBundle ?? GlyphAtlasGenerator.createSurfaceAtlasBundle(maxAniso);
+    this.ownsPbrTextures = !options.pbrTextures;
+    this.pbrTextures =
+      options.pbrTextures ??
+      new ProceduralTextureLibrary({ maxAnisotropy: maxAniso, size: 512 });
     this.activeRadius = Math.max(1, Math.min(2, options.activeRadius ?? 1));
     this.onChunkLoadedCb = options.onChunkLoaded;
     this.onChunkUnloadedCb = options.onChunkUnloaded;
 
-    this.terrainMaterial = new THREE.MeshStandardMaterial({
+    const stoneAtlas = this.surfaceBundle.stoneAtlas;
+
+    this.terrainMaterial = new AsciiSurfaceMaterial({
+      atlas: stoneAtlas,
+      lightRegistry: this.lightRegistry,
+      preset: 'terrainDark',
       vertexColors: true,
-      roughness: 0.92,
-      metalness: 0.04,
-      flatShading: false,
+      pbrSet: this.pbrTextures.terrainSoilMossRock,
+      normalScale: 1.02,
+      triplanarScale: 6.2,
     });
 
-    this.waterMaterial = new THREE.MeshStandardMaterial({
-      color: 0x245674,
-      roughness: 0.18,
-      metalness: 0.38,
-      emissive: 0x0c283c,
-      emissiveIntensity: 0.62,
+    this.waterMaterial = new THREE.ShaderMaterial({
+      vertexShader: OPEN_WORLD_WATER_VERT,
+      fragmentShader: OPEN_WORLD_WATER_FRAG,
+      toneMapped: false,
+      uniforms: {
+        uTime: { value: 0 },
+        uFogColor: { value: this.lightRegistry.fogColor.clone() },
+        uFogDensity: { value: this.lightRegistry.fogDensity },
+        uWaterAtlas: { value: this.surfaceBundle.waterAtlas.screenTexture },
+        uWaterGlyphCount: { value: SURFACE_WATER_RAMP.length },
+        uRipples: {
+          value: Array.from({ length: 8 }, () => new THREE.Vector4(0, 0, -100, 0)),
+        },
+        uPlayerPos: { value: new THREE.Vector3(0, -100, 0) },
+        uPlayerFacing: { value: new THREE.Vector2(0, 1) },
+        uPlayerSpeed: { value: 0 },
+        uPlayerGlow: { value: 0 },
+      },
+    });
+    this.rippleUniformVecs = this.waterMaterial.uniforms.uRipples.value as THREE.Vector4[];
+
+    this.stoneMaterial = new AsciiSurfaceMaterial({
+      atlas: stoneAtlas,
+      lightRegistry: this.lightRegistry,
+      preset: 'wetFlagstone',
+      mappingMode: 'triplanar',
+      triplanarScale: 4.8,
+      lumScale: 0.39,
+      wetSpecularity: 0.94,
+      wetPuddleReflect: 1.05,
+      pbrSet: this.pbrTextures.wetFlagstone,
+      normalScale: 1.08,
     });
 
-    this.woodStoneMaterial = new THREE.MeshStandardMaterial({
-      color: 0x7c6f62,
-      roughness: 0.78,
-      metalness: 0.06,
+    this.timberMaterial = new AsciiSurfaceMaterial({
+      atlas: stoneAtlas,
+      lightRegistry: this.lightRegistry,
+      preset: 'darkTimber',
+      pbrSet: this.pbrTextures.darkTimber,
+      normalScale: 0.95,
     });
 
-    // Moonlit cool blue-slate tiles matching TestScene pagoda readability without white blowout
-    this.roofSlateMaterial = new THREE.MeshStandardMaterial({
-      color: 0x6282a6,
-      roughness: 0.60,
-      metalness: 0.14,
+    this.roofSlateMaterial = new AsciiSurfaceMaterial({
+      atlas: stoneAtlas,
+      lightRegistry: this.lightRegistry,
+      preset: 'roofSlate',
+      mappingMode: 'uv',
+      tileScale: [3.4, 3.2],
+      lumScale: 0.46,
+      wetSpecularity: 0.62,
+      side: THREE.DoubleSide,
+      pbrSet: this.pbrTextures.roofTiles,
+      normalScale: 1.08,
     });
 
-    // HDR warm emissive amber triggers selective Post-ASCII Bloom on lanterns & shoji windows
-    this.emissiveWarmMaterial = new THREE.MeshStandardMaterial({
-      color: 0xffc878,
+    // Backlit gradient kumiko-latticed shoji windows (identical to TestScene pagoda)
+    this.emissiveFx = new EmissiveFxBuilder(this.lightRegistry);
+    this.emissiveWarmMaterial = this.emissiveFx.createShojiMaterial(
+      3,
+      4,
+      this.lightRegistry.fogColor.getHex(),
+      this.lightRegistry.fogDensity
+    );
+
+    this.lanternLitMaterial = new THREE.MeshStandardMaterial({
+      color: 0xffd288,
       emissive: 0xff9a38,
-      emissiveIntensity: 2.05,
-      roughness: 0.4,
+      emissiveIntensity: 2.25,
+      roughness: 0.35,
       metalness: 0.0,
     });
 
@@ -188,17 +479,25 @@ export class OpenWorldChunkManager {
       metalness: 0.55,
     });
 
-    this.barkMaterial = new THREE.MeshStandardMaterial({
-      color: 0x5c4a3e,
-      roughness: 0.84,
-      metalness: 0.04,
+    this.barkMaterial = new AsciiSurfaceMaterial({
+      atlas: this.surfaceBundle.barkAtlas,
+      lightRegistry: this.lightRegistry,
+      preset: 'barkAscii',
+      pbrSet: this.pbrTextures.bark,
+      normalScale: 1.08,
+      mappingMode: 'uv',
+      tileScale: [8, 6],
     });
 
-    this.rockMaterial = new THREE.MeshStandardMaterial({
-      color: 0x5c7084,
-      roughness: 0.76,
-      metalness: 0.06,
-      flatShading: true,
+    this.rockMaterial = new AsciiSurfaceMaterial({
+      atlas: stoneAtlas,
+      lightRegistry: this.lightRegistry,
+      preset: 'stonePaver',
+      baseColor: 0x7b8ea0,
+      lumScale: 0.42,
+      wetSpecularity: 0.56,
+      pbrSet: this.pbrTextures.wetCobbleStone,
+      normalScale: 0.95,
     });
 
     this.trunkGeo = new THREE.CylinderGeometry(0.14, 0.28, 4.4, 6);
@@ -208,6 +507,32 @@ export class OpenWorldChunkManager {
     this.lanternCoreGeo = new THREE.BoxGeometry(0.32, 0.38, 0.32);
     this.gateDoorGeo = new THREE.BoxGeometry(1.78, 1.32, 0.14);
     this.bellBodyGeo = new THREE.CylinderGeometry(0.24, 0.42, 0.86, 10);
+
+    // Single shared pooled prop renderer across ALL loaded chunks (<= 5 DCs world-wide!)
+    this.cinematicProps = new CinematicPropsSystem({
+      lightRegistry: this.lightRegistry,
+      stoneAtlas: this.surfaceBundle.stoneAtlas,
+      flameAtlas: this.surfaceBundle.flameAtlas,
+      waterAtlas: this.surfaceBundle.waterAtlas,
+      stonePbr: this.pbrTextures.wetFlagstone,
+      maxFountains: 12,
+      maxBraziers: 36,
+      maxBanners: 36,
+      maxBrazierLights: 0,
+    });
+    this.group.add(this.cinematicProps.group);
+  }
+
+  private rebuildCinematicProps(): void {
+    this.pooledFountains.length = 0;
+    this.pooledBraziers.length = 0;
+    this.pooledBanners.length = 0;
+    for (const chunk of this.chunks.values()) {
+      for (let i = 0; i < chunk.fountains.length; i++) this.pooledFountains.push(chunk.fountains[i]);
+      for (let i = 0; i < chunk.braziers.length; i++) this.pooledBraziers.push(chunk.braziers[i]);
+      for (let i = 0; i < chunk.banners.length; i++) this.pooledBanners.push(chunk.banners[i]);
+    }
+    this.cinematicProps.setProps(this.pooledFountains, this.pooledBraziers, this.pooledBanners);
   }
 
   /**
@@ -230,8 +555,8 @@ export class OpenWorldChunkManager {
   }
 
   /**
-   * Updates chunk streaming (amortized max 1 chunk build per frame), foliage wind,
-   * and player grass deflection.
+   * Updates chunk streaming (amortized max 1 chunk build per frame), animated water,
+   * foliage wind, and player grass deflection.
    */
   public update(
     dt: number,
@@ -241,6 +566,13 @@ export class OpenWorldChunkManager {
     playerZ: number
   ): void {
     if (this.disposed) return;
+
+    this.waterMaterial.uniforms.uTime.value = elapsedTime;
+    (this.waterMaterial.uniforms.uFogColor.value as THREE.Color).copy(this.lightRegistry.fogColor);
+    this.waterMaterial.uniforms.uFogDensity.value = this.lightRegistry.fogDensity;
+    this.emissiveFx.update(dt, elapsedTime);
+    this.emissiveFx.setShojiFog(this.lightRegistry.fogColor.getHex(), this.lightRegistry.fogDensity);
+    this.cinematicProps.update(dt, elapsedTime);
 
     const cx = Math.floor(playerX / OPEN_WORLD_CHUNK_SIZE);
     const cz = Math.floor(playerZ / OPEN_WORLD_CHUNK_SIZE);
@@ -298,6 +630,7 @@ export class OpenWorldChunkManager {
 
   private reconcileChunkGrid(centerCx: number, centerCz: number): void {
     // Unload distant chunks strictly beyond activeRadius
+    let unloadedAny = false;
     for (const [key, chunk] of this.chunks.entries()) {
       if (
         Math.abs(chunk.chunkX - centerCx) > this.activeRadius ||
@@ -305,7 +638,11 @@ export class OpenWorldChunkManager {
       ) {
         this.unloadChunk(chunk);
         this.chunks.delete(key);
+        unloadedAny = true;
       }
+    }
+    if (unloadedAny) {
+      this.rebuildCinematicProps();
     }
 
     // Enqueue missing chunks sorted nearest-first around the player
@@ -327,9 +664,38 @@ export class OpenWorldChunkManager {
     }
   }
 
+  private syncChunkLanternInstances(chunk: LoadedChunk): void {
+    const litMesh = chunk.litLanternInstanced;
+    const unlitMesh = chunk.unlitLanternInstanced;
+    if (!litMesh || !unlitMesh) return;
+
+    let litCount = 0;
+    let unlitCount = 0;
+    for (let i = 0; i < chunk.lanterns.length; i++) {
+      const spec = chunk.lanterns[i].spec;
+      _dummy.position.set(spec.x, spec.y, spec.z);
+      _dummy.rotation.set(0, 0, 0);
+      _dummy.scale.set(1, 1, 1);
+      _dummy.updateMatrix();
+      if (spec.lit) {
+        litMesh.setMatrixAt(litCount++, _dummy.matrix);
+      } else {
+        unlitMesh.setMatrixAt(unlitCount++, _dummy.matrix);
+      }
+    }
+    litMesh.count = litCount;
+    litMesh.visible = litCount > 0;
+    if (litCount > 0) litMesh.instanceMatrix.needsUpdate = true;
+
+    unlitMesh.count = unlitCount;
+    unlitMesh.visible = unlitCount > 0;
+    if (unlitCount > 0) unlitMesh.instanceMatrix.needsUpdate = true;
+  }
+
   private buildAndAttachChunk(chunkX: number, chunkZ: number, key: string): void {
     const chunkGroup = new THREE.Group();
     const disposableGeometries: THREE.BufferGeometry[] = [];
+    const instancedMeshes: THREE.InstancedMesh[] = [];
     const obstacles: CylinderObstacle[] = [];
     const lanterns: InteractiveLanternHandle[] = [];
     let gate: InteractiveGateHandle | null = null;
@@ -346,80 +712,179 @@ export class OpenWorldChunkManager {
     const centerSample = this.heightfield.sampleTerrain(centerX, centerZ);
     const biomeDef = BIOME_DEFINITIONS[centerSample.biome];
 
-    // 1. Elevated Vertex-Colored Terrain Mesh (24×24 subdivisions -> 2m vertex spacing)
+    // 1. Zero-Seam Elevated PBR Terrain Mesh (24×24 subdivisions -> exact analytical world-space normals & UVs!)
     const segs = 24;
     const terrainGeo = new THREE.PlaneGeometry(size, size, segs, segs);
     terrainGeo.rotateX(-Math.PI * 0.5);
     terrainGeo.translate(centerX, 0, centerZ);
 
     const posAttr = terrainGeo.attributes.position as THREE.BufferAttribute;
+    const normAttr = terrainGeo.attributes.normal as THREE.BufferAttribute;
+    const uvAttr = terrainGeo.attributes.uv as THREE.BufferAttribute;
     const colorArray = new Float32Array(posAttr.count * 3);
     let hasWater = false;
+
+    const plainsDef = BIOME_DEFINITIONS.moonlit_plains;
+    const forestDef = BIOME_DEFINITIONS.shadow_forest;
+    const cliffsDef = BIOME_DEFINITIONS.highland_cliffs;
+    const wetlandsDef = BIOME_DEFINITIONS.misty_wetlands;
 
     for (let i = 0; i < posAttr.count; i++) {
       const vx = posAttr.getX(i);
       const vz = posAttr.getZ(i);
-      const sample = this.heightfield.sampleTerrain(vx, vz);
-      posAttr.setY(i, sample.height);
-      if (sample.isWater) hasWater = true;
+      const sample = this.heightfield.sampleTerrainInto(vx, vz, _sampleScratch);
+      this.heightfield.sampleBiomeWeightsInto(vx, vz, _weightsScratch);
 
-      const vBiome = BIOME_DEFINITIONS[sample.biome];
-      let r = vBiome.groundColor[0];
-      let g = vBiome.groundColor[1];
-      let b = vBiome.groundColor[2];
+      posAttr.setY(i, sample.height);
+      // World-space finite-difference normal guarantees 0.000 normal discontinuity across chunk edges!
+      normAttr.setXYZ(i, sample.normal.x, sample.normal.y, sample.normal.z);
+      // Continuous world-space UVs so PBR soil/moss/rock textures tile seamlessly across borders!
+      uvAttr.setXY(i, vx * 0.14, vz * 0.14);
+
+      if (sample.height < OPEN_WORLD_WATER_LEVEL) hasWater = true;
+
+      // Smooth continuous biome albedo blending across all 4 biomes
+      const wP = _weightsScratch.moonlit_plains;
+      const wF = _weightsScratch.shadow_forest;
+      const wC = _weightsScratch.highland_cliffs;
+      const wW = _weightsScratch.misty_wetlands;
+
+      let r =
+        (plainsDef.groundColor[0] * wP +
+          forestDef.groundColor[0] * wF +
+          cliffsDef.groundColor[0] * wC +
+          wetlandsDef.groundColor[0] * wW) *
+        1.15;
+      let g =
+        (plainsDef.groundColor[1] * wP +
+          forestDef.groundColor[1] * wF +
+          cliffsDef.groundColor[1] * wC +
+          wetlandsDef.groundColor[1] * wW) *
+        1.15;
+      let b =
+        (plainsDef.groundColor[2] * wP +
+          forestDef.groundColor[2] * wF +
+          cliffsDef.groundColor[2] * wC +
+          wetlandsDef.groundColor[2] * wW) *
+        1.15;
+
+      const rockR =
+        (plainsDef.slopeRockColor[0] * wP +
+          forestDef.slopeRockColor[0] * wF +
+          cliffsDef.slopeRockColor[0] * wC +
+          wetlandsDef.slopeRockColor[0] * wW) *
+        1.2;
+      const rockG =
+        (plainsDef.slopeRockColor[1] * wP +
+          forestDef.slopeRockColor[1] * wF +
+          cliffsDef.slopeRockColor[1] * wC +
+          wetlandsDef.slopeRockColor[1] * wW) *
+        1.2;
+      const rockB =
+        (plainsDef.slopeRockColor[2] * wP +
+          forestDef.slopeRockColor[2] * wF +
+          cliffsDef.slopeRockColor[2] * wC +
+          wetlandsDef.slopeRockColor[2] * wW) *
+        1.2;
 
       if (sample.isWater) {
-        // Dark submerged lakebed
-        r = 0.07;
-        g = 0.14;
-        b = 0.21;
-      } else if (sample.padBlend > 0.78) {
-        // Leveled courtyard gravel/stone
-        r = 0.30;
-        g = 0.35;
-        b = 0.42;
-      } else if (sample.surfaceType === 'dirt') {
-        // Meandering earth trail
-        r = 0.32;
-        g = 0.26;
-        b = 0.21;
-      } else if (sample.slope > 0.30) {
-        const t = Math.min(1, (sample.slope - 0.30) / 0.32);
-        r = r + (vBiome.slopeRockColor[0] - r) * t;
-        g = g + (vBiome.slopeRockColor[1] - g) * t;
-        b = b + (vBiome.slopeRockColor[2] - b) * t;
+        // Shallow gravelly riverbed vs. dark submerged deep basin
+        const depthT = Math.min(1, sample.waterDepth / 1.1);
+        r = 0.14 + (0.06 - 0.14) * depthT;
+        g = 0.20 + (0.12 - 0.20) * depthT;
+        b = 0.24 + (0.19 - 0.24) * depthT;
+      } else if (sample.padBlend > 0.72) {
+        // Leveled estate courtyard gravel/stone plaza
+        const t = Math.min(1, (sample.padBlend - 0.72) / 0.24);
+        r = r + (0.36 - r) * t;
+        g = g + (0.41 - g) * t;
+        b = b + (0.48 - b) * t;
+      } else {
+        // Damp shoreline pebble band just above water level
+        const shoreDist = sample.height - OPEN_WORLD_WATER_LEVEL;
+        if (shoreDist < 0.55) {
+          const shoreT = 1.0 - Math.max(0, shoreDist / 0.55);
+          r = r + (0.20 - r) * shoreT * 0.65;
+          g = g + (0.25 - g) * shoreT * 0.65;
+          b = b + (0.28 - b) * shoreT * 0.65;
+        }
+        // Compacted warm earth/gravel trail along roadWeight
+        if (sample.roadWeight > 0.25 && shoreDist > 0.16) {
+          const roadT = Math.min(1, (sample.roadWeight - 0.25) / 0.55);
+          r = r + (0.44 - r) * roadT;
+          g = g + (0.37 - g) * roadT;
+          b = b + (0.30 - b) * roadT;
+        }
+        // Steep rocky strata on ridges & highland cliff faces
+        const rockSlopeThreshold = 0.28 - wC * 0.08;
+        if (sample.slope > rockSlopeThreshold) {
+          const t = Math.min(1, (sample.slope - rockSlopeThreshold) / 0.30);
+          r = r + (rockR - r) * t;
+          g = g + (rockG - g) * t;
+          b = b + (rockB - b) * t;
+        }
       }
 
-      colorArray[i * 3] = r;
-      colorArray[i * 3 + 1] = g;
-      colorArray[i * 3 + 2] = b;
+      colorArray[i * 3] = Math.min(1, r);
+      colorArray[i * 3 + 1] = Math.min(1, g);
+      colorArray[i * 3 + 2] = Math.min(1, b);
     }
 
+    posAttr.needsUpdate = true;
+    normAttr.needsUpdate = true;
+    uvAttr.needsUpdate = true;
     terrainGeo.setAttribute('color', new THREE.BufferAttribute(colorArray, 3));
-    terrainGeo.computeVertexNormals();
+    terrainGeo.computeBoundingSphere();
     disposableGeometries.push(terrainGeo);
 
     const terrainMesh = new THREE.Mesh(terrainGeo, this.terrainMaterial);
     terrainMesh.receiveShadow = true;
     chunkGroup.add(terrainMesh);
 
-    // 2. Flooded Valley Water Plane (only instantiated when chunk has submerged cells)
+    // 2. Water Plane strictly instantiated ONLY on chunks containing submerged vertices (< waterLevel)
     if (hasWater) {
-      const waterGeo = new THREE.PlaneGeometry(size, size, 1, 1);
+      const wSegs = 20;
+      const waterGeo = new THREE.PlaneGeometry(size, size, wSegs, wSegs);
       waterGeo.rotateX(-Math.PI * 0.5);
       waterGeo.translate(centerX, OPEN_WORLD_WATER_LEVEL, centerZ);
-      disposableGeometries.push(waterGeo);
-      const waterMesh = new THREE.Mesh(waterGeo, this.waterMaterial);
-      chunkGroup.add(waterMesh);
+      const wPos = waterGeo.attributes.position as THREE.BufferAttribute;
+      const depthArray = new Float32Array(wPos.count);
+      let anyWaterVertBelow = false;
+      for (let i = 0; i < wPos.count; i++) {
+        const wx = wPos.getX(i);
+        const wz = wPos.getZ(i);
+        const depth = OPEN_WORLD_WATER_LEVEL - this.heightfield.getHeight(wx, wz);
+        depthArray[i] = depth;
+        if (depth > 0) anyWaterVertBelow = true;
+      }
+      if (anyWaterVertBelow) {
+        waterGeo.setAttribute('aWaterDepth', new THREE.BufferAttribute(depthArray, 1));
+        waterGeo.computeBoundingSphere();
+        disposableGeometries.push(waterGeo);
+
+        const waterMesh = new THREE.Mesh(waterGeo, this.waterMaterial);
+        waterMesh.userData.skipNormalPass = true;
+        chunkGroup.add(waterMesh);
+      } else {
+        waterGeo.dispose();
+      }
     }
 
-    // 3. Procedural Buildings, Properties, Fences, Gates & Bridges (max 3 merged DCs)
+    // 3. Procedural Grounded Buildings, Stone Foundations, Timber, Slate Roofs & Kumiko Shoji
     const structures = buildChunkStructures(chunkX, chunkZ, this.heightfield);
-    if (structures.woodStoneGeometry) {
-      disposableGeometries.push(structures.woodStoneGeometry);
-      const mesh = new THREE.Mesh(structures.woodStoneGeometry, this.woodStoneMaterial);
+    if (structures.stoneGeometry) {
+      disposableGeometries.push(structures.stoneGeometry);
+      const mesh = new THREE.Mesh(structures.stoneGeometry, this.stoneMaterial);
       mesh.castShadow = true;
       mesh.receiveShadow = true;
+      chunkGroup.add(mesh);
+    }
+    if (structures.timberGeometry) {
+      disposableGeometries.push(structures.timberGeometry);
+      const mesh = new THREE.Mesh(structures.timberGeometry, this.timberMaterial);
+      mesh.castShadow = true;
+      mesh.receiveShadow = true;
+      mesh.userData.skipNormalPass = true;
       chunkGroup.add(mesh);
     }
     if (structures.roofSlateGeometry) {
@@ -432,24 +897,42 @@ export class OpenWorldChunkManager {
     if (structures.emissiveWarmGeometry) {
       disposableGeometries.push(structures.emissiveWarmGeometry);
       const mesh = new THREE.Mesh(structures.emissiveWarmGeometry, this.emissiveWarmMaterial);
+      // Emissive HDR shoji never triggers Sobel edge lines -> skip Pass 2 normal draw call!
+      mesh.userData.skipNormalPass = true;
       chunkGroup.add(mesh);
     }
 
     for (const obs of structures.obstacles) obstacles.push(obs);
 
-    // 3b. Dynamic Toggleable Lantern Cores (shared geometry + material swap on [F])
-    for (let i = 0; i < structures.lanternSpecs.length; i++) {
-      const lSpec = structures.lanternSpecs[i];
-      const coreMesh = new THREE.Mesh(
+    // 3b. Batched Toggleable Lantern Cores (at most 1 lit + 1 unlit InstancedMesh per chunk, skipped in Pass 2)
+    let litLanternInstanced: THREE.InstancedMesh | null = null;
+    let unlitLanternInstanced: THREE.InstancedMesh | null = null;
+    if (structures.lanternSpecs.length > 0) {
+      const cap = structures.lanternSpecs.length;
+      litLanternInstanced = new THREE.InstancedMesh(this.lanternCoreGeo, this.lanternLitMaterial, cap);
+      unlitLanternInstanced = new THREE.InstancedMesh(
         this.lanternCoreGeo,
-        lSpec.lit ? this.emissiveWarmMaterial : this.lanternUnlitMaterial
+        this.lanternUnlitMaterial,
+        cap
       );
-      coreMesh.position.set(lSpec.x, lSpec.y, lSpec.z);
-      chunkGroup.add(coreMesh);
-      lanterns.push({ spec: lSpec, mesh: coreMesh });
+      litLanternInstanced.userData.skipNormalPass = true;
+      unlitLanternInstanced.userData.skipNormalPass = true;
+      // Set bounding sphere around chunk center so frustum culling works accurately
+      const chunkSphere = new THREE.Sphere(
+        new THREE.Vector3(centerX, centerSample.height + 2, centerZ),
+        size * 0.85
+      );
+      litLanternInstanced.boundingSphere = chunkSphere.clone();
+      unlitLanternInstanced.boundingSphere = chunkSphere.clone();
+      chunkGroup.add(litLanternInstanced, unlitLanternInstanced);
+      instancedMeshes.push(litLanternInstanced, unlitLanternInstanced);
+
+      for (let i = 0; i < cap; i++) {
+        lanterns.push({ spec: structures.lanternSpecs[i], chunkKey: key });
+      }
     }
 
-    // 3c. Animated Double Wooden Property Gate (starts open on spawn chunk or swings cleanly on [F])
+    // 3c. Animated Double Wooden Property Gate (swings cleanly on [F])
     if (structures.gateSpec) {
       const gSpec = structures.gateSpec;
       const gateRoot = new THREE.Group();
@@ -459,14 +942,16 @@ export class OpenWorldChunkManager {
       const halfW = gSpec.width * 0.5;
       const leftPivot = new THREE.Group();
       leftPivot.position.set(-halfW, 0.68, 0);
-      const leftDoor = new THREE.Mesh(this.gateDoorGeo, this.woodStoneMaterial);
+      const leftDoor = new THREE.Mesh(this.gateDoorGeo, this.timberMaterial);
       leftDoor.position.set(halfW * 0.48, 0, 0);
+      leftDoor.userData.skipNormalPass = true;
       leftPivot.add(leftDoor);
 
       const rightPivot = new THREE.Group();
       rightPivot.position.set(halfW, 0.68, 0);
-      const rightDoor = new THREE.Mesh(this.gateDoorGeo, this.woodStoneMaterial);
+      const rightDoor = new THREE.Mesh(this.gateDoorGeo, this.timberMaterial);
       rightDoor.position.set(-halfW * 0.48, 0, 0);
+      rightDoor.userData.skipNormalPass = true;
       rightPivot.add(rightDoor);
 
       gateRoot.add(leftPivot, rightPivot);
@@ -489,6 +974,7 @@ export class OpenWorldChunkManager {
       pivot.position.set(bSpec.x, bSpec.y, bSpec.z);
       const bellMesh = new THREE.Mesh(this.bellBodyGeo, this.bellBronzeMaterial);
       bellMesh.position.y = -0.58;
+      bellMesh.userData.skipNormalPass = true;
       pivot.add(bellMesh);
       chunkGroup.add(pivot);
 
@@ -510,33 +996,79 @@ export class OpenWorldChunkManager {
       }
     }
 
-    // 4. Deterministic Natural Props: Instanced Tree Trunks + Layer-2 Canopy + Rocks
+    // 4. Deterministic Natural Props: Smoothly Blended Per-Biome Trees, Rocks & Shallow-River Stepping Stones
     const chunkRng = mulberry32(hash2DInt(chunkX, chunkZ, (this.heightfield.seed + 31337) | 0));
     const canopyPads: CanopyPadSpec[] = [];
     const treeMatrices: THREE.Matrix4[] = [];
     const rockMatrices: THREE.Matrix4[] = [];
+    const rockIsMossy: boolean[] = [];
     let minCanopyY = Infinity;
     let maxCanopyY = -Infinity;
 
-    const maxTrees = biomeDef.treeCount;
-    for (let i = 0; i < maxTrees * 2 && treeMatrices.length < maxTrees; i++) {
+    // Sample chunk center biome weights to compute blended prop budgets smoothly across borders
+    this.heightfield.sampleBiomeWeightsInto(centerX, centerZ, _weightsScratch);
+    const blendedTreeBudget = Math.round(
+      plainsDef.treeCount * _weightsScratch.moonlit_plains +
+        forestDef.treeCount * _weightsScratch.shadow_forest +
+        cliffsDef.treeCount * _weightsScratch.highland_cliffs +
+        wetlandsDef.treeCount * _weightsScratch.misty_wetlands
+    );
+    const blendedRockBudget = Math.round(
+      plainsDef.rockCount * _weightsScratch.moonlit_plains +
+        forestDef.rockCount * _weightsScratch.shadow_forest +
+        cliffsDef.rockCount * _weightsScratch.highland_cliffs +
+        wetlandsDef.rockCount * _weightsScratch.misty_wetlands
+    );
+    const blendedGrassBudget = Math.round(
+      plainsDef.grassTuftCount * _weightsScratch.moonlit_plains +
+        forestDef.grassTuftCount * _weightsScratch.shadow_forest +
+        cliffsDef.grassTuftCount * _weightsScratch.highland_cliffs +
+        wetlandsDef.grassTuftCount * _weightsScratch.misty_wetlands
+    );
+
+    const maxTrees = Math.max(4, blendedTreeBudget);
+    for (let i = 0; i < maxTrees * 3 && treeMatrices.length < maxTrees; i++) {
       const tx = minX + 2.5 + chunkRng() * (size - 5.0);
       const tz = minZ + 2.5 + chunkRng() * (size - 5.0);
       // Keep spawn area, initial camera behind hero, and sightline to starter estate unobstructed
       if (Math.hypot(tx, tz - 3.5) < 12.0) continue;
       if (Math.hypot(tx - 6.0, tz + 6.0) < 6.5) continue;
-      const sample = this.heightfield.sampleTerrain(tx, tz);
-      if (sample.isWater || sample.padBlend > 0.25 || sample.slope > 0.44 || sample.surfaceType === 'dirt') {
+      const sample = this.heightfield.sampleTerrainInto(tx, tz, _sampleScratch);
+      if (
+        sample.isWater ||
+        sample.height < OPEN_WORLD_WATER_LEVEL + 0.30 ||
+        sample.padBlend > 0.25 ||
+        sample.propertyId !== null ||
+        sample.slope > 0.44 ||
+        sample.roadWeight > 0.34
+      ) {
         continue;
       }
 
-      const scaleY = 0.78 + chunkRng() * 0.65;
-      const scaleXZ = 0.80 + chunkRng() * 0.45;
-      _dummy.position.set(tx, sample.height - 0.12, tz);
+      // Smoothly modulate local tree spawn acceptance & vertical silhouette by local biome weights
+      this.heightfield.sampleBiomeWeightsInto(tx, tz, _weightsScratch);
+      const localTreeAffinity =
+        (plainsDef.treeCount * _weightsScratch.moonlit_plains +
+          forestDef.treeCount * _weightsScratch.shadow_forest +
+          cliffsDef.treeCount * _weightsScratch.highland_cliffs +
+          wetlandsDef.treeCount * _weightsScratch.misty_wetlands) /
+        22.0;
+      if (chunkRng() > Math.min(1, localTreeAffinity * 1.15 + 0.12)) continue;
+
+      const trunkHeightBias =
+        plainsDef.trunkHeightScale * _weightsScratch.moonlit_plains +
+        forestDef.trunkHeightScale * _weightsScratch.shadow_forest +
+        cliffsDef.trunkHeightScale * _weightsScratch.highland_cliffs +
+        wetlandsDef.trunkHeightScale * _weightsScratch.misty_wetlands;
+      const isBambooLike = _weightsScratch.shadow_forest > 0.45 && chunkRng() < 0.55;
+
+      const scaleY = (0.78 + chunkRng() * 0.62) * trunkHeightBias * (isBambooLike ? 1.14 : 1.0);
+      const scaleXZ = (0.78 + chunkRng() * 0.42) * (isBambooLike ? 0.68 : 1.0);
+      _dummy.position.set(tx, sample.height - 0.16, tz);
       _dummy.rotation.set(
-        (chunkRng() - 0.5) * 0.10,
+        (chunkRng() - 0.5) * 0.08,
         chunkRng() * Math.PI * 2,
-        (chunkRng() - 0.5) * 0.10
+        (chunkRng() - 0.5) * 0.08
       );
       _dummy.scale.set(scaleXZ, scaleY, scaleXZ);
       _dummy.updateMatrix();
@@ -544,75 +1076,134 @@ export class OpenWorldChunkManager {
 
       obstacles.push({ x: tx, z: tz, radius: 0.42 * scaleXZ });
 
-      const topY = sample.height + 4.2 * scaleY;
-      const lowerY = sample.height + 2.85 * scaleY;
-      minCanopyY = Math.min(minCanopyY, lowerY - 0.4);
-      maxCanopyY = Math.max(maxCanopyY, topY + 0.6);
+      const topY = sample.height + 4.35 * scaleY;
+      const midY = sample.height + 3.05 * scaleY;
+      minCanopyY = Math.min(minCanopyY, midY - 0.45);
+      maxCanopyY = Math.max(maxCanopyY, topY + 0.55);
 
       canopyPads.push({
         x: tx,
         y: topY,
         z: tz,
-        rx: 1.55 * scaleXZ,
-        ry: 0.58 * scaleY,
-        rz: 1.55 * scaleXZ,
+        rx: 1.48 * Math.max(0.75, scaleXZ),
+        ry: 0.48 * scaleY,
+        rz: 1.48 * Math.max(0.75, scaleXZ),
       });
       canopyPads.push({
-        x: tx + (chunkRng() - 0.5) * 0.9,
-        y: lowerY,
-        z: tz + (chunkRng() - 0.5) * 0.9,
-        rx: 1.90 * scaleXZ,
-        ry: 0.52 * scaleY,
-        rz: 1.90 * scaleXZ,
+        x: tx + (chunkRng() - 0.5) * 1.15,
+        y: midY,
+        z: tz + (chunkRng() - 0.5) * 1.15,
+        rx: 1.78 * Math.max(0.75, scaleXZ),
+        ry: 0.42 * scaleY,
+        rz: 1.78 * Math.max(0.75, scaleXZ),
       });
     }
 
     if (treeMatrices.length > 0) {
       const trunkMesh = new THREE.InstancedMesh(this.trunkGeo, this.barkMaterial, treeMatrices.length);
+      trunkMesh.userData.skipNormalPass = true;
       for (let i = 0; i < treeMatrices.length; i++) {
         trunkMesh.setMatrixAt(i, treeMatrices[i]);
       }
       trunkMesh.instanceMatrix.needsUpdate = true;
       trunkMesh.computeBoundingSphere();
       chunkGroup.add(trunkMesh);
+      instancedMeshes.push(trunkMesh);
     }
 
-    const maxRocks = biomeDef.rockCount;
+    // Biome rocks: craggy tall outcrops in highland_cliffs, mossy boulders in shadow_forest, sparse stones in plains
+    const maxRocks = Math.max(5, blendedRockBudget);
     for (let i = 0; i < maxRocks * 2 && rockMatrices.length < maxRocks; i++) {
       const rx = minX + 2.0 + chunkRng() * (size - 4.0);
       const rz = minZ + 2.0 + chunkRng() * (size - 4.0);
-      if (Math.hypot(rx, rz - 2) < 4.0) continue;
-      const sample = this.heightfield.sampleTerrain(rx, rz);
-      if (sample.padBlend > 0.35 || sample.surfaceType === 'dirt') continue;
+      if (Math.hypot(rx, rz - 2) < 4.5) continue;
+      const sample = this.heightfield.sampleTerrainInto(rx, rz, _sampleScratch);
+      if (
+        sample.isDeepWater ||
+        sample.padBlend > 0.32 ||
+        sample.propertyId !== null ||
+        sample.roadWeight > 0.34
+      ) {
+        continue;
+      }
 
-      const s = 0.55 + chunkRng() * 1.15;
-      _dummy.position.set(rx, sample.height + s * 0.22, rz);
-      _dummy.rotation.set(chunkRng() * Math.PI, chunkRng() * Math.PI, chunkRng() * Math.PI);
-      _dummy.scale.set(s * (0.9 + chunkRng() * 0.4), s * 0.68, s * (0.9 + chunkRng() * 0.4));
-      _dummy.updateMatrix();
-      rockMatrices.push(_dummy.matrix.clone());
-      obstacles.push({ x: rx, z: rz, radius: s * 0.72 });
+      this.heightfield.sampleBiomeWeightsInto(rx, rz, _weightsScratch);
+      const rockBias =
+        plainsDef.rockScaleBias * _weightsScratch.moonlit_plains +
+        forestDef.rockScaleBias * _weightsScratch.shadow_forest +
+        cliffsDef.rockScaleBias * _weightsScratch.highland_cliffs +
+        wetlandsDef.rockScaleBias * _weightsScratch.misty_wetlands;
+
+      const isShallowSteppingStone = sample.isShallowWater && sample.waterDepth <= 0.55;
+      if (isShallowSteppingStone) {
+        // Low flat stepping stone protruding gently above shallow river surface (non-blocking)
+        const flatS = 0.65 + chunkRng() * 0.45;
+        _dummy.position.set(rx, OPEN_WORLD_WATER_LEVEL - 0.04, rz);
+        _dummy.rotation.set(0, chunkRng() * Math.PI * 2, 0);
+        _dummy.scale.set(flatS * 1.15, 0.24, flatS * 0.95);
+        _dummy.updateMatrix();
+        rockMatrices.push(_dummy.matrix.clone());
+        rockIsMossy.push(true);
+      } else {
+        const s = (0.55 + chunkRng() * 1.05) * rockBias;
+        const heightScale = _weightsScratch.highland_cliffs > 0.4 ? 1.15 : 0.68;
+        _dummy.position.set(rx, sample.height + s * 0.14, rz);
+        _dummy.rotation.set(chunkRng() * Math.PI, chunkRng() * Math.PI, chunkRng() * Math.PI);
+        _dummy.scale.set(s * (0.9 + chunkRng() * 0.4), s * heightScale, s * (0.9 + chunkRng() * 0.4));
+        _dummy.updateMatrix();
+        rockMatrices.push(_dummy.matrix.clone());
+        rockIsMossy.push(_weightsScratch.shadow_forest > 0.38 || _weightsScratch.misty_wetlands > 0.38);
+        obstacles.push({ x: rx, z: rz, radius: s * 0.68 });
+      }
+    }
+
+    // Extra flat stepping stones in shallow river chunks (misty_wetlands crossings)
+    if (hasWater) {
+      let placedStepping = 0;
+      for (let i = 0; i < 24 && placedStepping < 6; i++) {
+        const sx = minX + 3.0 + chunkRng() * (size - 6.0);
+        const sz = minZ + 3.0 + chunkRng() * (size - 6.0);
+        const s = this.heightfield.sampleTerrainInto(sx, sz, _sampleScratch);
+        if (s.isShallowWater && s.waterDepth >= 0.08 && s.waterDepth <= 0.55 && s.padBlend < 0.2) {
+          const flatS = 0.72 + chunkRng() * 0.38;
+          _dummy.position.set(sx, OPEN_WORLD_WATER_LEVEL - 0.03, sz);
+          _dummy.rotation.set(0, chunkRng() * Math.PI * 2, 0);
+          _dummy.scale.set(flatS * 1.15, 0.22, flatS * 0.92);
+          _dummy.updateMatrix();
+          rockMatrices.push(_dummy.matrix.clone());
+          rockIsMossy.push(true);
+          placedStepping++;
+        }
+      }
     }
 
     if (rockMatrices.length > 0) {
       const rockMesh = new THREE.InstancedMesh(this.rockGeo, this.rockMaterial, rockMatrices.length);
+      rockMesh.userData.skipNormalPass = true;
       for (let i = 0; i < rockMatrices.length; i++) {
         rockMesh.setMatrixAt(i, rockMatrices[i]);
-        const shade = 0.8 + (i % 5) * 0.08;
-        _tmpColor.setRGB(shade, shade * 1.03, shade * 1.08);
+        const shade = 0.78 + (i % 5) * 0.08;
+        if (rockIsMossy[i]) {
+          // Mossy forest / wetland stone tint
+          _tmpColor.setRGB(shade * 0.86, shade * 1.06, shade * 0.98);
+        } else {
+          // Crisp nocturnal highland granite tint
+          _tmpColor.setRGB(shade * 0.96, shade * 1.02, shade * 1.12);
+        }
         rockMesh.setColorAt(i, _tmpColor);
       }
       rockMesh.instanceMatrix.needsUpdate = true;
       if (rockMesh.instanceColor) rockMesh.instanceColor.needsUpdate = true;
       rockMesh.computeBoundingSphere();
       chunkGroup.add(rockMesh);
+      instancedMeshes.push(rockMesh);
     }
 
-    // 5. Layer-2 Local Chunk 3D Overlapping `I` Grass Field strictly seated on TerrainHeightfield
+    // 5. Layer-2 Local Chunk 3D Overlapping `I` Grass Field strictly cleared of roads, courtyards & water
     const grassField = new CharacterGrassField({
       lightRegistry: this.lightRegistry,
       foliageAtlas: this.foliageAtlas,
-      grassCount: biomeDef.grassTuftCount,
+      grassCount: blendedGrassBudget,
       seed: hash2DInt(chunkX, chunkZ, (this.heightfield.seed + 5511) | 0),
       areaBounds: { minX: minX + 0.5, maxX: maxX - 0.5, minZ: minZ + 0.5, maxZ: maxZ - 0.5 },
       maxDrawDistance: 40.0,
@@ -620,29 +1211,37 @@ export class OpenWorldChunkManager {
       tipColorHex: biomeDef.grassTipHex,
       getHeight: (x, z) => this.heightfield.getHeight(x, z),
       isExcluded: (x, z) => {
-        const s = this.heightfield.sampleTerrain(x, z);
-        return s.isWater || s.padBlend > 0.65 || s.slope > 0.44 || s.surfaceType === 'dirt';
+        const s = this.heightfield.sampleTerrainInto(x, z, _sampleScratch);
+        // Allow riverbank reeds/grass slightly closer to shallow riverbanks in misty_wetlands
+        const minWaterClearance = s.biome === 'misty_wetlands' ? 0.04 : 0.18;
+        return (
+          s.isWater ||
+          s.height < OPEN_WORLD_WATER_LEVEL + minWaterClearance ||
+          s.padBlend > 0.58 ||
+          s.slope > 0.42 ||
+          s.roadWeight > 0.34
+        );
       },
     });
     grassField.setWindIntensity(this.windIntensity);
     grassField.setWireframe(this.wireframeEnabled);
     chunkGroup.add(grassField.mesh);
 
-    // 6. Layer-2 Local Chunk 3D Canopy Character Cloud (1 DC per chunk)
+    // 6. Layer-2 Local Chunk 3D Canopy Character Cloud (1 DC per chunk, frustum culled)
     let canopyCloud: CharacterCanopyCloud | null = null;
     if (canopyPads.length > 0) {
       canopyCloud = new CharacterCanopyCloud({
         lightRegistry: this.lightRegistry,
         foliageAtlas: this.foliageAtlas,
         pads: canopyPads,
-        count: Math.min(canopyPads.length * 16, 420),
+        count: Math.min(canopyPads.length * 14, 380),
         seed: hash2DInt(chunkX, chunkZ, (this.heightfield.seed + 9923) | 0),
         minHeightY: Number.isFinite(minCanopyY) ? minCanopyY : 2.0,
         heightSpanY: Math.max(1.5, maxCanopyY - minCanopyY),
         baseColorHex: biomeDef.canopyBaseHex,
         tipColorHex: biomeDef.canopyTipHex,
-        glyphScale: 0.30,
-        maxDrawDistance: 86.0,
+        glyphScale: 0.24,
+        maxDrawDistance: 84.0,
       });
       canopyCloud.setWindIntensity(this.windIntensity);
       canopyCloud.setWireframe(this.wireframeEnabled);
@@ -657,15 +1256,25 @@ export class OpenWorldChunkManager {
       biome: centerSample.biome,
       group: chunkGroup,
       disposableGeometries,
+      instancedMeshes,
+      litLanternInstanced,
+      unlitLanternInstanced,
       grassField,
       canopyCloud,
       obstacles,
       lanterns,
+      fountains: structures.fountains,
+      braziers: structures.braziers,
+      banners: structures.banners,
       gate,
       bell,
       property,
     };
+    this.syncChunkLanternInstances(loaded);
     this.chunks.set(key, loaded);
+    if (structures.fountains.length > 0 || structures.braziers.length > 0 || structures.banners.length > 0) {
+      this.rebuildCinematicProps();
+    }
 
     this.onChunkLoadedCb?.({
       key,
@@ -684,8 +1293,11 @@ export class OpenWorldChunkManager {
     this.group.remove(chunk.group);
     chunk.grassField?.dispose();
     chunk.canopyCloud?.dispose();
-    for (const geo of chunk.disposableGeometries) {
-      geo.dispose();
+    for (let i = 0; i < chunk.instancedMeshes.length; i++) {
+      chunk.instancedMeshes[i].dispose();
+    }
+    for (let i = 0; i < chunk.disposableGeometries.length; i++) {
+      chunk.disposableGeometries[i].dispose();
     }
     chunk.group.clear();
   }
@@ -741,6 +1353,16 @@ export class OpenWorldChunkManager {
           out.push({ x: l.spec.x, y: l.spec.y, z: l.spec.z, distSq });
         }
       }
+      // Include active Iron Braziers so flickering fire reflects dynamically onto wet flagstones
+      for (let i = 0; i < chunk.braziers.length; i++) {
+        const b = chunk.braziers[i];
+        const dx = b.x - worldX;
+        const dz = b.z - worldZ;
+        const distSq = dx * dx + dz * dz;
+        if (distSq <= 42 * 42) {
+          out.push({ x: b.x, y: b.y + 1.65 * (b.scale ?? 1.0), z: b.z, distSq });
+        }
+      }
     }
     out.sort((a, b) => a.distSq - b.distSq);
     if (out.length > maxCount) {
@@ -750,22 +1372,27 @@ export class OpenWorldChunkManager {
 
   public toggleLantern(lantern: InteractiveLanternHandle): boolean {
     lantern.spec.lit = !lantern.spec.lit;
-    lantern.mesh.material = lantern.spec.lit
-      ? this.emissiveWarmMaterial
-      : this.lanternUnlitMaterial;
+    const chunk = this.chunks.get(lantern.chunkKey);
+    if (chunk) {
+      this.syncChunkLanternInstances(chunk);
+    }
     return lantern.spec.lit;
   }
 
   public lightAllLanternsForProperty(propertyId: string): number {
     let litCount = 0;
     for (const chunk of this.chunks.values()) {
+      let dirty = false;
       for (let i = 0; i < chunk.lanterns.length; i++) {
         const l = chunk.lanterns[i];
         if (l.spec.propertyId === propertyId && !l.spec.lit) {
           l.spec.lit = true;
-          l.mesh.material = this.emissiveWarmMaterial;
+          dirty = true;
           litCount++;
         }
+      }
+      if (dirty) {
+        this.syncChunkLanternInstances(chunk);
       }
     }
     return litCount;
@@ -804,7 +1431,6 @@ export class OpenWorldChunkManager {
     let bestDist = Number.POSITIVE_INFINITY;
     let bestX = worldX;
     let bestZ = worldZ;
-    // Sample lightweight 8-direction ring at 6m & 14m to locate nearby valley water for spatial audio
     const radii = [5, 11, 18];
     for (let rIdx = 0; rIdx < radii.length; rIdx++) {
       const r = radii[rIdx];
@@ -825,9 +1451,6 @@ export class OpenWorldChunkManager {
     return bestDist < Number.POSITIVE_INFINITY ? { dist: bestDist, x: bestX, z: bestZ } : null;
   }
 
-  /**
-   * Returns the PropertyMetadata if the player is inside a property lot, marking it discovered.
-   */
   public getActivePropertyAt(worldX: number, worldZ: number): PropertyMetadata | null {
     for (const chunk of this.chunks.values()) {
       const prop = chunk.property;
@@ -841,9 +1464,6 @@ export class OpenWorldChunkManager {
     return null;
   }
 
-  /**
-   * Marks the nearest property within interaction distance as visited & lights its lanterns.
-   */
   public interactWithNearestProperty(worldX: number, worldZ: number): PropertyMetadata | null {
     const active = this.getActivePropertyAt(worldX, worldZ);
     if (!active) return null;
@@ -864,28 +1484,23 @@ export class OpenWorldChunkManager {
     return count;
   }
 
-  /**
-   * Generates a live 13×7 ASCII minimap around the player displaying terrain elevation/water,
-   * biomes, properties (`S`/`C`/`F`/`P`), and player facing arrow.
-   */
   public renderDynamicMinimap(worldX: number, worldZ: number, facingYaw: number): string {
     const cols = 13;
     const rows = 7;
-    const step = 6.5; // 6.5 m per minimap cell (~84m x 45m radar window)
+    const step = 6.5;
     const halfCols = Math.floor(cols / 2);
     const halfRows = Math.floor(rows / 2);
 
-    // Facing arrow from world yaw (0 = +Z South, PI = -Z North)
     const normYaw = ((facingYaw % (Math.PI * 2)) + Math.PI * 2) % (Math.PI * 2);
     let playerArrow = '@';
     if (normYaw >= Math.PI * 0.75 && normYaw < Math.PI * 1.25) {
-      playerArrow = '^'; // North (-Z)
+      playerArrow = '^';
     } else if (normYaw >= Math.PI * 0.25 && normYaw < Math.PI * 0.75) {
-      playerArrow = '>'; // East (+X)
+      playerArrow = '>';
     } else if (normYaw >= Math.PI * 1.25 && normYaw < Math.PI * 1.75) {
-      playerArrow = '<'; // West (-X)
+      playerArrow = '<';
     } else {
-      playerArrow = 'v'; // South (+Z)
+      playerArrow = 'v';
     }
 
     const lines: string[] = [];
@@ -911,17 +1526,24 @@ export class OpenWorldChunkManager {
         const sample = this.heightfield.sampleTerrain(sx, sz);
 
         if (sample.propertyId) {
-          const cx = Math.floor(sx / OPEN_WORLD_CHUNK_SIZE);
-          const cz = Math.floor(sz / OPEN_WORLD_CHUNK_SIZE);
-          const spec = this.heightfield.getChunkPropertySpec(cx, cz);
+          const parts = sample.propertyId.split('_');
+          const pCx = parts.length === 3 ? Number(parts[1]) : Math.floor(sx / OPEN_WORLD_CHUNK_SIZE);
+          const pCz = parts.length === 3 ? Number(parts[2]) : Math.floor(sz / OPEN_WORLD_CHUNK_SIZE);
+          const spec = this.heightfield.getChunkPropertySpec(pCx, pCz);
           const sym =
-            spec?.type === 'Santuário'
-              ? 'S'
-              : spec?.type === 'Casa de Chá'
-                ? 'H'
-                : spec?.type === 'Fazenda Noturna'
-                  ? 'F'
-                  : 'G';
+            spec?.archetype === 'grand_pagoda_shrine'
+              ? 'P'
+              : spec?.archetype === 'hamlet_village'
+                ? 'V'
+                : spec?.archetype === 'forest_hermit_hut'
+                  ? 'C'
+                  : spec?.archetype === 'ancient_ruins'
+                    ? 'R'
+                    : spec?.archetype === 'watchtower_outpost'
+                      ? 'T'
+                      : spec?.archetype === 'river_crossing'
+                        ? 'B'
+                        : 'H';
           line += sym;
         } else if (sample.isWater) {
           line += '~';
@@ -959,6 +1581,7 @@ export class OpenWorldChunkManager {
 
   public setWindIntensity(intensity: number): void {
     this.windIntensity = Math.max(0, Math.min(3.0, intensity));
+    this.cinematicProps.setWindStrength(this.windIntensity * 0.72);
     for (const chunk of this.chunks.values()) {
       chunk.grassField?.setWindIntensity(this.windIntensity);
       chunk.canopyCloud?.setWindIntensity(this.windIntensity);
@@ -969,9 +1592,11 @@ export class OpenWorldChunkManager {
     this.wireframeEnabled = wireframe;
     this.terrainMaterial.wireframe = wireframe;
     this.waterMaterial.wireframe = wireframe;
-    this.woodStoneMaterial.wireframe = wireframe;
+    this.stoneMaterial.wireframe = wireframe;
+    this.timberMaterial.wireframe = wireframe;
     this.roofSlateMaterial.wireframe = wireframe;
-    this.emissiveWarmMaterial.wireframe = wireframe;
+    this.emissiveFx.setWireframe(wireframe);
+    this.cinematicProps.setWireframe(wireframe);
     this.barkMaterial.wireframe = wireframe;
     this.rockMaterial.wireframe = wireframe;
     for (const chunk of this.chunks.values()) {
@@ -982,6 +1607,45 @@ export class OpenWorldChunkManager {
 
   public getBiomeAt(worldX: number, worldZ: number): BiomeId {
     return this.heightfield.sampleTerrain(worldX, worldZ).biome;
+  }
+
+  public triggerWaterRipple(
+    x: number,
+    z: number,
+    elapsedTime: number,
+    strength = 1.0,
+    minInterval = 0.14
+  ): void {
+    if (this.disposed) return;
+    if (elapsedTime - this.lastRippleTime < minInterval) return;
+    this.lastRippleTime = elapsedTime;
+    this.nextRippleIdx = pushWaterRipple(
+      this.rippleSlots,
+      this.nextRippleIdx,
+      x,
+      z,
+      elapsedTime,
+      strength
+    );
+    for (let i = 0; i < this.rippleSlots.length; i++) {
+      const s = this.rippleSlots[i];
+      this.rippleUniformVecs[i].set(s.x, s.z, s.startTime, s.strength);
+    }
+  }
+
+  public setPlayerWaterState(
+    x: number,
+    y: number,
+    z: number,
+    yaw: number,
+    speed: number,
+    glow = 0
+  ): void {
+    if (this.disposed) return;
+    (this.waterMaterial.uniforms.uPlayerPos.value as THREE.Vector3).set(x, y, z);
+    (this.waterMaterial.uniforms.uPlayerFacing.value as THREE.Vector2).set(Math.sin(yaw), Math.cos(yaw));
+    this.waterMaterial.uniforms.uPlayerSpeed.value = speed;
+    this.waterMaterial.uniforms.uPlayerGlow.value = glow;
   }
 
   public dispose(): void {
@@ -1003,13 +1667,22 @@ export class OpenWorldChunkManager {
     this.bellBodyGeo.dispose();
     this.terrainMaterial.dispose();
     this.waterMaterial.dispose();
-    this.woodStoneMaterial.dispose();
+    this.stoneMaterial.dispose();
+    this.timberMaterial.dispose();
     this.roofSlateMaterial.dispose();
-    this.emissiveWarmMaterial.dispose();
+    this.emissiveFx.dispose();
+    this.cinematicProps.dispose();
+    this.lanternLitMaterial.dispose();
     this.lanternUnlitMaterial.dispose();
     this.bellBronzeMaterial.dispose();
     this.barkMaterial.dispose();
     this.rockMaterial.dispose();
+    if (this.ownsPbrTextures) {
+      this.pbrTextures.dispose();
+    }
+    if (this.ownsSurfaceBundle) {
+      this.surfaceBundle.dispose();
+    }
     this.group.clear();
   }
 }

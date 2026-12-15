@@ -1,6 +1,7 @@
 import * as THREE from 'three';
 import { mergeGeometries } from 'three/addons/utils/BufferGeometryUtils.js';
-import { SceneLightRegistry } from './AsciiSurfaceMaterial';
+import type { SceneLightRegistry } from './AsciiSurfaceMaterial';
+import type { GlyphAtlasGenerator } from './GlyphAtlasGenerator';
 
 export type AuraPreset = 'GOLDEN_FLAME' | 'SPECTRAL_BLUE';
 
@@ -184,12 +185,19 @@ const SHOJI_FRAG = /* glsl */ `
     float fiberCoarse = vnoise(vUv * vec2(18.0, 22.0));
     float fiberFine = vnoise(vUv * vec2(68.0, 84.0) + vec2(fiberCoarse * 1.4));
     float fiberLines = vnoise(vec2(vUv.x * 120.0, vUv.y * 14.0));
-    float paperTex = 0.84 + fiberCoarse * 0.14 + fiberFine * 0.08 + fiberLines * 0.05;
+    float paperTex = 0.82 + fiberCoarse * 0.14 + fiberFine * 0.10 + fiberLines * 0.06;
 
-    vec2 centered = (vUv - vec2(0.5, 0.44)) * vec2(1.55, 1.42);
+    // Panel-wide warm hearth radial glow centered lower-middle
+    vec2 centered = (vUv - vec2(0.5, 0.42)) * vec2(1.48, 1.38);
     float radialDist = clamp(length(centered), 0.0, 1.0);
-    float verticalHeat = smoothstep(0.0, 0.55, vUv.y) * (1.0 - smoothstep(0.72, 1.0, vUv.y) * 0.35);
-    float coreWeight = clamp((1.0 - radialDist * 0.82) * (0.62 + 0.38 * verticalHeat), 0.0, 1.0);
+    float verticalHeat = smoothstep(0.02, 0.48, vUv.y) * (1.0 - smoothstep(0.70, 1.0, vUv.y) * 0.42);
+    float panelHeat = clamp((1.0 - pow(radialDist, 1.25) * 0.88) * (0.58 + 0.42 * verticalHeat), 0.0, 1.0);
+
+    // Per-pane kumiko shadow & soft inner lantern warmth
+    vec2 cellUv = fract(vUv * uGridCount);
+    vec2 cellDelta = (cellUv - 0.5) * 2.0;
+    float cellGlow = clamp(1.0 - dot(cellDelta, cellDelta) * 0.34, 0.25, 1.0);
+    float coreWeight = clamp(panelHeat * (0.70 + 0.30 * cellGlow), 0.0, 1.0);
 
     float candlePulse =
       1.0 +
@@ -197,30 +205,29 @@ const SHOJI_FRAG = /* glsl */ `
       sin(uTime * 9.7 + vWorldPos.z * 0.9) * 0.022 +
       sin(uTime * 16.3) * 0.01;
 
-    vec3 paperGlow = mix(uEdgeColor, uCoreColor, pow(coreWeight, 0.85)) * paperTex * candlePulse;
+    vec3 paperGlow = mix(uEdgeColor, uCoreColor, pow(coreWeight, 0.92)) * paperTex * candlePulse;
 
     // Crisp Kumiko wooden lattice mullions tuned to stay clearly legible in Micro-ASCII
-    vec2 cellUv = fract(vUv * uGridCount);
     vec2 distEdge = min(cellUv, 1.0 - cellUv);
-    float barX = 1.0 - smoothstep(0.048, 0.072, distEdge.x);
-    float barY = 1.0 - smoothstep(0.054, 0.082, distEdge.y);
+    float barX = 1.0 - smoothstep(0.052, 0.078, distEdge.x);
+    float barY = 1.0 - smoothstep(0.058, 0.088, distEdge.y);
 
     vec2 panelEdge = min(vUv, 1.0 - vUv);
     float outerFrame = max(
-      1.0 - smoothstep(0.036, 0.052, panelEdge.x),
-      1.0 - smoothstep(0.040, 0.058, panelEdge.y)
+      1.0 - smoothstep(0.040, 0.058, panelEdge.x),
+      1.0 - smoothstep(0.044, 0.064, panelEdge.y)
     );
     float frameMask = clamp(max(max(barX, barY), outerFrame), 0.0, 1.0);
 
-    float mullionShadowX = smoothstep(0.05, 0.19, distEdge.x);
-    float mullionShadowY = smoothstep(0.06, 0.22, distEdge.y);
-    float contactShade = mix(0.52, 1.0, mullionShadowX * mullionShadowY);
+    float mullionShadowX = smoothstep(0.05, 0.24, distEdge.x);
+    float mullionShadowY = smoothstep(0.06, 0.26, distEdge.y);
+    float contactShade = mix(0.42, 1.0, mullionShadowX * mullionShadowY);
 
     float lowerKick = 1.0 - smoothstep(0.09, 0.13, vUv.y);
     frameMask = max(frameMask, lowerKick * 0.96);
 
-    vec3 shadedPaper = paperGlow * contactShade;
-    vec3 woodColor = uFrameColor * (0.75 + 0.25 * coreWeight);
+    vec3 shadedPaper = mix(uEdgeColor * 0.72, paperGlow, contactShade);
+    vec3 woodColor = uFrameColor * (0.78 + 0.22 * coreWeight);
     vec3 col = mix(shadedPaper, woodColor, frameMask);
 
     float fogFactor = 1.0 - exp(-uFogDensity * uFogDensity * vViewDist * vViewDist);
@@ -404,6 +411,8 @@ const SLASH_ARC_VERT = /* glsl */ `
 const SLASH_ARC_FRAG = /* glsl */ `
   precision highp float;
 
+  uniform sampler2D uSpellAtlas;
+  uniform float uHasAtlas;
   uniform float uProgress;
   uniform float uStrength;
   uniform float uDirection;
@@ -418,25 +427,51 @@ const SLASH_ARC_FRAG = /* glsl */ `
     return fract(p.x * p.y);
   }
 
+  float sampleSlashGlyph(float idx, vec2 cellUv) {
+    if (cellUv.x < 0.06 || cellUv.x > 0.94 || cellUv.y < 0.05 || cellUv.y > 0.95) return 0.0;
+    vec2 inset = (cellUv - vec2(0.06, 0.05)) / vec2(0.88, 0.90);
+    float u = (clamp(floor(idx + 0.5), 0.0, 15.0) + clamp(inset.x, 0.02, 0.98)) / 16.0;
+    float v = clamp(inset.y, 0.02, 0.98);
+    return smoothstep(0.24, 0.60, texture2D(uSpellAtlas, vec2(u, v)).r);
+  }
+
   void main() {
     float arcU = uDirection >= 0.0 ? vUv.x : (1.0 - vUv.x);
     float head = clamp(uProgress * 1.48, 0.0, 1.25);
     float tail = clamp((uProgress - 0.16) * 1.38, 0.0, 1.05);
 
-    float inSpan = smoothstep(tail - 0.16, tail + 0.08, arcU) * (1.0 - smoothstep(head - 0.06, head + 0.04, arcU));
+    float inSpan = smoothstep(tail - 0.14, tail + 0.08, arcU) * (1.0 - smoothstep(head - 0.05, head + 0.04, arcU));
     float headHot = exp(-pow((arcU - min(head, 0.98)) / 0.11, 2.0));
 
-    // Crisp outer razor edge fading smoothly inward
-    float radialProfile = smoothstep(0.0, 0.45, vUv.y) * (1.0 - smoothstep(0.88, 1.0, vUv.y));
-    float outerRazor = smoothstep(0.68, 0.94, vUv.y);
-    float streak = 0.78 + 0.22 * sin(arcU * 38.0 + vUv.y * 14.0);
-    float grain = 0.88 + 0.12 * hash21(floor(vec2(arcU * 44.0, vUv.y * 16.0)));
+    // Crisp outer razor edge + multi-row ASCII glyph bands inside the slash ribbon
+    float radialProfile = smoothstep(0.02, 0.34, vUv.y) * (1.0 - smoothstep(0.90, 1.0, vUv.y));
+    float outerRazor = smoothstep(0.76, 0.94, vUv.y);
 
-    float alpha = inSpan * radialProfile * (0.62 + 0.38 * outerRazor) * uStrength;
-    if (alpha < 0.025) discard;
+    float glyphPattern = 1.0;
+    if (uHasAtlas > 0.5) {
+      vec2 grid = vec2(arcU * 26.0 - uProgress * 6.0, vUv.y * 4.0);
+      vec2 cid = floor(grid);
+      vec2 cuv = fract(grid);
+      float h = hash21(cid);
+      // Outer row: razor slashes / \ = *, inner rows: dense fire glyphs # % 8 0
+      float gIdx = 11.0;
+      if (vUv.y > 0.72) {
+        gIdx = h < 0.34 ? 3.0 : (h < 0.66 ? 2.0 : 14.0);
+      } else if (vUv.y > 0.36) {
+        gIdx = h < 0.28 ? 11.0 : (h < 0.56 ? 12.0 : (h < 0.80 ? 10.0 : 9.0));
+      } else {
+        gIdx = h < 0.45 ? 14.0 : (h < 0.78 ? 15.0 : 1.0);
+      }
+      float ink = sampleSlashGlyph(gIdx, cuv);
+      // Combine razor edge gleam with crisp individual ASCII characters
+      glyphPattern = max(ink * 1.15, outerRazor * 0.78);
+    }
 
-    vec3 col = mix(uOuterColor, uCoreColor, clamp(outerRazor * 0.65 + headHot * 0.75, 0.0, 1.0));
-    col *= streak * grain * (1.05 + 0.55 * headHot);
+    float alpha = inSpan * radialProfile * glyphPattern * uStrength;
+    if (alpha < 0.03) discard;
+
+    vec3 col = mix(uOuterColor, uCoreColor, clamp(outerRazor * 0.68 + headHot * 0.72, 0.0, 1.0));
+    col *= (0.94 + 0.38 * headHot);
     gl_FragColor = vec4(col, clamp(alpha, 0.0, 0.96));
   }
 `;
@@ -669,9 +704,10 @@ export class EmissiveFxBuilder {
         uniforms: {
           uTime: { value: 0 },
           uGridCount: { value: new THREE.Vector2(gridX, gridY) },
-          uCoreColor: { value: new THREE.Color(1.36, 1.05, 0.52) },
-          uEdgeColor: { value: new THREE.Color(0.76, 0.30, 0.07) },
-          uFrameColor: { value: new THREE.Color(0x080402) },
+          // True golden-amber core (#ffd275) darkening cleanly to burnt orange (#b84a12) at lattice edges
+          uCoreColor: { value: new THREE.Color(0xffd275).multiplyScalar(1.06) },
+          uEdgeColor: { value: new THREE.Color(0xb84a12).multiplyScalar(0.84) },
+          uFrameColor: { value: new THREE.Color(0x0a0503) },
           uFogColor: { value: new THREE.Color(fogHex) },
           uFogDensity: { value: fogDensity },
         },
@@ -817,14 +853,14 @@ export class EmissiveFxBuilder {
 
     const ringMat = this.trackMat(
       new THREE.MeshBasicMaterial({
-        color: new THREE.Color(1.48, 1.04, 0.34),
+        color: new THREE.Color(1.12, 0.84, 0.28),
         toneMapped: false,
       })
     );
     this.haloRingMaterials.push(ringMat);
 
     const ringMesh = new THREE.Mesh(
-      this.trackGeo(new THREE.TorusGeometry(hatRadius, 0.017, 12, 42)),
+      this.trackGeo(new THREE.TorusGeometry(hatRadius, 0.011, 10, 42)),
       ringMat
     );
     ringMesh.rotation.x = Math.PI * 0.5;
@@ -841,9 +877,9 @@ export class EmissiveFxBuilder {
         toneMapped: false,
         uniforms: {
           uTime: { value: 0 },
-          uCoreColor: { value: new THREE.Color(1.58, 1.08, 0.34) },
-          uOuterColor: { value: new THREE.Color(1.38, 0.44, 0.08) },
-          uIntensity: { value: 0.84 },
+          uCoreColor: { value: new THREE.Color(1.24, 0.84, 0.26) },
+          uOuterColor: { value: new THREE.Color(1.06, 0.36, 0.07) },
+          uIntensity: { value: 0.72 },
         },
       })
     );
@@ -925,7 +961,7 @@ export class EmissiveFxBuilder {
     glowingEdge.position.set(0.024, 1.04, 0);
     sword.add(glowingEdge);
 
-    const bladeLight = new THREE.PointLight(0xff5e9c, 4.4, 6.0, 1.75);
+    const bladeLight = new THREE.PointLight(0xff8f1f, 6.8, 7.2, 1.6);
     bladeLight.position.copy(worldBladePos);
     scene.add(bladeLight);
     this.heroBladeThreeLight = bladeLight;
@@ -933,10 +969,10 @@ export class EmissiveFxBuilder {
     this.lightRegistry.registerPointLight({
       id: 'heroKatanaGlow',
       position: worldBladePos,
-      color: 0xff5e9c,
-      intensity: 0.85,
-      distance: 6.0,
-      decay: 1.7,
+      color: 0xff8f1f,
+      intensity: 1.45,
+      distance: 7.2,
+      decay: 1.55,
     });
 
     return sword;
@@ -1059,25 +1095,25 @@ export class EmissiveFxBuilder {
         spec.position.z
       );
 
-      const threeLight = new THREE.PointLight(0xffa43c, 13.0, 12.0, 1.6);
+      const threeLight = new THREE.PointLight(0xffa43c, 10.0, 9.0, 1.7);
       threeLight.position.copy(lightWorldPos);
       scene.add(threeLight);
 
-      const baseRegistryIntensity = 1.95;
+      const baseRegistryIntensity = 0.85;
       this.lightRegistry.registerPointLight({
         id: spec.id,
         position: lightWorldPos,
         color: 0xffa43c,
         intensity: baseRegistryIntensity,
-        distance: 12.0,
-        decay: 1.5,
+        distance: 6.8,
+        decay: 1.65,
       });
 
       this.lanternEntries.push({
         id: spec.id,
         instanceIndex: i,
         light: threeLight,
-        baseThreeIntensity: 13.0,
+        baseThreeIntensity: 10.0,
         baseRegistryIntensity,
         phase: i * 2.15 + 0.4,
       });
@@ -1198,13 +1234,16 @@ export class EmissiveFxBuilder {
   /**
    * Builds the 3D-to-ASCII emissive blade slash trail & landing/dash ground dust ring (max 2 DCs when active, 0 when idle).
    */
-  public createSlashTrailFx(scene: THREE.Scene): SlashTrailHandle {
+  public createSlashTrailFx(
+    scene: THREE.Scene,
+    spellAtlas?: GlyphAtlasGenerator
+  ): SlashTrailHandle {
     const group = new THREE.Group();
 
     const slashPivot = new THREE.Group();
     slashPivot.visible = false;
 
-    const slashGeo = this.trackGeo(createSlashArcGeometry(0.88, 2.55, Math.PI * 1.38, 30));
+    const slashGeo = this.trackGeo(createSlashArcGeometry(0.84, 2.75, Math.PI * 1.44, 32));
     const slashMat = this.trackMat(
       new THREE.ShaderMaterial({
         vertexShader: SLASH_ARC_VERT,
@@ -1215,11 +1254,13 @@ export class EmissiveFxBuilder {
         blending: THREE.AdditiveBlending,
         toneMapped: false,
         uniforms: {
+          uSpellAtlas: { value: spellAtlas ? spellAtlas.surfaceTexture : null },
+          uHasAtlas: { value: spellAtlas ? 1.0 : 0.0 },
           uProgress: { value: 0 },
           uStrength: { value: 0 },
           uDirection: { value: 1.0 },
-          uCoreColor: { value: new THREE.Color(2.25, 0.92, 1.35) },
-          uOuterColor: { value: new THREE.Color(1.85, 0.24, 0.62) },
+          uCoreColor: { value: new THREE.Color(1.48, 1.24, 0.56) },
+          uOuterColor: { value: new THREE.Color(1.36, 0.28, 0.10) },
         },
       })
     );
@@ -1253,16 +1294,16 @@ export class EmissiveFxBuilder {
     groundBurstMesh.renderOrder = 4;
     group.add(groundBurstMesh);
 
-    const slashLight = new THREE.PointLight(0xff5e9c, 0, 9.5, 1.6);
+    const slashLight = new THREE.PointLight(0xff8f1f, 0, 10.5, 1.5);
     scene.add(slashLight);
 
     this.lightRegistry.registerPointLight({
       id: 'heroSlashLight',
       position: this.slashLightPos,
-      color: 0xff5e9c,
+      color: 0xff8f1f,
       intensity: 0,
-      distance: 9.5,
-      decay: 1.6,
+      distance: 10.5,
+      decay: 1.5,
     });
 
     this.slashGroup = group;
@@ -1295,30 +1336,30 @@ export class EmissiveFxBuilder {
 
     const u = this.slashMat.uniforms;
     if (step === 1) {
-      // Diagonal descending right-to-left cut
+      // Diagonal descending right-to-left golden-crimson ASCII cut
       this.slashMesh.rotation.set(0.22, 0.14, -0.46);
-      this.slashMesh.scale.set(1.04, 1.0, 1.08);
+      this.slashMesh.scale.set(1.08, 1.0, 1.14);
       u.uDirection.value = 1.0;
-      (u.uCoreColor.value as THREE.Color).setRGB(2.25, 0.96, 1.38);
-      (u.uOuterColor.value as THREE.Color).setRGB(1.85, 0.24, 0.62);
+      (u.uCoreColor.value as THREE.Color).setRGB(1.48, 1.24, 0.58);
+      (u.uOuterColor.value as THREE.Color).setRGB(1.38, 0.30, 0.10);
       this.slashDuration = 0.28;
       this.slashSpinRate = -1.6;
     } else if (step === 2) {
-      // Ascending reverse left-to-right counter slash
+      // Ascending reverse left-to-right counter flame slash
       this.slashMesh.rotation.set(-0.18, -0.12, 0.52);
-      this.slashMesh.scale.set(1.12, 1.0, 1.14);
+      this.slashMesh.scale.set(1.16, 1.0, 1.22);
       u.uDirection.value = -1.0;
-      (u.uCoreColor.value as THREE.Color).setRGB(2.45, 1.48, 0.92);
-      (u.uOuterColor.value as THREE.Color).setRGB(1.98, 0.34, 0.62);
+      (u.uCoreColor.value as THREE.Color).setRGB(1.52, 1.28, 0.62);
+      (u.uOuterColor.value as THREE.Color).setRGB(1.42, 0.24, 0.10);
       this.slashDuration = 0.3;
       this.slashSpinRate = 1.9;
     } else {
-      // Wide spinning horizontal finisher (crimson-gold arc)
+      // Wide spinning horizontal finisher (blazing gold-crimson glyph arc)
       this.slashMesh.rotation.set(0.06, 0.0, 0.08);
-      this.slashMesh.scale.set(1.38, 1.0, 1.38);
+      this.slashMesh.scale.set(1.45, 1.0, 1.45);
       u.uDirection.value = 1.0;
-      (u.uCoreColor.value as THREE.Color).setRGB(2.65, 1.72, 0.95);
-      (u.uOuterColor.value as THREE.Color).setRGB(2.25, 0.22, 0.45);
+      (u.uCoreColor.value as THREE.Color).setRGB(1.56, 1.32, 0.66);
+      (u.uOuterColor.value as THREE.Color).setRGB(1.45, 0.20, 0.10);
       this.slashDuration = 0.4;
       this.slashSpinRate = -4.2;
     }
@@ -1332,14 +1373,14 @@ export class EmissiveFxBuilder {
     this.slashLightPos.set(worldPos.x + fx, worldPos.y + 1.38, worldPos.z + fz);
     if (this.slashLight) {
       this.slashLight.position.copy(this.slashLightPos);
-      this.slashLight.color.setHex(step === 3 ? 0xff4d6d : 0xff6da8);
-      this.slashLight.intensity = step === 3 ? 18.0 : 12.0;
+      this.slashLight.color.setHex(step === 3 ? 0xff5a18 : 0xff8f1f);
+      this.slashLight.intensity = step === 3 ? 22.0 : 15.5;
     }
     this.lightRegistry.updatePointLight(
       'heroSlashLight',
       this.slashLightPos,
-      step === 3 ? 2.2 : 1.5,
-      step === 3 ? 0xff4d6d : 0xff6da8
+      step === 3 ? 2.5 : 1.85,
+      step === 3 ? 0xff5a18 : 0xff8f1f
     );
   }
 
@@ -1374,19 +1415,19 @@ export class EmissiveFxBuilder {
     for (let i = 0; i < this.fireCrownMaterials.length; i++) {
       const u = this.fireCrownMaterials[i].uniforms;
       if (isGolden) {
-        (u.uCoreColor.value as THREE.Color).setRGB(1.58, 1.08, 0.34);
-        (u.uOuterColor.value as THREE.Color).setRGB(1.38, 0.44, 0.08);
+        (u.uCoreColor.value as THREE.Color).setRGB(1.24, 0.84, 0.26);
+        (u.uOuterColor.value as THREE.Color).setRGB(1.06, 0.36, 0.07);
       } else {
-        (u.uCoreColor.value as THREE.Color).setRGB(1.18, 1.68, 2.05);
-        (u.uOuterColor.value as THREE.Color).setRGB(0.24, 0.78, 1.75);
+        (u.uCoreColor.value as THREE.Color).setRGB(0.86, 1.16, 1.32);
+        (u.uOuterColor.value as THREE.Color).setRGB(0.22, 0.64, 1.18);
       }
     }
 
     for (let i = 0; i < this.haloRingMaterials.length; i++) {
       if (isGolden) {
-        this.haloRingMaterials[i].color.setRGB(1.48, 1.04, 0.34);
+        this.haloRingMaterials[i].color.setRGB(1.12, 0.84, 0.28);
       } else {
-        this.haloRingMaterials[i].color.setRGB(0.92, 1.48, 2.02);
+        this.haloRingMaterials[i].color.setRGB(0.74, 1.10, 1.30);
       }
     }
 
@@ -1526,9 +1567,9 @@ export class EmissiveFxBuilder {
       this.slashMesh.rotation.y += this.slashSpinRate * safeDt;
 
       if (this.slashLight) {
-        this.slashLight.intensity = 16.0 * fade;
+        this.slashLight.intensity = 22.0 * fade;
       }
-      this.lightRegistry.updatePointLight('heroSlashLight', this.slashLightPos, 2.1 * fade);
+      this.lightRegistry.updatePointLight('heroSlashLight', this.slashLightPos, 2.5 * fade);
 
       if (this.slashTimer >= this.slashDuration) {
         this.slashTimer = -1;

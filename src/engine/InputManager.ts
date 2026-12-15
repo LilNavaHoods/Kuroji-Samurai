@@ -1,3 +1,5 @@
+import * as THREE from 'three';
+
 export type InputAction =
   | 'moveForward'
   | 'moveBackward'
@@ -8,11 +10,15 @@ export type InputAction =
   | 'dash'
   | 'attack'
   | 'interact'
+  | 'spellFlame'
+  | 'spellPillars'
+  | 'spellNova'
   | 'contextAction'
   | 'cameraLeft'
   | 'cameraRight'
   | 'cameraZoomIn'
-  | 'cameraZoomOut';
+  | 'cameraZoomOut'
+  | 'spawnEnemyWave';
 
 export interface MovementAxes {
   forward: number;
@@ -22,6 +28,14 @@ export interface MovementAxes {
 export interface MouseDelta {
   dx: number;
   dy: number;
+}
+
+export interface PointerCursorState {
+  clientX: number;
+  clientY: number;
+  insideCanvas: boolean;
+  overUi: boolean;
+  pointerLocked: boolean;
 }
 
 export interface KeyboardEventLike {
@@ -55,20 +69,21 @@ const KEY_CODE_TO_ACTION: Readonly<Record<string, InputAction>> = {
   ControlLeft: 'dash',
   ControlRight: 'dash',
   KeyJ: 'attack',
-  KeyE: 'interact',
+  KeyQ: 'spellFlame',
+  KeyE: 'spellPillars',
+  KeyR: 'spellNova',
   KeyF: 'contextAction',
-  KeyQ: 'cameraLeft',
+  KeyZ: 'cameraLeft',
+  BracketLeft: 'cameraLeft',
   KeyC: 'cameraRight',
+  BracketRight: 'cameraRight',
   Equal: 'cameraZoomIn',
   NumpadAdd: 'cameraZoomIn',
   Minus: 'cameraZoomOut',
   NumpadSubtract: 'cameraZoomOut',
+  KeyK: 'spawnEnemyWave',
 };
 
-/**
- * Checks whether the event originated from an editable form element so gameplay input
- * never interferes with typing or sliders.
- */
 export function isTextInputTarget(target: unknown): boolean {
   if (!target || typeof target !== 'object') return false;
   const el = target as {
@@ -81,16 +96,23 @@ export function isTextInputTarget(target: unknown): boolean {
   if (tag === 'TEXTAREA' || tag === 'SELECT') return true;
   if (tag === 'INPUT') {
     const inputType = el.type?.toLowerCase() ?? 'text';
-    // Allow range sliders to keep keyboard control free only when not focused on text input
     return inputType !== 'range' && inputType !== 'checkbox' && inputType !== 'button';
   }
   return false;
 }
 
+function isInteractiveUiTarget(target: unknown): boolean {
+  if (!target || typeof target !== 'object') return false;
+  const el = target as HTMLElement;
+  if (typeof el.closest !== 'function') return false;
+  return Boolean(
+    el.closest('[data-studio-ui], button, input, select, textarea, a, [role="button"]')
+  );
+}
+
 /**
- * Centralized, zero-allocation InputManager for keyboard movement & camera controls across scenes.
- * Tracks pressed/justPressed/justReleased states, supports PointerLock, click-drag, and
- * keyboard camera orbit/zoom, ignores text inputs, and exposes pure testable handlers.
+ * Centralized, zero-allocation InputManager for keyboard movement, camera controls,
+ * 3D-ASCII spell hotkeys ([Q]/[E]/[R]), and live cursor world-plane aiming across scenes.
  */
 export class InputManager {
   private readonly pressedCodes = new Set<string>();
@@ -104,28 +126,47 @@ export class InputManager {
     dash: 0,
     attack: 0,
     interact: 0,
+    spellFlame: 0,
+    spellPillars: 0,
+    spellNova: 0,
     contextAction: 0,
     cameraLeft: 0,
     cameraRight: 0,
     cameraZoomIn: 0,
     cameraZoomOut: 0,
+    spawnEnemyWave: 0,
   };
   private readonly justPressedActions = new Set<InputAction>();
   private readonly justReleasedActions = new Set<InputAction>();
 
-  // Pre-allocated output scratch structs (zero per-frame heap allocations)
+  // Pre-allocated output & raycast scratch structs (zero per-frame heap allocations)
   private readonly axesScratch: MovementAxes = { forward: 0, right: 0 };
   private readonly mouseScratch: MouseDelta = { dx: 0, dy: 0 };
+  private readonly pointerScratch: PointerCursorState = {
+    clientX: 0,
+    clientY: 0,
+    insideCanvas: false,
+    overUi: false,
+    pointerLocked: false,
+  };
+  private readonly raycaster = new THREE.Raycaster();
+  private readonly pointerNdc = new THREE.Vector2();
+  private readonly aimPlane = new THREE.Plane(new THREE.Vector3(0, 1, 0), 0);
 
   private accumMouseX = 0;
   private accumMouseY = 0;
   private accumWheelY = 0;
   private pointerLocked = false;
   private draggingCamera = false;
+  private trackingClick = false;
   private dragButton = -1;
   private dragDistance = 0;
   private lastDragX = 0;
   private lastDragY = 0;
+  private pointerClientX = 0;
+  private pointerClientY = 0;
+  private pointerInsideCanvas = false;
+  private pointerOverUi = false;
   private enabled = true;
   private mouseLookEnabled = true;
 
@@ -144,10 +185,6 @@ export class InputManager {
     return this.enabled;
   }
 
-  /**
-   * Enables or disables mouse-drag/wheel/pointerlock camera capture (e.g. disabled in
-   * OrbitControls scenes so mouse gestures don't conflict while keyboard controls stay active).
-   */
   public setMouseLookEnabled(enabled: boolean): void {
     this.mouseLookEnabled = enabled;
     if (!enabled) {
@@ -167,6 +204,43 @@ export class InputManager {
     return this.pointerLocked;
   }
 
+  public getPointerState(): Readonly<PointerCursorState> {
+    this.pointerScratch.clientX = this.pointerClientX;
+    this.pointerScratch.clientY = this.pointerClientY;
+    this.pointerScratch.insideCanvas = this.pointerInsideCanvas;
+    this.pointerScratch.overUi = this.pointerOverUi;
+    this.pointerScratch.pointerLocked = this.pointerLocked;
+    return this.pointerScratch;
+  }
+
+  /**
+   * Raycasts the active mouse cursor (or viewport center when pointer-locked) onto
+   * horizontal ground plane `y = planeY` with zero per-call heap allocations.
+   */
+  public raycastPointerToHorizontalPlane(
+    camera: THREE.Camera,
+    planeY: number,
+    out: THREE.Vector3
+  ): boolean {
+    if (!this.boundCanvas) return false;
+    if (!this.pointerLocked && !this.pointerInsideCanvas) return false;
+
+    if (this.pointerLocked) {
+      this.pointerNdc.set(0, 0);
+    } else {
+      const rect = this.boundCanvas.getBoundingClientRect();
+      if (rect.width <= 0 || rect.height <= 0) return false;
+      this.pointerNdc.set(
+        ((this.pointerClientX - rect.left) / rect.width) * 2 - 1,
+        -((this.pointerClientY - rect.top) / rect.height) * 2 + 1
+      );
+    }
+
+    this.aimPlane.constant = -planeY;
+    this.raycaster.setFromCamera(this.pointerNdc, camera);
+    return this.raycaster.ray.intersectPlane(this.aimPlane, out) !== null;
+  }
+
   public attach(win: Window, canvasElement: HTMLElement, doc: Document = document): void {
     this.detach();
     this.boundWindow = win;
@@ -181,6 +255,7 @@ export class InputManager {
     win.addEventListener('mouseup', this.onMouseUpDom);
     canvasElement.addEventListener('mousedown', this.onCanvasMouseDown);
     canvasElement.addEventListener('dblclick', this.onCanvasDoubleClick);
+    canvasElement.addEventListener('mouseleave', this.onCanvasMouseLeave);
     canvasElement.addEventListener('wheel', this.onCanvasWheel, { passive: false });
     canvasElement.addEventListener('contextmenu', this.onCanvasContextMenu);
   }
@@ -199,6 +274,7 @@ export class InputManager {
     if (this.boundCanvas) {
       this.boundCanvas.removeEventListener('mousedown', this.onCanvasMouseDown);
       this.boundCanvas.removeEventListener('dblclick', this.onCanvasDoubleClick);
+      this.boundCanvas.removeEventListener('mouseleave', this.onCanvasMouseLeave);
       this.boundCanvas.removeEventListener('wheel', this.onCanvasWheel);
       this.boundCanvas.removeEventListener('contextmenu', this.onCanvasContextMenu);
     }
@@ -216,6 +292,7 @@ export class InputManager {
     }
     this.pointerLocked = false;
     this.draggingCamera = false;
+    this.trackingClick = false;
   }
 
   public handleKeyDown(event: KeyboardEventLike): boolean {
@@ -230,12 +307,10 @@ export class InputManager {
     const action = KEY_CODE_TO_ACTION[event.code];
     if (!action) return false;
 
-    // Prevent browser page scroll on Space / Arrow keys during active gameplay
     if (event.code === 'Space' || event.code.startsWith('Arrow')) {
       event.preventDefault?.();
     }
 
-    // Ignore OS key auto-repeat events and already-held keys
     if (event.repeat || this.pressedCodes.has(event.code)) {
       return true;
     }
@@ -266,22 +341,29 @@ export class InputManager {
 
   public handleMouseMove(event: MouseMoveEventLike, forceCapture = false): void {
     if (!this.enabled) return;
-    if (!this.mouseLookEnabled && !forceCapture) return;
 
-    if (this.pointerLocked || forceCapture) {
-      this.accumMouseX += event.movementX;
-      this.accumMouseY += event.movementY;
-      return;
-    }
+    this.pointerClientX = event.clientX;
+    this.pointerClientY = event.clientY;
 
-    if (this.draggingCamera) {
+    if (this.trackingClick) {
       const dx = event.clientX - this.lastDragX;
       const dy = event.clientY - this.lastDragY;
       this.lastDragX = event.clientX;
       this.lastDragY = event.clientY;
       this.dragDistance += Math.hypot(dx, dy);
-      this.accumMouseX += dx;
-      this.accumMouseY += dy;
+
+      if ((this.mouseLookEnabled || forceCapture) && this.draggingCamera && !this.pointerLocked) {
+        this.accumMouseX += dx;
+        this.accumMouseY += dy;
+      }
+      return;
+    }
+
+    if (!this.mouseLookEnabled && !forceCapture) return;
+
+    if (this.pointerLocked || forceCapture) {
+      this.accumMouseX += event.movementX;
+      this.accumMouseY += event.movementY;
     }
   }
 
@@ -297,10 +379,6 @@ export class InputManager {
     return this.justReleasedActions.has(action);
   }
 
-  /**
-   * Returns normalized movement axes into a reusable scratch object (zero allocation).
-   * forward: +1 (W), -1 (S); right: +1 (D), -1 (A).
-   */
   public getMovementAxes(): Readonly<MovementAxes> {
     const f = (this.isActionDown('moveForward') ? 1 : 0) - (this.isActionDown('moveBackward') ? 1 : 0);
     const r = (this.isActionDown('moveRight') ? 1 : 0) - (this.isActionDown('moveLeft') ? 1 : 0);
@@ -315,25 +393,16 @@ export class InputManager {
     return this.axesScratch;
   }
 
-  /**
-   * Returns keyboard camera horizontal orbit axis: -1 (Q / left), +1 (C / right), 0 (neutral).
-   */
   public getCameraTurnAxis(): number {
     return (this.isActionDown('cameraRight') ? 1 : 0) - (this.isActionDown('cameraLeft') ? 1 : 0);
   }
 
-  /**
-   * Returns keyboard camera zoom axis: -1 (+ / zoom in), +1 (- / zoom out), 0 (neutral).
-   */
   public getCameraZoomAxis(): number {
     return (
       (this.isActionDown('cameraZoomOut') ? 1 : 0) - (this.isActionDown('cameraZoomIn') ? 1 : 0)
     );
   }
 
-  /**
-   * Consumes accumulated mouse delta since last frame (zero allocation).
-   */
   public consumeMouseDelta(): Readonly<MouseDelta> {
     this.mouseScratch.dx = this.accumMouseX;
     this.mouseScratch.dy = this.accumMouseY;
@@ -348,9 +417,6 @@ export class InputManager {
     return delta;
   }
 
-  /**
-   * Clears single-frame edge-triggered states at the end of a simulation tick.
-   */
   public endFrame(): void {
     this.justPressedActions.clear();
     this.justReleasedActions.clear();
@@ -367,6 +433,7 @@ export class InputManager {
     this.accumMouseY = 0;
     this.accumWheelY = 0;
     this.draggingCamera = false;
+    this.trackingClick = false;
   }
 
   public dispose(): void {
@@ -392,8 +459,13 @@ export class InputManager {
   };
 
   private readonly onCanvasMouseDown = (event: MouseEvent): void => {
-    if (!this.enabled || !this.mouseLookEnabled) return;
+    if (!this.enabled) return;
     if (event.button !== 0 && event.button !== 2) return;
+
+    this.pointerClientX = event.clientX;
+    this.pointerClientY = event.clientY;
+    this.pointerInsideCanvas = true;
+    this.pointerOverUi = false;
 
     if (this.pointerLocked) {
       if (event.button === 0) {
@@ -404,7 +476,8 @@ export class InputManager {
       return;
     }
 
-    this.draggingCamera = true;
+    this.trackingClick = true;
+    this.draggingCamera = this.mouseLookEnabled;
     this.dragButton = event.button;
     this.dragDistance = 0;
     this.lastDragX = event.clientX;
@@ -427,18 +500,33 @@ export class InputManager {
     }
   };
 
+  private readonly onCanvasMouseLeave = (): void => {
+    this.pointerInsideCanvas = false;
+  };
+
   private readonly onMouseMoveDom = (event: MouseEvent): void => {
+    this.pointerOverUi = isInteractiveUiTarget(event.target);
+    if (this.boundCanvas) {
+      const rect = this.boundCanvas.getBoundingClientRect();
+      this.pointerInsideCanvas =
+        !this.pointerOverUi &&
+        event.clientX >= rect.left &&
+        event.clientX <= rect.right &&
+        event.clientY >= rect.top &&
+        event.clientY <= rect.bottom;
+    }
     this.handleMouseMove(event);
   };
 
   private readonly onMouseUpDom = (): void => {
-    if (this.draggingCamera && this.dragDistance < 7) {
+    if (this.trackingClick && this.dragDistance < 6) {
       if (this.dragButton === 0) {
         this.justPressedActions.add('attack');
       } else if (this.dragButton === 2) {
         this.justPressedActions.add('dash');
       }
     }
+    this.trackingClick = false;
     this.draggingCamera = false;
     this.dragButton = -1;
     this.dragDistance = 0;

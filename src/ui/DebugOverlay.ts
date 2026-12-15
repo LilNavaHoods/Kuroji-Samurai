@@ -8,8 +8,10 @@ import {
 import { AuraPreset } from '../graphics/EmissiveFxBuilder';
 import { DEFAULT_BLOOM_CONFIG, RenderMode, RenderStats } from '../graphics/Renderer';
 import { DEFAULT_FOG_DENSITY, DEFAULT_WIND_INTENSITY } from '../graphics/TestSceneBuilder';
+import type { PlayerModelMode } from '../gameplay/player/SkinnedAsciiCharacter';
 
 export type StudioPresetId =
+  | 'surface-ascii-3d'
   | 'kuroji-micro-hd'
   | 'ultra-fine-3px'
   | 'matrix-vision'
@@ -32,6 +34,10 @@ export interface HybridCalibrationState {
   windIntensity: number;
   foliageOverlapEnabled: boolean;
   rainIntensity: number;
+  sceneryBrightness: number;
+  coatFoldContrast: number;
+  crimsonArmorGlow: number;
+  indigoArmorGlow: number;
   colorMode: AsciiColorMode;
   saturation: number;
   bloomStrength: number;
@@ -61,7 +67,11 @@ export const DEFAULT_HYBRID_CALIBRATION: HybridCalibrationState = {
   grassOverlapDensity: 1.0,
   windIntensity: DEFAULT_WIND_INTENSITY,
   foliageOverlapEnabled: true,
-  rainIntensity: 1.0,
+  rainIntensity: 0.25,
+  sceneryBrightness: 0.42,
+  coatFoldContrast: 1.0,
+  crimsonArmorGlow: 1.0,
+  indigoArmorGlow: 1.0,
   colorMode: DEFAULT_ASCII_CALIBRATION.colorMode,
   saturation: DEFAULT_ASCII_CALIBRATION.saturation,
   bloomStrength: DEFAULT_BLOOM_CONFIG.strength,
@@ -85,8 +95,14 @@ export interface StudioPresetDefinition {
 
 export const STUDIO_PRESETS: readonly StudioPresetDefinition[] = [
   {
+    id: 'surface-ascii-3d',
+    label: '3D Surface ASCII',
+    renderMode: 'SURFACE_ASCII_3D',
+    state: { ...DEFAULT_HYBRID_CALIBRATION },
+  },
+  {
     id: 'kuroji-micro-hd',
-    label: 'Kuroji Ultra-HD',
+    label: 'Pure Screen-Space',
     renderMode: 'PURE_ASCII',
     state: { ...DEFAULT_HYBRID_CALIBRATION },
   },
@@ -155,6 +171,9 @@ export interface DebugMetrics extends RenderStats {
   sceneId?: SceneId;
   audioMuted?: boolean;
   audioUnlocked?: boolean;
+  heroHatVisible?: boolean;
+  playerModelMode?: PlayerModelMode;
+  playerGlbLabel?: string;
 }
 
 export interface StudioWorkbenchActions {
@@ -168,6 +187,10 @@ export interface StudioWorkbenchActions {
   onSelectScene: (sceneId: SceneId) => void;
   onRegenerateOpenWorld: (seed: string) => void;
   onToggleAudioMute?: () => void;
+  onToggleHeroHat?: () => void;
+  onSelectPlayerModelMode?: (mode: PlayerModelMode) => void;
+  onUploadPlayerGlb?: (file: File) => void;
+  onSpawnEnemyWave?: () => void;
   onDrawerToggle?: (open: boolean) => void;
 }
 
@@ -201,13 +224,20 @@ export class StudioWorkbench {
   private readonly sliders = new Map<keyof HybridCalibrationState, SliderHandle>();
   private readonly foliageToggleBtn: HTMLButtonElement;
   private readonly audioMuteBtn: HTMLButtonElement;
+  private readonly hatToggleBtn: HTMLButtonElement;
+  private readonly modelModeButtons = new Map<PlayerModelMode, HTMLButtonElement>();
+  private readonly glbFileInput: HTMLInputElement;
+  private readonly glbStatusEl: HTMLDivElement;
   private readonly worldSeedInput: HTMLInputElement;
 
   private readonly actions: StudioWorkbenchActions;
   private state: HybridCalibrationState = { ...DEFAULT_HYBRID_CALIBRATION };
-  private activePreset: StudioPresetId | null = 'kuroji-micro-hd';
+  private activePreset: StudioPresetId | null = 'surface-ascii-3d';
   private activeSceneId: SceneId = 'test';
-  private activeRenderMode: RenderMode = 'PURE_ASCII';
+  private activeRenderMode: RenderMode = 'SURFACE_ASCII_3D';
+  private heroHatVisible = true;
+  private playerModelMode: PlayerModelMode = 'procedural';
+  private playerGlbLabel = 'Samurai Procedural ativo';
   private drawerOpen = false;
   private lastBadgeText = '';
   private copyResetTimer: number | null = null;
@@ -233,7 +263,7 @@ export class StudioWorkbench {
     this.controlsHintEl.className =
       'pointer-events-none fixed bottom-3 left-1/2 -translate-x-1/2 px-2.5 py-1 bg-[#090C10]/90 border border-[#1E293B] text-[10px] leading-none tracking-wide text-[#8FA8BF] whitespace-nowrap max-w-[92vw] overflow-hidden text-ellipsis';
     this.controlsHintEl.textContent =
-      'WASD / Setas Mover · SHIFT Correr · ESPAÇO Pular · Q/C Câmera · +/- Zoom · E Habilidade · F Aura · R Reset · M Matrix';
+      'WASD Mover · CTRL/RMB Dash · LMB/J Corte · Q Chamas · E Pilares · R Selo · K Onda Inimigos · H Elmo · Tab Studio';
     this.controlsHintEl.setAttribute('data-testid', 'controls-hint-bar');
 
     // --- 2. Compact Top-Right Studio [Tab] Toggle Button ---
@@ -270,7 +300,7 @@ export class StudioWorkbench {
     this.drawerModeTag = document.createElement('span');
     this.drawerModeTag.className =
       'px-1.5 py-0.5 text-[9px] tracking-[0.08em] bg-[#0F172A] border border-[#233548] text-[#38BDF8]';
-    this.drawerModeTag.textContent = 'PURE ASCII';
+    this.drawerModeTag.textContent = '3D ASCII';
     headLeft.append(titleEl, this.drawerModeTag);
 
     const closeBtn = document.createElement('button');
@@ -367,6 +397,82 @@ export class StudioWorkbench {
       parent.append(row);
       this.sliders.set(key, { input, valueEl: valEl, format });
     };
+
+    // --- Section 0: 3D Surface ASCII & Samurai Armor Calibration ---
+    const secSurface = createSection('3D SURFACE ASCII', true);
+    this.hatToggleBtn = document.createElement('button');
+    this.hatToggleBtn.type = 'button';
+    this.hatToggleBtn.setAttribute('data-testid', 'btn-toggle-hat');
+    this.hatToggleBtn.addEventListener('click', () => {
+      this.hatToggleBtn.blur();
+      this.actions.onToggleHeroHat?.();
+    });
+    secSurface.append(this.hatToggleBtn);
+
+    // Player Model Selector (Samurai Procedural vs Samurai GLB Custom) + local .glb upload
+    const modelWrap = document.createElement('div');
+    modelWrap.className = 'flex flex-col gap-1 pt-1 border-t border-[#17212E]';
+    const modelLbl = document.createElement('span');
+    modelLbl.className = 'text-[10px] text-[#94A3B8]';
+    modelLbl.textContent = 'Modelo do Samurai';
+    const modelRow = document.createElement('div');
+    modelRow.className = 'grid grid-cols-2 gap-1';
+    const modelDefs: Array<{ id: PlayerModelMode; label: string }> = [
+      { id: 'procedural', label: 'Samurai Procedural' },
+      { id: 'glb', label: 'Samurai GLB (Custom)' },
+    ];
+    for (const md of modelDefs) {
+      const btn = document.createElement('button');
+      btn.type = 'button';
+      btn.textContent = md.label;
+      btn.setAttribute('data-testid', `player-model-${md.id}`);
+      btn.addEventListener('click', () => {
+        btn.blur();
+        this.playerModelMode = md.id;
+        this.syncAllControls();
+        this.actions.onSelectPlayerModelMode?.(md.id);
+      });
+      this.modelModeButtons.set(md.id, btn);
+      modelRow.append(btn);
+    }
+
+    this.glbFileInput = document.createElement('input');
+    this.glbFileInput.type = 'file';
+    this.glbFileInput.accept = '.glb,.gltf';
+    this.glbFileInput.className = 'hidden';
+    this.glbFileInput.setAttribute('data-testid', 'input-upload-glb');
+    this.glbFileInput.addEventListener('change', () => {
+      const file = this.glbFileInput.files?.[0];
+      if (file) {
+        this.actions.onUploadPlayerGlb?.(file);
+        this.glbFileInput.value = '';
+      }
+    });
+
+    const uploadGlbBtn = document.createElement('button');
+    uploadGlbBtn.type = 'button';
+    uploadGlbBtn.className =
+      'w-full py-1 px-2 text-[10px] tracking-wide border border-[#1E3A5F] bg-[#0B192C] hover:border-[#38BDF8] text-[#BAE6FD] cursor-pointer text-center';
+    uploadGlbBtn.textContent = 'Carregar .glb Local (SkinnedMesh)';
+    uploadGlbBtn.setAttribute('data-testid', 'btn-upload-glb');
+    uploadGlbBtn.addEventListener('click', () => {
+      uploadGlbBtn.blur();
+      this.glbFileInput.click();
+    });
+
+    this.glbStatusEl = document.createElement('div');
+    this.glbStatusEl.className = 'text-[9px] text-[#64748B] truncate';
+    this.glbStatusEl.textContent = this.playerGlbLabel;
+    this.glbStatusEl.setAttribute('data-testid', 'glb-status-label');
+
+    modelWrap.append(modelLbl, modelRow, uploadGlbBtn, this.glbFileInput, this.glbStatusEl);
+    secSurface.append(modelWrap);
+
+    addSlider(secSurface, 'crimsonArmorGlow', 'Brilho Placas Carmesim', 0.4, 2.0, 0.05, (v) => `${v.toFixed(2)}×`);
+    addSlider(secSurface, 'indigoArmorGlow', 'Brilho Placas Índigo', 0.4, 2.0, 0.05, (v) => `${v.toFixed(2)}×`);
+    addSlider(secSurface, 'rainIntensity', 'Intensidade da Chuva', 0.0, 1.0, 0.05, (v) => `${Math.round(v * 100)}%`);
+    addSlider(secSurface, 'sceneryBrightness', 'Brilho das Pedras / Cenário', 0.15, 0.55, 0.01, (v) => v.toFixed(2));
+    addSlider(secSurface, 'coatFoldContrast', 'Contraste das Dobras', 0.3, 2.2, 0.05, (v) => `${v.toFixed(2)}×`);
 
     // --- Section 1: Presets (1-click) ---
     const secPresets = createSection('PRESETS', true);
@@ -482,8 +588,6 @@ export class StudioWorkbench {
     });
     foliageRow.append(foliageLbl, this.foliageToggleBtn);
     secVeg.append(foliageRow);
-
-    addSlider(secVeg, 'rainIntensity', 'Rain Intensity', 0.0, 2.0, 0.05, (v) => `${Math.round(v * 100)}%`);
 
     // --- Section 5: Cor & Pós-FX ---
     const secColor = createSection('COR & PÓS-FX', false);
@@ -641,10 +745,11 @@ export class StudioWorkbench {
     };
 
     utilGrid.append(
+      makeActionBtn('Invocar Onda [K]', 'btn-spawn-wave', () => this.actions.onSpawnEnemyWave?.(), true),
       makeActionBtn('Habilidade [E]', 'btn-ability', () => this.actions.onTriggerAbility(), true),
-      makeActionBtn('Reset Câmera [R]', 'btn-reset-cam', () => this.actions.onResetHeroCamera()),
+      makeActionBtn('Reset Câmera [Home]', 'btn-reset-cam', () => this.actions.onResetHeroCamera()),
       makeActionBtn('Reset Padrão', 'btn-reset-default', () => {
-        this.activePreset = 'kuroji-micro-hd';
+        this.activePreset = 'surface-ascii-3d';
         this.actions.onResetCalibration();
       })
     );
@@ -768,6 +873,19 @@ export class StudioWorkbench {
       ? 'px-2.5 py-0.5 text-[10px] border border-[#991B1B] bg-[#280B11] text-[#FDA4AF] cursor-pointer'
       : 'px-2.5 py-0.5 text-[10px] border border-[#34D399] bg-[#08241C] text-[#6EE7B7] cursor-pointer';
 
+    this.hatToggleBtn.textContent = this.heroHatVisible ? 'Elmo Kabuto [H]: ON' : 'Elmo Kabuto [H]: OFF';
+    this.hatToggleBtn.className = this.heroHatVisible
+      ? 'w-full py-1 px-2 text-[10px] tracking-wide border border-[#F59E0B] bg-[#241A08] text-[#FDE68A] cursor-pointer text-center'
+      : 'w-full py-1 px-2 text-[10px] tracking-wide border border-[#1E293B] bg-[#0F172A] hover:border-[#38BDF8] text-[#94A3B8] cursor-pointer text-center';
+
+    for (const [mid, btn] of this.modelModeButtons.entries()) {
+      const active = mid === this.playerModelMode;
+      btn.className = active
+        ? 'py-1 px-1 text-[9px] border border-[#F43F5E] bg-[#2A0B14] text-[#FECDD3] cursor-pointer truncate'
+        : 'py-1 px-1 text-[9px] border border-[#1E293B] bg-[#0F172A]/80 hover:border-[#475569] text-[#94A3B8] cursor-pointer truncate';
+    }
+    this.glbStatusEl.textContent = this.playerGlbLabel;
+
     for (const [sid, btn] of this.sceneButtons.entries()) {
       const active = sid === this.activeSceneId;
       btn.className = active
@@ -791,6 +909,20 @@ export class StudioWorkbench {
       this.syncAllControls();
     }
 
+    if (typeof metrics.heroHatVisible === 'boolean' && metrics.heroHatVisible !== this.heroHatVisible) {
+      this.heroHatVisible = metrics.heroHatVisible;
+      this.syncAllControls();
+    }
+
+    if (metrics.playerModelMode && metrics.playerModelMode !== this.playerModelMode) {
+      this.playerModelMode = metrics.playerModelMode;
+      this.syncAllControls();
+    }
+    if (metrics.playerGlbLabel && metrics.playerGlbLabel !== this.playerGlbLabel) {
+      this.playerGlbLabel = metrics.playerGlbLabel;
+      this.glbStatusEl.textContent = this.playerGlbLabel;
+    }
+
     const fpsStr = Math.round(metrics.fps).toString().padStart(2, ' ');
     const audioTag = this.state.audioMuted ? 'MUTE' : metrics.audioUnlocked ? '♪ ON' : '♪';
     const badgeText = `KUROJI · ${fpsStr} FPS · ${metrics.gridCols}×${metrics.gridRows} · ${metrics.drawCalls} DC · ${audioTag}`;
@@ -800,15 +932,17 @@ export class StudioWorkbench {
     }
 
     const modeLabel =
-      metrics.renderMode === 'MATRIX'
-        ? 'MATRIX'
-        : metrics.renderMode === 'RAW_3D'
-          ? 'RAW 3D'
-          : metrics.renderMode === 'WIREFRAME'
-            ? 'WIRE'
-            : metrics.renderMode === 'LEGACY_SURFACE'
-              ? 'LEGACY'
-              : 'PURE ASCII';
+      metrics.renderMode === 'SURFACE_ASCII_3D'
+        ? '3D ASCII'
+        : metrics.renderMode === 'MATRIX'
+          ? 'MATRIX'
+          : metrics.renderMode === 'RAW_3D'
+            ? 'RAW 3D'
+            : metrics.renderMode === 'WIREFRAME'
+              ? 'WIRE'
+              : metrics.renderMode === 'LEGACY_SURFACE'
+                ? 'LEGACY'
+                : 'PURE ASCII';
     if (this.drawerModeTag.textContent !== modeLabel) {
       this.drawerModeTag.textContent = modeLabel;
     }
@@ -819,9 +953,14 @@ export class StudioWorkbench {
       document.body.dataset.gridCols = String(metrics.gridCols);
       document.body.dataset.gridRows = String(metrics.gridRows);
       document.body.dataset.drawCalls = String(metrics.drawCalls);
+      document.body.dataset.triangles = String(metrics.triangles);
+      document.body.dataset.geometries = String(metrics.geometries);
+      document.body.dataset.textures = String(metrics.textures);
       document.body.dataset.fps = String(Math.round(metrics.fps));
       document.body.dataset.frameMs = metrics.frameTimeMs.toFixed(1);
       document.body.dataset.audioMuted = this.state.audioMuted ? 'true' : 'false';
+      document.body.dataset.heroHat = this.heroHatVisible ? 'on' : 'off';
+      document.body.dataset.playerModel = this.playerModelMode;
     }
   }
 

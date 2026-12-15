@@ -9,11 +9,18 @@ import {
   AsciiCalibrationConfig,
   AsciiCharsetId,
   AsciiColorMode,
+  BloomConfig,
+  DEFAULT_BLOOM_CONFIG,
   computeAsciiGridDimensions,
+  computeChromaticPulseEnvelope,
   computeGlitchPulseEnvelope,
 } from './asciiMath';
 
+export type { BloomConfig };
+export { DEFAULT_BLOOM_CONFIG };
+
 export type RenderMode =
+  | 'SURFACE_ASCII_3D'
   | 'PURE_ASCII'
   | 'MATRIX'
   | 'RAW_3D'
@@ -21,29 +28,17 @@ export type RenderMode =
   | 'WIREFRAME';
 
 export const RENDER_MODE_ORDER: readonly RenderMode[] = [
+  'SURFACE_ASCII_3D',
   'PURE_ASCII',
   'MATRIX',
   'RAW_3D',
-  'LEGACY_SURFACE',
 ];
-
-export interface BloomConfig {
-  threshold: number;
-  strength: number;
-  radius: number;
-}
 
 export interface FinalGradeConfig {
   vignetteIntensity: number;
   grainIntensity: number;
   exposure: number;
 }
-
-export const DEFAULT_BLOOM_CONFIG: BloomConfig = {
-  threshold: 0.92,
-  strength: 0.52,
-  radius: 0.45,
-};
 
 export const DEFAULT_FINAL_GRADE_CONFIG: FinalGradeConfig = {
   vignetteIntensity: 0.24,
@@ -81,6 +76,7 @@ const FinalAsciiOutputShader = {
     uMatrixMix: { value: 0.0 },
     uVignetteIntensity: { value: DEFAULT_FINAL_GRADE_CONFIG.vignetteIntensity },
     uExposure: { value: DEFAULT_FINAL_GRADE_CONFIG.exposure },
+    uChromaticAberration: { value: 0.0 },
   },
   vertexShader: /* glsl */ `
     varying vec2 vUv;
@@ -98,24 +94,39 @@ const FinalAsciiOutputShader = {
     uniform float uMatrixMix;
     uniform float uVignetteIntensity;
     uniform float uExposure;
+    uniform float uChromaticAberration;
 
     varying vec2 vUv;
 
     vec3 softHdrShoulder(vec3 x) {
-      vec3 knee = vec3(0.74);
-      vec3 over = max(x - knee, vec3(0.0));
-      vec3 compressed = knee + (over / (vec3(1.0) + over * 0.9)) * 0.26;
-      return mix(x, compressed, step(knee, x));
+      float peak = max(x.r, max(x.g, x.b));
+      float knee = 0.76;
+      if (peak <= knee) return x;
+      float over = peak - knee;
+      float compressedPeak = knee + (over / (1.0 + over * 1.15)) * 0.24;
+      vec3 huePreserved = x * (compressedPeak / max(peak, 1e-4));
+      return mix(huePreserved, vec3(compressedPeak), smoothstep(1.5, 3.2, peak) * 0.22);
     }
 
     void main() {
-      vec3 linearHdr = max(texture2D(tDiffuse, vUv).rgb * uExposure, vec3(0.0));
+      vec2 centered = vUv - 0.5;
+      vec3 rawSample;
+      if (uChromaticAberration > 0.0001) {
+        vec2 offset = centered * uChromaticAberration;
+        float r = texture2D(tDiffuse, clamp(vUv + offset, 0.0, 1.0)).r;
+        float g = texture2D(tDiffuse, vUv).g;
+        float b = texture2D(tDiffuse, clamp(vUv - offset, 0.0, 1.0)).b;
+        rawSample = vec3(r, g, b);
+      } else {
+        rawSample = texture2D(tDiffuse, vUv).rgb;
+      }
+
+      vec3 linearHdr = max(rawSample * uExposure, vec3(0.0));
       vec3 mapped = softHdrShoulder(linearHdr);
       vec3 srgb = pow(clamp(mapped, 0.0, 1.0), vec3(1.0 / 2.2));
 
       vec3 voidBg = mix(uBackgroundSrgb, uMatrixBgSrgb, uMatrixMix);
 
-      vec2 centered = vUv - 0.5;
       float dist = length(centered * vec2(1.08, 1.0));
       float vig = smoothstep(0.48, 0.99, dist) * uVignetteIntensity;
       srgb = mix(srgb, voidBg, clamp(vig, 0.0, 0.72));
@@ -199,7 +210,8 @@ export class Renderer {
 
   private readonly backgroundHex: number;
 
-  private renderMode: RenderMode = 'PURE_ASCII';
+  private renderMode: RenderMode = 'SURFACE_ASCII_3D';
+  private lastNonMatrixMode: RenderMode = 'SURFACE_ASCII_3D';
   private bloomConfig: BloomConfig = { ...DEFAULT_BLOOM_CONFIG };
   private gradeConfig: FinalGradeConfig = { ...DEFAULT_FINAL_GRADE_CONFIG };
   private contextLost = false;
@@ -214,6 +226,9 @@ export class Renderer {
   private manualGlitchBase = 0.0;
   private glitchPulseTimer = -1;
   private glitchPulseDuration = 0.35;
+  private chromaticPulseTimer = -1;
+  private chromaticPulseDuration = 0.30;
+  private chromaticPulseStrength = 0.0;
   private lastRenderTime = 0;
 
   private readonly onContextLostHandler: (e: Event) => void;
@@ -228,6 +243,7 @@ export class Renderer {
       powerPreference: 'high-performance',
       alpha: false,
       stencil: false,
+      preserveDrawingBuffer: this.isSoftwareGl,
     });
 
     this.webgl.outputColorSpace = THREE.SRGBColorSpace;
@@ -358,6 +374,9 @@ export class Renderer {
   public setRenderMode(mode: RenderMode): void {
     const prevWasMatrix = this.renderMode === 'MATRIX';
     const nextIsMatrix = mode === 'MATRIX';
+    if (!nextIsMatrix) {
+      this.lastNonMatrixMode = mode;
+    }
     this.renderMode = mode;
     this.matrixTarget = nextIsMatrix ? 1.0 : 0.0;
 
@@ -374,7 +393,7 @@ export class Renderer {
   }
 
   public toggleMatrixMode(): RenderMode {
-    const next: RenderMode = this.renderMode === 'MATRIX' ? 'PURE_ASCII' : 'MATRIX';
+    const next: RenderMode = this.renderMode === 'MATRIX' ? this.lastNonMatrixMode : 'MATRIX';
     this.setRenderMode(next);
     return next;
   }
@@ -384,6 +403,14 @@ export class Renderer {
     this.glitchPulseTimer = 0.0;
     const peak = Math.max(this.manualGlitchBase, 0.92);
     this.asciiPostProcess.setGlitchIntensity(peak);
+  }
+
+  public triggerChromaticPulse(strength = 0.012, duration = 0.30): void {
+    this.chromaticPulseStrength = Math.max(0.0, Math.min(0.035, strength));
+    this.chromaticPulseDuration = Math.max(0.08, duration);
+    this.chromaticPulseTimer = 0.0;
+    this.asciiFinalPass.uniforms.uChromaticAberration.value = this.chromaticPulseStrength;
+    this.legacyFinalPass.uniforms.uChromaticAberration.value = this.chromaticPulseStrength;
   }
 
   public setManualGlitchIntensity(intensity: number): void {
@@ -408,7 +435,7 @@ export class Renderer {
         this.setRenderMode('MATRIX');
       }
     } else if (this.renderMode === 'MATRIX') {
-      this.setRenderMode('PURE_ASCII');
+      this.setRenderMode(this.lastNonMatrixMode);
     }
   }
 
@@ -457,6 +484,7 @@ export class Renderer {
 
   public isAsciiEnabled(): boolean {
     return (
+      this.renderMode === 'SURFACE_ASCII_3D' ||
       this.renderMode === 'PURE_ASCII' ||
       this.renderMode === 'MATRIX' ||
       this.renderMode === 'LEGACY_SURFACE'
@@ -535,6 +563,20 @@ export class Renderer {
       }
     }
     this.asciiPostProcess.setGlitchIntensity(Math.max(this.manualGlitchBase, pulseLevel));
+
+    let chroma = 0.0;
+    if (this.chromaticPulseTimer >= 0) {
+      this.chromaticPulseTimer += dt;
+      chroma =
+        computeChromaticPulseEnvelope(this.chromaticPulseTimer, this.chromaticPulseDuration) *
+        this.chromaticPulseStrength;
+      if (this.chromaticPulseTimer >= this.chromaticPulseDuration) {
+        this.chromaticPulseTimer = -1;
+        chroma = 0.0;
+      }
+    }
+    this.asciiFinalPass.uniforms.uChromaticAberration.value = chroma;
+    this.legacyFinalPass.uniforms.uChromaticAberration.value = chroma;
   }
 
   public render(scene: THREE.Scene, camera: THREE.Camera, elapsedTime: number): void {
@@ -555,9 +597,10 @@ export class Renderer {
       return;
     }
 
-    if (this.renderMode === 'LEGACY_SURFACE') {
+    if (this.renderMode === 'SURFACE_ASCII_3D' || this.renderMode === 'LEGACY_SURFACE') {
       this.legacyRenderPass.scene = scene;
       this.legacyRenderPass.camera = camera;
+      this.legacyBloomPass.enabled = this.bloomConfig.strength > 0.005;
       this.legacyFinalPass.uniforms.uMatrixMix.value = 0.0;
 
       this.webgl.info.reset();

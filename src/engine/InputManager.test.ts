@@ -68,19 +68,40 @@ test('InputManager accumulates and resets mouse delta on consume', () => {
   assert.equal(delta2.dy, 0);
 });
 
-test('InputManager tracks keyboard camera turn (Q/C) and zoom (+/-) axes', () => {
+test('InputManager tracks keyboard camera turn (Z/C, [/]), zoom (+/-), and spell hotkeys (Q/E/R)', () => {
   const input = new InputManager();
   assert.equal(input.getCameraTurnAxis(), 0);
   assert.equal(input.getCameraZoomAxis(), 0);
 
-  input.handleKeyDown({ code: 'KeyQ' });
+  input.handleKeyDown({ code: 'KeyZ' });
   assert.equal(input.getCameraTurnAxis(), -1);
   input.handleKeyDown({ code: 'KeyC' });
   assert.equal(input.getCameraTurnAxis(), 0);
-  input.handleKeyUp({ code: 'KeyQ' });
+  input.handleKeyUp({ code: 'KeyZ' });
   assert.equal(input.getCameraTurnAxis(), 1);
   input.handleKeyUp({ code: 'KeyC' });
   assert.equal(input.getCameraTurnAxis(), 0);
+
+  input.handleKeyDown({ code: 'BracketLeft' });
+  assert.equal(input.getCameraTurnAxis(), -1);
+  input.handleKeyUp({ code: 'BracketLeft' });
+  input.handleKeyDown({ code: 'BracketRight' });
+  assert.equal(input.getCameraTurnAxis(), 1);
+  input.handleKeyUp({ code: 'BracketRight' });
+  assert.equal(input.getCameraTurnAxis(), 0);
+
+  // Q / E / R map cleanly to spells without moving the camera
+  input.handleKeyDown({ code: 'KeyQ' });
+  assert.equal(input.wasActionJustPressed('spellFlame'), true);
+  assert.equal(input.getCameraTurnAxis(), 0);
+  input.handleKeyDown({ code: 'KeyE' });
+  assert.equal(input.wasActionJustPressed('spellPillars'), true);
+  input.handleKeyDown({ code: 'KeyR' });
+  assert.equal(input.wasActionJustPressed('spellNova'), true);
+  input.endFrame();
+  input.handleKeyUp({ code: 'KeyQ' });
+  input.handleKeyUp({ code: 'KeyE' });
+  input.handleKeyUp({ code: 'KeyR' });
 
   input.handleKeyDown({ code: 'Equal' });
   assert.equal(input.getCameraZoomAxis(), -1);

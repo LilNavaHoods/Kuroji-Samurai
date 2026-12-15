@@ -1,15 +1,39 @@
 import * as THREE from 'three';
 import { PlayerMovementState } from '../../core/EventBus';
 import { AsciiMaterialFactory } from '../../graphics/AsciiMaterialFactory';
-import { AsciiWorldMaterial } from '../../graphics/AsciiWorldMaterial';
-import { mergeNormalizedGeometries } from '../../graphics/EmissiveFxBuilder';
-import type { ActionAnimationSnapshot } from './PlayerStateMachine';
+import { AsciiSurfaceMaterial, SceneLightRegistry } from '../../graphics/AsciiSurfaceMaterial';
+import { mergeNormalizedGeometries, type MergeGeometryEntry } from '../../graphics/EmissiveFxBuilder';
+import { GlyphAtlasGenerator, type SamuraiArmorAtlasBundle } from '../../graphics/GlyphAtlasGenerator';
+import type { ProceduralTextureLibrary } from '../../graphics/ProceduralTextureLibrary';
+import {
+  SURFACE_DASH_RAMP,
+  SURFACE_FLAME_RAMP,
+  SURFACE_HERO_RAMP,
+} from '../../graphics/asciiMath';
+import {
+  stepWeaponCombatStance,
+  WEAPON_COMBAT_HOLD_SECONDS,
+  type ActionAnimationSnapshot,
+} from './PlayerStateMachine';
+import {
+  SkinnedAsciiCharacter,
+  type PlayerModelMode,
+  type SkinnedGlbStatus,
+} from './SkinnedAsciiCharacter';
 
-const AFTERIMAGE_POOL_SIZE = 5;
+export type { PlayerModelMode, SkinnedGlbStatus };
+
+const DASH_AFTERIMAGE_POOL_SIZE = 3;
 const RUN_AFTERIMAGE_LIFETIME = 0.24;
-const DASH_AFTERIMAGE_LIFETIME = 0.34;
-const RUN_AFTERIMAGE_INTERVAL = 0.068;
-const DASH_AFTERIMAGE_INTERVAL = 0.032;
+const DASH_AFTERIMAGE_LIFETIME = 0.35;
+const RUN_AFTERIMAGE_INTERVAL = 0.085;
+const DASH_AFTERIMAGE_INTERVAL = 0.048;
+
+const AMBIENT_EMBER_COUNT = 16;
+const BLADE_FLAME_COUNT = 34;
+const DASH_Z_GLYPHS_PER_CLONE = 20;
+const DASH_RING_Z_COUNT = DASH_AFTERIMAGE_POOL_SIZE * DASH_Z_GLYPHS_PER_CLONE;
+const DASH_RING_DURATION = 0.35;
 
 const CONTACT_SHADOW_VERT = /* glsl */ `
   varying vec2 vUv;
@@ -28,26 +52,225 @@ const CONTACT_SHADOW_FRAG = /* glsl */ `
     vec2 p = (vUv - 0.5) * 2.0;
     float r = length(p);
     if (r > 1.0) discard;
-    float core = exp(-r * r * 3.8);
-    // Dark grounded occlusion pool with ultra-faint cyan rim ring for Pure ASCII legibility
-    float subtleRing = exp(-pow((r - 0.72) / 0.11, 2.0)) * 0.14;
-    vec3 col = mix(vec3(0.01, 0.015, 0.025), vec3(0.24, 0.42, 0.56), subtleRing);
-    float alpha = clamp((core * 0.78 + subtleRing) * uOpacity, 0.0, 0.85);
+    float core = exp(-r * r * 3.9);
+    float subtleRing = exp(-pow((r - 0.72) / 0.10, 2.0)) * 0.12;
+    vec3 col = mix(vec3(0.01, 0.014, 0.024), vec3(0.18, 0.32, 0.44), subtleRing);
+    float alpha = clamp((core * 0.80 + subtleRing) * uOpacity, 0.0, 0.86);
     gl_FragColor = vec4(col, alpha);
   }
 `;
 
-interface AfterimageSlot {
+const FOOTPRINT_AURA_VERT = /* glsl */ `
+  varying vec2 vUv;
+  void main() {
+    vUv = uv;
+    gl_Position = projectionMatrix * modelViewMatrix * vec4(position, 1.0);
+  }
+`;
+
+const FOOTPRINT_AURA_FRAG = /* glsl */ `
+  precision highp float;
+
+  uniform sampler2D uGlyphAtlas;
+  uniform float uGlyphCount;
+  uniform float uTime;
+  uniform float uOpacity;
+  uniform float uCombatIntensity;
+  uniform float uMoveFactor;
+
+  varying vec2 vUv;
+
+  const float PI = 3.14159265359;
+  const float TWO_PI = 6.28318530718;
+
+  void main() {
+    vec2 p = (vUv - 0.5) * 2.0;
+    float r = length(p);
+    if (r < 0.24 || r > 0.99) discard;
+
+    float angle = atan(p.y, p.x);
+    if (angle < 0.0) angle += TWO_PI;
+
+    // Outer telemetry character ring (r ~ 0.78..0.95) & inner counter-rotating ring (r ~ 0.50..0.64)
+    float outerBand = smoothstep(0.75, 0.79, r) * (1.0 - smoothstep(0.93, 0.97, r));
+    float innerBand = smoothstep(0.48, 0.52, r) * (1.0 - smoothstep(0.62, 0.66, r));
+    float ringMask = max(outerBand, innerBand * 0.84);
+    if (ringMask < 0.02) discard;
+
+    bool isOuter = outerBand >= innerBand;
+    float segCount = isOuter ? 36.0 : 22.0;
+    float rotSpeed = isOuter ? (0.24 + uMoveFactor * 0.35 + uCombatIntensity * 0.45) : -(0.38 + uCombatIntensity * 0.55);
+    float spunAngle = mod(angle + uTime * rotSpeed + TWO_PI * 4.0, TWO_PI);
+
+    float cellFloat = (spunAngle / TWO_PI) * segCount;
+    float cellIndex = floor(cellFloat);
+    float cellU = fract(cellFloat);
+    float cellV = isOuter
+      ? clamp((r - 0.76) / 0.20, 0.0, 1.0)
+      : clamp((r - 0.49) / 0.16, 0.0, 1.0);
+
+    // Deterministic telemetry glyph selection from ' -+=08$' (indices 1..6)
+    float hash = fract(sin(cellIndex * 12.9898 + (isOuter ? 78.233 : 41.157)) * 43758.5453);
+    float cycleShift = floor(uTime * (1.3 + uCombatIntensity * 2.5) + hash * 6.0);
+    float glyphIdx = 1.0 + mod(floor(hash * 6.0) + cycleShift, max(1.0, uGlyphCount - 1.0));
+
+    // Crisp padding inside each radial glyph cell
+    if (cellU < 0.14 || cellU > 0.86 || cellV < 0.10 || cellV > 0.90) discard;
+    vec2 localUv = vec2((cellU - 0.14) / 0.72, (cellV - 0.10) / 0.80);
+    vec2 safeUv = mix(vec2(0.08), vec2(0.92), localUv);
+    vec2 atlasUv = vec2((glyphIdx + safeUv.x) / max(uGlyphCount, 1.0), safeUv.y);
+    float glyphMask = smoothstep(0.28, 0.66, texture2D(uGlyphAtlas, atlasUv).r);
+    if (glyphMask < 0.04) discard;
+
+    float pulse = 0.78 + 0.22 * sin(uTime * 2.5 + cellIndex * 0.55);
+    vec3 idleOuterCol = vec3(0.42, 0.74, 0.92);
+    vec3 idleInnerCol = vec3(0.90, 0.66, 0.26);
+    vec3 combatCol = vec3(1.10, 0.40, 0.20);
+
+    vec3 baseCol = isOuter ? idleOuterCol : idleInnerCol;
+    vec3 finalCol = mix(baseCol, combatCol, uCombatIntensity * 0.78);
+    float finalAlpha = glyphMask * ringMask * pulse * uOpacity * (isOuter ? 0.56 : 0.48);
+    gl_FragColor = vec4(finalCol, clamp(finalAlpha, 0.0, 0.78));
+  }
+`;
+
+const RUNIC_SAYA_VERT = /* glsl */ `
+  varying vec2 vUv;
+  void main() {
+    vUv = uv;
+    gl_Position = projectionMatrix * modelViewMatrix * vec4(position, 1.0);
+  }
+`;
+
+const RUNIC_SAYA_FRAG = /* glsl */ `
+  precision highp float;
+
+  uniform sampler2D uGlyphAtlas;
+  uniform float uGlyphCount;
+  uniform float uTime;
+  uniform float uCombatIntensity;
+
+  varying vec2 vUv;
+
+  void main() {
+    float cols = 18.0;
+    float scrollU = fract(vUv.x * cols - uTime * (0.45 + uCombatIntensity * 1.4));
+    float cellId = floor(vUv.x * cols);
+
+    float hash = fract(sin(cellId * 19.31 + 3.17) * 29481.73);
+    float glyphIdx = 2.0 + mod(floor(hash * 8.0) + floor(uTime * 1.8 + cellId), max(1.0, uGlyphCount - 2.0));
+
+    vec2 localUv = vec2(scrollU, vUv.y);
+    if (localUv.x < 0.10 || localUv.x > 0.90 || localUv.y < 0.14 || localUv.y > 0.86) discard;
+    vec2 safeUv = mix(vec2(0.08), vec2(0.92), vec2((localUv.x - 0.10) / 0.80, (localUv.y - 0.14) / 0.72));
+    vec2 atlasUv = vec2((glyphIdx + safeUv.x) / max(uGlyphCount, 1.0), safeUv.y);
+    float mask = smoothstep(0.24, 0.66, texture2D(uGlyphAtlas, atlasUv).r);
+    if (mask < 0.05) discard;
+
+    float shimmer = 0.75 + 0.25 * sin(uTime * 4.2 + cellId * 1.1);
+    vec3 cyanRune = vec3(0.32, 0.92, 1.14);
+    vec3 goldRune = vec3(1.18, 0.84, 0.30);
+    float goldMix = clamp(step(0.68, hash) * 0.85 + uCombatIntensity * 0.45, 0.0, 1.0);
+    vec3 col = mix(cyanRune, goldRune, goldMix) * shimmer;
+
+    // Fade ends near koiguchi/kojiri collars
+    float edgeFade = smoothstep(0.0, 0.08, vUv.x) * (1.0 - smoothstep(0.92, 1.0, vUv.x));
+    gl_FragColor = vec4(col, mask * edgeFade * 0.92);
+  }
+`;
+
+const GLYPH_BILLBOARD_VERT = /* glsl */ `
+  attribute vec4 aGlyphMeta; // x = glyphIndex, y = scale, z = alpha, w = tiltZ
+  attribute vec3 aGlyphColor;
+
+  varying vec2 vUv;
+  varying float vGlyphIdx;
+  varying float vAlpha;
+  varying vec3 vColor;
+
+  void main() {
+    vUv = uv;
+    vGlyphIdx = aGlyphMeta.x;
+    vAlpha = aGlyphMeta.z;
+    vColor = aGlyphColor;
+
+    vec3 localCenter = vec3(instanceMatrix[3][0], instanceMatrix[3][1], instanceMatrix[3][2]);
+    vec3 worldCenter = (modelMatrix * vec4(localCenter, 1.0)).xyz;
+
+    vec3 camRight = vec3(viewMatrix[0][0], viewMatrix[1][0], viewMatrix[2][0]);
+    vec3 camUp = vec3(viewMatrix[0][1], viewMatrix[1][1], viewMatrix[2][1]);
+
+    float sz = aGlyphMeta.y;
+    vec3 worldPos = worldCenter + (camRight * position.x + camUp * position.y) * sz;
+    gl_Position = projectionMatrix * viewMatrix * vec4(worldPos, 1.0);
+  }
+`;
+
+const GLYPH_BILLBOARD_FRAG = /* glsl */ `
+  precision highp float;
+
+  uniform sampler2D uGlyphAtlas;
+  uniform float uGlyphCount;
+  uniform float uGlobalOpacity;
+
+  varying vec2 vUv;
+  varying float vGlyphIdx;
+  varying float vAlpha;
+  varying vec3 vColor;
+
+  void main() {
+    vec2 safeUv = mix(vec2(0.07), vec2(0.93), vUv);
+    float idx = floor(clamp(vGlyphIdx, 0.0, max(uGlyphCount - 1.0, 0.0)));
+    vec2 atlasUv = vec2((idx + safeUv.x) / max(uGlyphCount, 1.0), safeUv.y);
+    float mask = texture2D(uGlyphAtlas, atlasUv).r;
+    float glyphAlpha = smoothstep(0.24, 0.66, mask) * vAlpha * uGlobalOpacity;
+    if (glyphAlpha < 0.02) discard;
+    gl_FragColor = vec4(vColor, glyphAlpha);
+  }
+`;
+
+interface DashAfterimageSlot {
   mesh: THREE.Mesh;
-  material: THREE.MeshBasicMaterial;
+  material: AsciiSurfaceMaterial;
   age: number;
   lifetime: number;
   peakOpacity: number;
-  active: boolean;
+  isDash: boolean;
+  activeSlot: boolean;
+}
+
+interface BillboardGlyphSystem {
+  mesh: THREE.InstancedMesh;
+  geometry: THREE.PlaneGeometry;
+  material: THREE.ShaderMaterial;
+  metaAttr: THREE.InstancedBufferAttribute;
+  colorAttr: THREE.InstancedBufferAttribute;
+  count: number;
+}
+
+interface KusazuriPanelSlot {
+  pivot: THREE.Group;
+  basePitch: number;
+  baseRoll: number;
+  role: 'frontLeft' | 'frontRight' | 'sideLeft' | 'sideRight' | 'backLeft' | 'backRight';
+  pitch: number;
+  roll: number;
+}
+
+export interface PlayerVisualOptions {
+  lightRegistry?: SceneLightRegistry;
+  heroAtlas?: GlyphAtlasGenerator;
+  dashAtlas?: GlyphAtlasGenerator;
+  flameAtlas?: GlyphAtlasGenerator;
+  pbrTextures?: ProceduralTextureLibrary;
+  scene?: THREE.Scene;
+  hatVisible?: boolean;
 }
 
 export interface PlayerSyncExtras {
   verticalVelocity?: number;
+  velocityX?: number;
+  velocityZ?: number;
   grounded?: boolean;
   bankAngle?: number;
   slopePitch?: number;
@@ -57,39 +280,562 @@ export interface PlayerSyncExtras {
   onFootstep?: (foot: 'left' | 'right', isRunning: boolean) => void;
 }
 
-// Pre-allocated scratch helpers (zero per-frame GC)
 const _scratchMat = new THREE.Matrix4();
+const _scratchWorldPos = new THREE.Vector3();
+const _tmpDummy = new THREE.Object3D();
 
 function damp(current: number, target: number, lambda: number, dt: number): number {
   return current + (target - current) * (1 - Math.exp(-lambda * dt));
 }
 
+function makeMat(
+  px: number,
+  py: number,
+  pz: number,
+  rx = 0,
+  ry = 0,
+  rz = 0,
+  sx = 1,
+  sy = 1,
+  sz = 1
+): THREE.Matrix4 {
+  _tmpDummy.position.set(px, py, pz);
+  _tmpDummy.rotation.set(rx, ry, rz);
+  _tmpDummy.scale.set(sx, sy, sz);
+  _tmpDummy.updateMatrix();
+  return _tmpDummy.matrix.clone();
+}
+
 /**
- * Playable Third-Person Articulated Protagonist entity.
- *
- * Hierarchy:
- * `group -> visualPivot -> pelvis ->`
- *   - `torso -> headGroup (head + wide kasa hat + luminous gold rim halo)`
- *   - `torso -> leftShoulder -> leftArm`
- *   - `torso -> rightShoulder -> rightArm -> swordPivot (glowing rose-crimson katana)`
- *   - `torso -> capeSeg0 -> capeSeg1 -> capeSeg2` (3-segment velocity & wind-reactive spring cape)
- *   - `leftHip -> leftLeg -> leftKnee`
- *   - `rightHip -> rightLeg -> rightKnee`
- * Plus a grounded contact shadow disc & zero-GC 5-slot single-mesh afterimage pool.
+ * Curved lamellar armor plate segment (used for shikoro neck guard, sode pauldrons,
+ * kusazuri tasset skirt panels, and armored chest ribs).
+ */
+function createCurvedArmorPlate(
+  width: number,
+  height: number,
+  thickness: number,
+  curveDepth: number,
+  taperBottom = 1.0,
+  segX = 8,
+  segY = 4
+): THREE.BufferGeometry {
+  const geo = new THREE.BoxGeometry(width, height, thickness, segX, segY, 1);
+  const pos = geo.attributes.position as THREE.BufferAttribute;
+  const uv = geo.attributes.uv as THREE.BufferAttribute;
+  const halfW = Math.max(0.001, width * 0.5);
+  const halfH = Math.max(0.001, height * 0.5);
+  // World-proportional UV scale so every curved plate renders crisp, identical-size ASCII characters
+  const uvScaleU = Math.max(0.18, width * 1.45);
+  const uvScaleV = Math.max(0.14, height * 1.45);
+  for (let i = 0; i < pos.count; i++) {
+    const x = pos.getX(i);
+    const y = pos.getY(i);
+    const z = pos.getZ(i);
+    const u = x / halfW; // -1..1
+    const v = 0.5 - y / (2.0 * halfH); // 0 top .. 1 bottom
+    const widthScale = THREE.MathUtils.lerp(1.0, taperBottom, v);
+    const bendZ = -u * u * curveDepth;
+    const flareZ = v * curveDepth * 0.35;
+    pos.setXYZ(i, x * widthScale, y, z + bendZ + flareZ);
+    if (uv) {
+      uv.setXY(i, uv.getX(i) * uvScaleU, uv.getY(i) * uvScaleV);
+    }
+  }
+  if (uv) uv.needsUpdate = true;
+  geo.computeVertexNormals();
+  return geo;
+}
+
+/**
+ * Sculpted anatomical Samurai Dō (cuirass) with subtle V-taper and horizontal lamellar ridges.
+ */
+function createSamuraiDoCuirass(): THREE.BufferGeometry {
+  const profile = [
+    new THREE.Vector2(0.188, 0.0),
+    new THREE.Vector2(0.198, 0.11),
+    new THREE.Vector2(0.208, 0.14),
+    new THREE.Vector2(0.202, 0.24),
+    new THREE.Vector2(0.218, 0.27),
+    new THREE.Vector2(0.215, 0.38),
+    new THREE.Vector2(0.236, 0.42),
+    new THREE.Vector2(0.242, 0.53),
+    new THREE.Vector2(0.264, 0.58),
+    new THREE.Vector2(0.258, 0.67),
+    new THREE.Vector2(0.195, 0.74),
+    new THREE.Vector2(0.125, 0.79),
+  ];
+  const geo = new THREE.LatheGeometry(profile, 24);
+  const pos = geo.attributes.position as THREE.BufferAttribute;
+  const uv = geo.attributes.uv as THREE.BufferAttribute;
+  for (let i = 0; i < pos.count; i++) {
+    const x = pos.getX(i);
+    const y = pos.getY(i);
+    const z = pos.getZ(i);
+    // Flatten chest slightly front-to-back & give subtle sculptural breastplate relief
+    const chestBoost = y > 0.36 && y < 0.68 && z > 0 ? 1.07 : 0.84;
+    pos.setXYZ(i, x * 1.04, y, z * chestBoost);
+    if (uv) {
+      uv.setXY(i, uv.getX(i) * 1.25, THREE.MathUtils.clamp(y / 0.79, 0, 1));
+    }
+  }
+  if (uv) uv.needsUpdate = true;
+  geo.computeVertexNormals();
+  return geo;
+}
+
+/**
+ * Faceted Kabuto helmet bowl (Suji-Bachi) with brow visor (Mabizashi), fukigaeshi & radial iron ribs.
+ */
+function createKabutoDomeGeometry(): THREE.BufferGeometry {
+  const entries: MergeGeometryEntry[] = [];
+
+  const domeProfile = [
+    new THREE.Vector2(0.194, 0.0),
+    new THREE.Vector2(0.204, 0.045),
+    new THREE.Vector2(0.196, 0.125),
+    new THREE.Vector2(0.172, 0.195),
+    new THREE.Vector2(0.125, 0.255),
+    new THREE.Vector2(0.062, 0.292),
+    new THREE.Vector2(0.0, 0.302),
+  ];
+  const dome = new THREE.LatheGeometry(domeProfile, 16);
+  const dPos = dome.attributes.position as THREE.BufferAttribute;
+  for (let i = 0; i < dPos.count; i++) {
+    dPos.setZ(i, dPos.getZ(i) * 1.06);
+  }
+  dome.computeVertexNormals();
+  entries.push({ geometry: dome, matrix: makeMat(0, 0.255, 0) });
+
+  // 8 sculpted radial iron ridges (suji) hugging the kabuto dome
+  for (let r = 0; r < 8; r++) {
+    const theta = (r / 8) * Math.PI * 2;
+    const rib = new THREE.TorusGeometry(0.198, 0.0085, 5, 14, Math.PI * 0.48);
+    entries.push({
+      geometry: rib,
+      matrix: makeMat(0, 0.295, 0, 0, theta, 0, 1.0, 1.28, 1.05),
+    });
+  }
+
+  // Forward-angled brow visor (mabizashi) casting fierce shadow over the eyes
+  const visor = createCurvedArmorPlate(0.33, 0.092, 0.022, 0.098, 1.08, 10, 2);
+  entries.push({
+    geometry: visor,
+    matrix: makeMat(0, 0.268, 0.208, -0.48, 0, 0),
+  });
+
+  // Curved fukigaeshi side turnbacks flanking the temples
+  const turnbackL = createCurvedArmorPlate(0.098, 0.118, 0.018, 0.025, 0.92, 4, 2);
+  const turnbackR = createCurvedArmorPlate(0.098, 0.118, 0.018, 0.025, 0.92, 4, 2);
+  entries.push({
+    geometry: turnbackL,
+    matrix: makeMat(-0.208, 0.25, 0.085, -0.1, -1.18, 0.22),
+  });
+  entries.push({
+    geometry: turnbackR,
+    matrix: makeMat(0.208, 0.25, 0.085, -0.1, 1.18, -0.22),
+  });
+
+  return mergeNormalizedGeometries(entries, true);
+}
+
+/**
+ * Multi-tier sweeping curved Shikoro lamellar neck guard in indigo odoshi steel wrapping sides & rear.
+ */
+function createShikoroIndigoGeometry(): THREE.BufferGeometry {
+  const entries: MergeGeometryEntry[] = [];
+  for (let tier = 0; tier < 3; tier++) {
+    const radiusTop = 0.205 + tier * 0.032;
+    const radiusBot = radiusTop + 0.042;
+    const shikoro = new THREE.CylinderGeometry(
+      radiusTop,
+      radiusBot,
+      0.072,
+      18,
+      1,
+      true,
+      Math.PI * 0.28,
+      Math.PI * 1.44
+    );
+    const sUv = shikoro.attributes.uv as THREE.BufferAttribute;
+    if (sUv) {
+      for (let k = 0; k < sUv.count; k++) {
+        sUv.setXY(k, sUv.getX(k) * 0.96, sUv.getY(k) * 0.24 + tier * 0.26);
+      }
+      sUv.needsUpdate = true;
+    }
+    entries.push({
+      geometry: shikoro,
+      matrix: makeMat(0, 0.24 - tier * 0.054, -0.015),
+    });
+  }
+  return mergeNormalizedGeometries(entries, true);
+}
+
+/**
+ * Lowest crimson-laced tier of the Shikoro neck guard framing the shoulders.
+ */
+function createShikoroCrimsonTrimGeometry(): THREE.BufferGeometry {
+  const radiusTop = 0.205 + 3 * 0.030;
+  const radiusBot = radiusTop + 0.046;
+  const trim = new THREE.CylinderGeometry(
+    radiusTop,
+    radiusBot,
+    0.058,
+    18,
+    1,
+    true,
+    Math.PI * 0.28,
+    Math.PI * 1.44
+  );
+  const sUv = trim.attributes.uv as THREE.BufferAttribute;
+  if (sUv) {
+    for (let k = 0; k < sUv.count; k++) {
+      sUv.setXY(k, sUv.getX(k) * 0.96, sUv.getY(k) * 0.22);
+    }
+    sUv.needsUpdate = true;
+  }
+  trim.translate(0, 0.078, -0.015);
+  trim.computeVertexNormals();
+  return trim;
+}
+
+/**
+ * Sculpted Golden Crescent Kuwagata Crest + Central Maedate Boss + Fukigaeshi & Visor Trims.
+ */
+function createKuwagataCrestGeometry(): THREE.BufferGeometry {
+  const entries: MergeGeometryEntry[] = [];
+
+  // Sweeping notched golden crescent moon horns (matching reference silhouette)
+  const crescent = new THREE.Shape();
+  crescent.moveTo(0.0, -0.016);
+  crescent.bezierCurveTo(0.115, -0.01, 0.26, 0.08, 0.325, 0.30);
+  crescent.lineTo(0.285, 0.312);
+  crescent.lineTo(0.265, 0.285);
+  crescent.lineTo(0.242, 0.295);
+  crescent.bezierCurveTo(0.19, 0.125, 0.095, 0.056, 0.0, 0.056);
+  crescent.bezierCurveTo(-0.095, 0.056, -0.19, 0.125, -0.242, 0.295);
+  crescent.lineTo(-0.265, 0.285);
+  crescent.lineTo(-0.285, 0.312);
+  crescent.lineTo(-0.325, 0.30);
+  crescent.bezierCurveTo(-0.26, 0.08, -0.115, -0.01, 0.0, -0.016);
+
+  const hornGeo = new THREE.ExtrudeGeometry(crescent, {
+    depth: 0.022,
+    bevelEnabled: true,
+    bevelThickness: 0.009,
+    bevelSize: 0.008,
+    bevelSegments: 2,
+    curveSegments: 16,
+  });
+  hornGeo.center();
+  entries.push({
+    geometry: hornGeo,
+    matrix: makeMat(0, 0.445, 0.215, -0.15, 0, 0),
+  });
+
+  // Central sculpted Maedate sun/mon boss medallion & mounting bracket
+  entries.push({
+    geometry: new THREE.CylinderGeometry(0.058, 0.064, 0.034, 14),
+    matrix: makeMat(0, 0.328, 0.228, Math.PI * 0.5 - 0.16, 0, 0),
+  });
+  entries.push({
+    geometry: new THREE.TorusGeometry(0.058, 0.008, 6, 14),
+    matrix: makeMat(0, 0.328, 0.242, -0.16, 0, 0),
+  });
+
+  // Top Tehen crown ring finial
+  entries.push({
+    geometry: new THREE.TorusGeometry(0.042, 0.012, 6, 14),
+    matrix: makeMat(0, 0.562, 0, Math.PI * 0.5, 0, 0),
+  });
+
+  // Gold brow visor trim & fukigaeshi temple medallions
+  entries.push({
+    geometry: new THREE.TorusGeometry(0.17, 0.008, 5, 18, Math.PI * 0.86),
+    matrix: makeMat(0, 0.264, 0.086, Math.PI * 0.5 - 0.36, 0, Math.PI * 0.07),
+  });
+  entries.push({
+    geometry: new THREE.BoxGeometry(0.016, 0.092, 0.078),
+    matrix: makeMat(-0.218, 0.255, 0.085, -0.1, 0.22, 0.2),
+  });
+  entries.push({
+    geometry: new THREE.BoxGeometry(0.016, 0.092, 0.078),
+    matrix: makeMat(0.218, 0.255, 0.085, -0.1, -0.22, -0.2),
+  });
+
+  return mergeNormalizedGeometries(entries, true);
+}
+
+/**
+ * Two-strand helical twisted braided rope torus for the Samurai waist obi belt.
+ */
+function createTwistedObiRopeGeometry(
+  majorRadiusX: number,
+  majorRadiusZ: number,
+  strandRadius: number,
+  twists = 14,
+  tubularSegs = 84,
+  radialSegs = 6
+): THREE.BufferGeometry {
+  const entries: MergeGeometryEntry[] = [];
+  for (let strand = 0; strand < 2; strand++) {
+    const phase = strand * Math.PI;
+    const pts: THREE.Vector3[] = [];
+    for (let i = 0; i < tubularSegs; i++) {
+      const t = (i / tubularSegs) * Math.PI * 2;
+      const helix = t * twists + phase;
+      const rOff = Math.cos(helix) * strandRadius * 0.68;
+      const yOff = Math.sin(helix) * strandRadius * 0.68;
+      pts.push(
+        new THREE.Vector3(
+          Math.cos(t) * (majorRadiusX + rOff),
+          yOff,
+          Math.sin(t) * (majorRadiusZ + rOff)
+        )
+      );
+    }
+    const curve = new THREE.CatmullRomCurve3(pts, true);
+    const tube = new THREE.TubeGeometry(curve, tubularSegs, strandRadius, radialSegs, true);
+    const tUv = tube.attributes.uv as THREE.BufferAttribute;
+    if (tUv) {
+      for (let k = 0; k < tUv.count; k++) {
+        tUv.setXY(k, tUv.getX(k) * 4.5, tUv.getY(k) * 0.5);
+      }
+      tUv.needsUpdate = true;
+    }
+    entries.push({ geometry: tube, matrix: makeMat(0, 0, 0) });
+  }
+  return mergeNormalizedGeometries(entries, true);
+}
+
+/**
+ * U-shaped gold border frame hugging curved sode pauldrons or kusazuri tasset skirt panels.
+ */
+function createPlateGoldBorderFrame(
+  width: number,
+  height: number,
+  curveDepth: number,
+  taperBottom: number,
+  barThick = 0.015
+): THREE.BufferGeometry {
+  const entries: MergeGeometryEntry[] = [];
+  const halfW = width * 0.5;
+  const sideH = height;
+
+  // Left & right vertical bars following the plate taper & curvature
+  const makeSideBar = (sideSign: -1 | 1): THREE.BufferGeometry => {
+    const bar = new THREE.BoxGeometry(barThick, sideH, barThick * 1.4, 1, 6, 1);
+    const pos = bar.attributes.position as THREE.BufferAttribute;
+    for (let i = 0; i < pos.count; i++) {
+      const x = pos.getX(i);
+      const y = pos.getY(i);
+      const z = pos.getZ(i);
+      const v = 0.5 - y / sideH;
+      const edgeX = sideSign * halfW * THREE.MathUtils.lerp(1.0, taperBottom, v);
+      const bendZ = -curveDepth + v * curveDepth * 0.35;
+      pos.setXYZ(i, x + edgeX, y, z + bendZ);
+    }
+    bar.computeVertexNormals();
+    return bar;
+  };
+
+  entries.push({ geometry: makeSideBar(-1), matrix: makeMat(0, 0, 0) });
+  entries.push({ geometry: makeSideBar(1), matrix: makeMat(0, 0, 0) });
+
+  // Curved bottom horizontal bar
+  const botBar = createCurvedArmorPlate(
+    width * taperBottom + barThick,
+    barThick * 1.15,
+    barThick * 1.5,
+    curveDepth,
+    1.0,
+    6,
+    1
+  );
+  entries.push({
+    geometry: botBar,
+    matrix: makeMat(0, -height * 0.5 + barThick * 0.35, curveDepth * 0.35),
+  });
+
+  return mergeNormalizedGeometries(entries, true);
+}
+
+/**
+ * Wide pleated Samurai Hakama trouser leg with front & side box-pleat ridges + knee tie cuff.
+ */
+function createPleatedHakamaThighGeometry(): THREE.BufferGeometry {
+  const height = 0.46;
+  const geo = new THREE.CylinderGeometry(0.158, 0.145, height, 18, 6);
+  const pos = geo.attributes.position as THREE.BufferAttribute;
+  const uv = geo.attributes.uv as THREE.BufferAttribute;
+  for (let i = 0; i < pos.count; i++) {
+    const x = pos.getX(i);
+    const y = pos.getY(i);
+    const z = pos.getZ(i);
+    const t = THREE.MathUtils.clamp(0.5 - y / height, 0, 1); // 0 top .. 1 bottom
+    const angle = Math.atan2(z, x);
+    // Crisp billowing hakama pleats widest at mid-thigh, gathered cleanly at knee binding
+    const billow = t < 0.82 ? 1.0 + Math.sin((t / 0.82) * Math.PI) * 0.18 : 0.72;
+    const pleatWave = 1.0 + Math.cos(angle * 6.0) * 0.085 * (1.0 - t * 0.35);
+    pos.setXYZ(i, x * billow * pleatWave, y - 0.23, z * billow * pleatWave * 1.06);
+    if (uv) {
+      uv.setXY(i, uv.getX(i) * 1.35, uv.getY(i) * 1.2);
+    }
+  }
+  if (uv) uv.needsUpdate = true;
+  geo.computeVertexNormals();
+  return geo;
+}
+
+/**
+ * Curved Katana blade geometry along a graceful sori (curve) with tapered kissaki tip.
+ */
+function createCurvedKatanaBladeGeometry(length = 1.56): THREE.BufferGeometry {
+  const shape = new THREE.Shape();
+  shape.moveTo(0, 0);
+  shape.quadraticCurveTo(0.045, length * 0.52, 0.085, length * 0.92);
+  shape.lineTo(0.068, length);
+  shape.lineTo(0.048, length * 0.91);
+  shape.quadraticCurveTo(0.012, length * 0.52, -0.024, 0);
+  shape.closePath();
+
+  const geo = new THREE.ExtrudeGeometry(shape, {
+    depth: 0.012,
+    bevelEnabled: true,
+    bevelThickness: 0.004,
+    bevelSize: 0.004,
+    bevelSegments: 1,
+    curveSegments: 12,
+  });
+  geo.translate(0, 0, -0.006);
+  geo.computeVertexNormals();
+  return geo;
+}
+
+/**
+ * Curved Runic Ribbon Geometry hugging the outer spine of the left-hip Saya scabbard.
+ */
+function createRunicSayaRibbonGeometry(curve: THREE.CatmullRomCurve3): THREE.BufferGeometry {
+  const segs = 28;
+  const halfW = 0.020;
+  const positions: number[] = [];
+  const uvs: number[] = [];
+  const indices: number[] = [];
+
+  for (let i = 0; i <= segs; i++) {
+    const t = i / segs;
+    const pt = curve.getPoint(t);
+    // Outward offset toward -X/+Z (visible from both front-left and rear-left views)
+    const ox = -0.022;
+    const oz = 0.014;
+    positions.push(pt.x + ox, pt.y + halfW, pt.z + oz);
+    positions.push(pt.x + ox, pt.y - halfW, pt.z + oz);
+    uvs.push(t, 1.0);
+    uvs.push(t, 0.0);
+
+    if (i < segs) {
+      const a = i * 2;
+      const b = a + 1;
+      const c = a + 2;
+      const d = a + 3;
+      indices.push(a, b, c, b, d, c);
+    }
+  }
+
+  const geo = new THREE.BufferGeometry();
+  geo.setAttribute('position', new THREE.Float32BufferAttribute(positions, 3));
+  geo.setAttribute('uv', new THREE.Float32BufferAttribute(uvs, 2));
+  geo.setIndex(indices);
+  geo.computeVertexNormals();
+  return geo;
+}
+
+function createBillboardGlyphSystem(
+  count: number,
+  atlas: GlyphAtlasGenerator,
+  blending: THREE.Blending
+): BillboardGlyphSystem {
+  const geo = new THREE.PlaneGeometry(1, 1, 1, 1);
+  const metaArray = new Float32Array(count * 4);
+  const colorArray = new Float32Array(count * 3);
+  const metaAttr = new THREE.InstancedBufferAttribute(metaArray, 4);
+  const colorAttr = new THREE.InstancedBufferAttribute(colorArray, 3);
+  metaAttr.setUsage(THREE.DynamicDrawUsage);
+  colorAttr.setUsage(THREE.DynamicDrawUsage);
+  geo.setAttribute('aGlyphMeta', metaAttr);
+  geo.setAttribute('aGlyphColor', colorAttr);
+
+  const mat = new THREE.ShaderMaterial({
+    vertexShader: GLYPH_BILLBOARD_VERT,
+    fragmentShader: GLYPH_BILLBOARD_FRAG,
+    uniforms: {
+      uGlyphAtlas: { value: atlas.surfaceTexture },
+      uGlyphCount: { value: atlas.glyphCount },
+      uGlobalOpacity: { value: 1.0 },
+    },
+    transparent: true,
+    depthWrite: false,
+    blending,
+    toneMapped: false,
+  });
+
+  const mesh = new THREE.InstancedMesh(geo, mat, count);
+  mesh.frustumCulled = false;
+  mesh.userData.skipNormalPass = true;
+  mesh.renderOrder = 4;
+  for (let i = 0; i < count; i++) {
+    _scratchMat.makeTranslation(0, 0, 0);
+    mesh.setMatrixAt(i, _scratchMat);
+    metaAttr.setXYZW(i, 0, 0.12, 0, 0);
+    colorAttr.setXYZ(i, 1, 1, 1);
+  }
+  mesh.instanceMatrix.needsUpdate = true;
+
+  return { mesh, geometry: geo, material: mat, metaAttr, colorAttr, count };
+}
+
+/**
+ * Playable Third-Person Armored Samurai Protagonist (Module 1 — Multi-Zone ASCII + SkinnedMesh GLB):
+ * - Faceted dark iron *kabuto* helmet `[H]` with sweeping beveled golden *kuwagata* crescent crest
+ *   & multi-tier *shikoro* neck guard + sculpted crimson *menpō* mask with amber-gold glowing eyes
+ * - Multi-zone laminated armor shader: crimson lacquer *dō* (`#%$860`), indigo *odoshi* steel (`X=%#01`),
+ *   aged metallic gold *obi* / *kuwagata* (`+:=.`), dark iron gauntlets & war boots
+ * - 6 physically swinging articulated *kusazuri* hip skirt panels + 4-tier curved *sode* pauldrons
+ * - Curved left-hip *saya* with glowing cyan/gold runic ASCII strip + drawn flaming katana in combat
+ * - Perspective ground character telemetry ring (`0 8 $ = + -`) + sparse amber ASCII embers
+ * - Drop-in `SkinnedAsciiCharacter` support for loading external `.glb` characters with `USE_SKINNING`
  */
 export class Player {
   public readonly group = new THREE.Group();
   public readonly visualPivot = new THREE.Group();
-  /** Independent world-space group for sprint/dash afterimages (added to scene alongside player.group). */
   public readonly afterimageGroup = new THREE.Group();
 
-  private readonly cloakMat: AsciiWorldMaterial;
-  private readonly capeMat: AsciiWorldMaterial;
+  private readonly proceduralRigRoot = new THREE.Group();
+  private readonly skinnedGlb: SkinnedAsciiCharacter;
+  private modelMode: PlayerModelMode = 'procedural';
+
+  private readonly lightRegistry: SceneLightRegistry;
+  private readonly ownsLightRegistry: boolean;
+  private readonly ownedAtlases: GlyphAtlasGenerator[] = [];
+  private readonly armorAtlases: SamuraiArmorAtlasBundle;
+
+  // 5 Multi-Zone Samurai ASCII Surface Materials
+  private readonly crimsonMat: AsciiSurfaceMaterial;
+  private readonly indigoMat: AsciiSurfaceMaterial;
+  private readonly hakamaMat: AsciiSurfaceMaterial;
+  private readonly goldMat: AsciiSurfaceMaterial;
+  private readonly ironMat: AsciiSurfaceMaterial;
+  private readonly bladeEdgeMat: THREE.MeshBasicMaterial;
+  private readonly runicSayaMat: THREE.ShaderMaterial;
 
   // Hierarchical articulated rig pivots
   private readonly pelvis = new THREE.Group();
   private readonly torso = new THREE.Group();
+  private readonly sashRibbonsPivot = new THREE.Group();
+  private readonly scabbardGroup = new THREE.Group();
+  private readonly scabbardKatanaHilt = new THREE.Group();
   private readonly headGroup = new THREE.Group();
+  private readonly hatGroup = new THREE.Group();
   private readonly leftShoulder = new THREE.Group();
   private readonly leftArm = new THREE.Group();
   private readonly rightShoulder = new THREE.Group();
@@ -103,31 +849,43 @@ export class Player {
   private readonly rightLeg = new THREE.Group();
   private readonly rightKnee = new THREE.Group();
 
-  private readonly capeSeg0 = new THREE.Group();
-  private readonly capeSeg1 = new THREE.Group();
-  private readonly capeSeg2 = new THREE.Group();
+  private readonly kusazuriPanels: KusazuriPanelSlot[] = [];
+
+  private readonly ambientEmbers: BillboardGlyphSystem;
+  private readonly bladeFlames: BillboardGlyphSystem;
+  private readonly dashRing: BillboardGlyphSystem;
 
   private readonly contactShadowMesh: THREE.Mesh;
   private readonly contactShadowMat: THREE.ShaderMaterial;
+  private readonly footprintAuraMesh: THREE.Mesh;
+  private readonly footprintAuraMat: THREE.ShaderMaterial;
 
   private readonly charmLightPos = new THREE.Vector3();
+  private readonly bladeLightPos = new THREE.Vector3();
   private readonly geometries: THREE.BufferGeometry[] = [];
   private readonly ownedMaterials: THREE.Material[] = [];
-  private readonly afterimageSlots: AfterimageSlot[] = [];
+  private readonly afterimageSlots: DashAfterimageSlot[] = [];
 
-  // Procedural animation & cape spring state (zero heap allocations)
+  // Procedural animation & spring state (zero heap allocations)
+  private hatVisible = true;
   private animPhase = 0;
   private prevStrideSign = 1;
   private stepCooldown = 0;
   private squashY = 1.0;
   private squashVel = 0;
-  private capePitch0 = 0.14;
-  private capePitch1 = 0.08;
-  private capePitch2 = 0.06;
-  private capeRoll0 = 0;
-  private capeRoll1 = 0;
-  private capeRoll2 = 0;
+  private sashPitch = 0.08;
+  private sashRoll = 0.0;
   private prevYaw = 0;
+  private prevState: PlayerMovementState = 'IDLE';
+
+  // Weapon sheathed-vs-combat state (sheathed in casual travel; drawn & ignited on attack/cast for 2.5s)
+  private weaponCombatTimer = 0;
+  private weaponIgnite = 0;
+
+  private dashRingTimer = -1;
+  private dashRingX = 0;
+  private dashRingY = 0;
+  private dashRingZ = 0;
 
   private nextAfterimageIdx = 0;
   private afterimageCooldown = 0;
@@ -136,47 +894,43 @@ export class Player {
   private lastGhostZ = Number.NaN;
   private disposed = false;
 
-  constructor(materialFactory: AsciiMaterialFactory) {
-    // High-contrast nocturnal indigo cloak with crisp silver-cyan silhouette rim light
-    this.cloakMat = materialFactory.getOrCreate('CHARACTER', {
-      primaryColor: 0x486b90,
-      secondaryColor: 0x09111c,
-      rimColor: 0xd6f3ff,
-      rimStrength: 1.38,
-      underlayStrength: 0.54,
-      edgeBoost: 0.84,
-      clothSway: 0.022,
-      charScale: 0.36,
-    });
+  constructor(materialFactory: AsciiMaterialFactory, options: PlayerVisualOptions = {}) {
+    if (options.lightRegistry) {
+      this.lightRegistry = options.lightRegistry;
+      this.ownsLightRegistry = false;
+    } else if (typeof materialFactory.getLightRegistry === 'function') {
+      this.lightRegistry = materialFactory.getLightRegistry();
+      this.ownsLightRegistry = false;
+    } else {
+      this.lightRegistry = new SceneLightRegistry();
+      this.ownsLightRegistry = true;
+    }
 
-    this.capeMat = materialFactory.getOrCreate('CHARACTER', {
-      primaryColor: 0x3b5b7e,
-      secondaryColor: 0x080f1a,
-      rimColor: 0xd2efff,
-      rimStrength: 1.42,
-      underlayStrength: 0.54,
-      edgeBoost: 0.82,
-      clothSway: 0.032,
-      charScale: 0.36,
-      doubleSided: true,
-    });
+    const heroAtlas =
+      options.heroAtlas ??
+      (() => {
+        const a = GlyphAtlasGenerator.createSurfaceStripAtlas(SURFACE_HERO_RAMP, 4);
+        this.ownedAtlases.push(a);
+        return a;
+      })();
 
-    const hatMat = materialFactory.getOrCreate('CHARACTER', {
-      primaryColor: 0xc0daee,
-      secondaryColor: 0x0b141f,
-      rimColor: 0xffe4a6,
-      rimStrength: 1.05,
-      underlayStrength: 0.38,
-      edgeBoost: 0.68,
-      clothSway: 0.0,
-      charScale: 0.38,
-    });
+    const dashAtlas =
+      options.dashAtlas ??
+      (() => {
+        const a = GlyphAtlasGenerator.createSurfaceStripAtlas(SURFACE_DASH_RAMP, 4, 800, 0.45, false);
+        this.ownedAtlases.push(a);
+        return a;
+      })();
 
-    const charmMat = materialFactory.getOrCreate('EFFECT', {
-      primaryColor: 0xffd170,
-      emissiveLift: 1.22,
-      charScale: 0.34,
-    });
+    const flameAtlas =
+      options.flameAtlas ??
+      (() => {
+        const a = GlyphAtlasGenerator.createSurfaceStripAtlas(SURFACE_FLAME_RAMP, 4);
+        this.ownedAtlases.push(a);
+        return a;
+      })();
+
+    this.armorAtlases = GlyphAtlasGenerator.createSamuraiArmorAtlasBundle(4);
 
     const trackGeo = <T extends THREE.BufferGeometry>(geo: T): T => {
       this.geometries.push(geo);
@@ -187,7 +941,72 @@ export class Player {
       return mat;
     };
 
-    // --- 1. Grounded Contact Shadow Disc (stays flush with terrain under feet) ---
+    // --- 5 Multi-Zone Armored Samurai Surface ASCII Materials (with 512×512 PBR relief) ---
+    const armorPbr = options.pbrTextures?.samuraiArmorPlates;
+    const clothPbr = options.pbrTextures?.wovenHakamaCloth;
+
+    this.crimsonMat = trackMat(
+      new AsciiSurfaceMaterial({
+        atlas: this.armorAtlases.crimsonAtlas,
+        lightRegistry: this.lightRegistry,
+        preset: 'samuraiCrimsonLacquer',
+        pbrSet: armorPbr,
+        normalScale: 1.15,
+        tileScale: [13, 12],
+        side: THREE.DoubleSide,
+      })
+    );
+
+    this.indigoMat = trackMat(
+      new AsciiSurfaceMaterial({
+        atlas: this.armorAtlases.indigoAtlas,
+        lightRegistry: this.lightRegistry,
+        preset: 'samuraiIndigoSteel',
+        pbrSet: armorPbr,
+        normalScale: 1.05,
+        tileScale: [13, 12],
+        side: THREE.DoubleSide,
+      })
+    );
+
+    this.hakamaMat = trackMat(
+      new AsciiSurfaceMaterial({
+        atlas: this.armorAtlases.indigoAtlas,
+        lightRegistry: this.lightRegistry,
+        preset: 'samuraiIndigoSteel',
+        pbrSet: clothPbr ?? armorPbr,
+        normalScale: 1.1,
+        tileScale: [14, 14],
+        lumScale: 0.72,
+        side: THREE.DoubleSide,
+      })
+    );
+
+    this.goldMat = trackMat(
+      new AsciiSurfaceMaterial({
+        atlas: this.armorAtlases.goldAtlas,
+        lightRegistry: this.lightRegistry,
+        preset: 'samuraiAgedGold',
+        pbrSet: armorPbr,
+        normalScale: 0.45,
+        tileScale: [10, 10],
+        side: THREE.DoubleSide,
+      })
+    );
+
+    this.ironMat = trackMat(
+      new AsciiSurfaceMaterial({
+        atlas: heroAtlas,
+        lightRegistry: this.lightRegistry,
+        preset: 'samuraiDarkIron',
+        pbrSet: armorPbr,
+        normalScale: 0.95,
+        tileScale: [13, 12],
+        side: THREE.DoubleSide,
+      })
+    );
+
+    // --- 1. Grounded Contact Shadow Disc + Perspective Character Telemetry Aura ---
     const shadowGeo = trackGeo(new THREE.PlaneGeometry(1.75, 1.75, 1, 1));
     shadowGeo.rotateX(-Math.PI * 0.5);
     this.contactShadowMat = trackMat(
@@ -202,258 +1021,856 @@ export class Player {
       })
     );
     this.contactShadowMesh = new THREE.Mesh(shadowGeo, this.contactShadowMat);
-    this.contactShadowMesh.position.y = 0.035;
+    this.contactShadowMesh.position.y = 0.032;
     this.contactShadowMesh.userData.skipNormalPass = true;
+    this.contactShadowMesh.userData.skipWaterReflection = true;
     this.contactShadowMesh.renderOrder = 1;
     this.group.add(this.contactShadowMesh);
 
-    // --- 2. Pelvis & Articulated Legs (Left/Right Hip -> Thigh -> Knee -> Shin/Foot) ---
-    this.pelvis.position.set(0, 0.96, 0);
-    this.visualPivot.add(this.pelvis);
+    const auraGeo = trackGeo(new THREE.PlaneGeometry(2.15, 2.15, 1, 1));
+    auraGeo.rotateX(-Math.PI * 0.5);
+    this.footprintAuraMat = trackMat(
+      new THREE.ShaderMaterial({
+        vertexShader: FOOTPRINT_AURA_VERT,
+        fragmentShader: FOOTPRINT_AURA_FRAG,
+        transparent: true,
+        depthWrite: false,
+        polygonOffset: true,
+        polygonOffsetFactor: -2,
+        polygonOffsetUnits: -2,
+        toneMapped: false,
+        uniforms: {
+          uGlyphAtlas: { value: this.armorAtlases.footprintAtlas.surfaceTexture },
+          uGlyphCount: { value: this.armorAtlases.footprintAtlas.glyphCount },
+          uTime: { value: 0 },
+          uOpacity: { value: 0.82 },
+          uCombatIntensity: { value: 0 },
+          uMoveFactor: { value: 0 },
+        },
+      })
+    );
+    this.footprintAuraMesh = new THREE.Mesh(auraGeo, this.footprintAuraMat);
+    this.footprintAuraMesh.position.y = 0.044;
+    this.footprintAuraMesh.userData.skipNormalPass = true;
+    this.footprintAuraMesh.userData.skipWaterReflection = true;
+    this.footprintAuraMesh.renderOrder = 2;
+    this.group.add(this.footprintAuraMesh);
 
-    // Hakama hip waist wrap (merged into pelvis)
-    const pelvisGeo = trackGeo(new THREE.CylinderGeometry(0.28, 0.36, 0.3, 12));
-    const pelvisMesh = new THREE.Mesh(pelvisGeo, this.cloakMat);
+    // --- 2. Pelvis, Pleated Indigo Hakama, Crimson Suneate Shin Guards, Indigo Tabi & Waraji Sandals ---
+    this.pelvis.position.set(0, 0.96, 0);
+    this.proceduralRigRoot.add(this.pelvis);
+
+    const pelvisUnderGeo = trackGeo(new THREE.CylinderGeometry(0.205, 0.245, 0.24, 14, 2));
+    const pelvisMesh = new THREE.Mesh(pelvisUnderGeo, this.hakamaMat);
     pelvisMesh.position.y = -0.02;
+    pelvisMesh.userData.skipNormalPass = true;
     this.pelvis.add(pelvisMesh);
 
-    const thighGeo = trackGeo(new THREE.CylinderGeometry(0.145, 0.165, 0.48, 10));
-    thighGeo.translate(0, -0.24, 0);
-
-    const shinGeo = trackGeo(
+    // Wide Pleated Indigo Hakama Trousers (`wovenHakamaCloth`) + Knee Tie Band
+    const hakamaThighGeo = trackGeo(
       mergeNormalizedGeometries(
         [
           {
-            geometry: new THREE.CylinderGeometry(0.125, 0.095, 0.44, 9),
-            matrix: _scratchMat.makeTranslation(0, -0.22, 0).clone(),
+            geometry: createPleatedHakamaThighGeometry(),
+            matrix: makeMat(0, 0, 0),
           },
           {
-            geometry: new THREE.BoxGeometry(0.16, 0.08, 0.28),
-            matrix: _scratchMat.makeTranslation(0, -0.44, 0.055).clone(),
+            geometry: createCurvedArmorPlate(0.145, 0.115, 0.026, 0.044, 0.86, 6, 2),
+            matrix: makeMat(0, -0.44, 0.112),
           },
         ],
         true
       )
     );
 
-    this.leftHip.position.set(-0.17, -0.04, 0);
-    this.leftLeg.add(new THREE.Mesh(thighGeo, this.cloakMat));
-    this.leftKnee.position.set(0, -0.46, 0);
-    this.leftKnee.add(new THREE.Mesh(shinGeo, this.cloakMat));
-    this.leftLeg.add(this.leftKnee);
-    this.leftHip.add(this.leftLeg);
-    this.pelvis.add(this.leftHip);
+    // Crimson Suneate Shin Splints + Indigo Knee Binding Cords & Dark Tabi Sock
+    const suneateCrimsonGeo = trackGeo(
+      mergeNormalizedGeometries(
+        [
+          {
+            geometry: createCurvedArmorPlate(0.172, 0.315, 0.024, 0.046, 0.82, 7, 3),
+            matrix: makeMat(0, -0.20, 0.072),
+          },
+          // Outer & inner side shin splints
+          {
+            geometry: createCurvedArmorPlate(0.088, 0.285, 0.020, 0.022, 0.85, 4, 2),
+            matrix: makeMat(-0.078, -0.20, 0.012, 0, -Math.PI * 0.45, 0),
+          },
+          {
+            geometry: createCurvedArmorPlate(0.088, 0.285, 0.020, 0.022, 0.85, 4, 2),
+            matrix: makeMat(0.078, -0.20, 0.012, 0, Math.PI * 0.45, 0),
+          },
+        ],
+        true
+      )
+    );
 
-    this.rightHip.position.set(0.17, -0.04, 0);
-    this.rightLeg.add(new THREE.Mesh(thighGeo, this.cloakMat));
-    this.rightKnee.position.set(0, -0.46, 0);
-    this.rightKnee.add(new THREE.Mesh(shinGeo, this.cloakMat));
-    this.rightLeg.add(this.rightKnee);
-    this.rightHip.add(this.rightLeg);
-    this.pelvis.add(this.rightHip);
+    const shinIndigoGeo = trackGeo(
+      mergeNormalizedGeometries(
+        [
+          // Calf & ankle dark cloth
+          {
+            geometry: new THREE.CylinderGeometry(0.104, 0.078, 0.36, 12),
+            matrix: makeMat(0, -0.18, 0),
+          },
+          // Indigo knee binding wrap + front knot just below knee
+          {
+            geometry: new THREE.TorusGeometry(0.098, 0.018, 6, 14),
+            matrix: makeMat(0, -0.055, 0.008, Math.PI * 0.5, 0, 0),
+          },
+          {
+            geometry: new THREE.SphereGeometry(0.026, 7, 6),
+            matrix: makeMat(0, -0.055, 0.106, 0, 0, 0, 1.15, 0.85, 0.85),
+          },
+          // Dark Tabi sock contour (bottom above sandal sole)
+          {
+            geometry: new THREE.CylinderGeometry(0.074, 0.078, 0.095, 10),
+            matrix: makeMat(0, -0.375, 0.006),
+          },
+          {
+            geometry: new THREE.BoxGeometry(0.128, 0.068, 0.245),
+            matrix: makeMat(0, -0.408, 0.056),
+          },
+          {
+            geometry: new THREE.SphereGeometry(0.064, 8, 6),
+            matrix: makeMat(0, -0.412, 0.172, 0, 0, 0, 1.0, 0.58, 1.05),
+          },
+        ],
+        true
+      )
+    );
 
-    // --- 3. Articulated Torso (Chest + Haori Shoulder Mantle + Luminous Obi Sash & Lantern Charm) ---
-    this.torso.position.set(0, 0.14, 0);
+    // Woven Gold/Hemp Waraji Straw Sandals grounded cleanly at y = -0.462 (world y = 0.0)
+    const sandalGoldGeo = trackGeo(
+      mergeNormalizedGeometries(
+        [
+          // Flat straw sole
+          {
+            geometry: new THREE.BoxGeometry(0.146, 0.024, 0.288),
+            matrix: makeMat(0, -0.450, 0.058),
+          },
+          // Rounded front sole toe pad
+          {
+            geometry: new THREE.CylinderGeometry(0.072, 0.074, 0.024, 10),
+            matrix: makeMat(0, -0.450, 0.185, 0, 0, 0, 1.0, 1.0, 0.68),
+          },
+          // Crossed toe thong & ankle waraji straps
+          {
+            geometry: new THREE.TorusGeometry(0.064, 0.011, 5, 10, Math.PI),
+            matrix: makeMat(0, -0.422, 0.125, -0.45, 0, 0),
+          },
+          {
+            geometry: new THREE.TorusGeometry(0.076, 0.012, 5, 12),
+            matrix: makeMat(0, -0.398, 0.012, Math.PI * 0.5 + 0.16, 0, 0),
+          },
+        ],
+        true
+      )
+    );
+
+    const buildLeg = (hip: THREE.Group, leg: THREE.Group, knee: THREE.Group, xOff: number): void => {
+      hip.position.set(xOff, -0.04, 0);
+      const thighMesh = new THREE.Mesh(hakamaThighGeo, this.hakamaMat);
+      thighMesh.userData.skipNormalPass = true;
+      leg.add(thighMesh);
+
+      knee.position.set(0, -0.46, 0);
+      const suneateMesh = new THREE.Mesh(suneateCrimsonGeo, this.crimsonMat);
+      suneateMesh.userData.skipNormalPass = true;
+      const shinMesh = new THREE.Mesh(shinIndigoGeo, this.indigoMat);
+      shinMesh.userData.skipNormalPass = true;
+      const sandalMesh = new THREE.Mesh(sandalGoldGeo, this.goldMat);
+      sandalMesh.userData.skipNormalPass = true;
+      knee.add(suneateMesh, shinMesh, sandalMesh);
+
+      leg.add(knee);
+      hip.add(leg);
+      this.pelvis.add(hip);
+    };
+    buildLeg(this.leftHip, this.leftLeg, this.leftKnee, -0.152);
+    buildLeg(this.rightHip, this.rightLeg, this.rightKnee, 0.152);
+
+    // --- 2b. 6 Articulated Kusazuri Armor Skirt Panels (Crimson + Indigo lames + Gold U-Border Frame) ---
+    const kusazuriCrimsonGeo = trackGeo(
+      mergeNormalizedGeometries(
+        [
+          {
+            geometry: createCurvedArmorPlate(0.246, 0.118, 0.022, 0.048, 1.04, 6, 2),
+            matrix: makeMat(0, -0.065, 0.015),
+          },
+          {
+            geometry: createCurvedArmorPlate(0.262, 0.118, 0.022, 0.052, 1.05, 6, 2),
+            matrix: makeMat(0, -0.178, 0.028),
+          },
+          {
+            geometry: createCurvedArmorPlate(0.278, 0.116, 0.022, 0.056, 1.05, 6, 2),
+            matrix: makeMat(0, -0.290, 0.042),
+          },
+        ],
+        true
+      )
+    );
+
+    const kusazuriIndigoGeo = trackGeo(
+      mergeNormalizedGeometries(
+        [
+          {
+            geometry: createCurvedArmorPlate(0.294, 0.112, 0.022, 0.060, 1.05, 6, 2),
+            matrix: makeMat(0, -0.400, 0.056),
+          },
+          {
+            geometry: createCurvedArmorPlate(0.308, 0.104, 0.022, 0.064, 1.04, 6, 2),
+            matrix: makeMat(0, -0.502, 0.070),
+          },
+        ],
+        true
+      )
+    );
+
+    const kusazuriGoldGeo = trackGeo(
+      createPlateGoldBorderFrame(0.266, 0.545, 0.058, 1.16, 0.014)
+    );
+    kusazuriGoldGeo.translate(0, -0.285, 0.066);
+
+    const kusazuriSpecs: Array<{
+      role: KusazuriPanelSlot['role'];
+      angleY: number;
+      radiusX: number;
+      radiusZ: number;
+      basePitch: number;
+    }> = [
+      { role: 'frontLeft', angleY: -0.44, radiusX: 0.215, radiusZ: 0.195, basePitch: -0.12 },
+      { role: 'frontRight', angleY: 0.44, radiusX: 0.215, radiusZ: 0.195, basePitch: -0.12 },
+      { role: 'sideLeft', angleY: -Math.PI * 0.5, radiusX: 0.238, radiusZ: 0.19, basePitch: -0.16 },
+      { role: 'sideRight', angleY: Math.PI * 0.5, radiusX: 0.238, radiusZ: 0.19, basePitch: -0.16 },
+      { role: 'backLeft', angleY: -Math.PI + 0.44, radiusX: 0.215, radiusZ: 0.195, basePitch: -0.14 },
+      { role: 'backRight', angleY: Math.PI - 0.44, radiusX: 0.215, radiusZ: 0.195, basePitch: -0.14 },
+    ];
+
+    for (let i = 0; i < kusazuriSpecs.length; i++) {
+      const spec = kusazuriSpecs[i];
+      const mount = new THREE.Group();
+      mount.position.set(
+        Math.sin(spec.angleY) * spec.radiusX,
+        0.055,
+        Math.cos(spec.angleY) * spec.radiusZ
+      );
+      mount.rotation.y = spec.angleY;
+
+      const panelPivot = new THREE.Group();
+      panelPivot.rotation.x = spec.basePitch;
+      panelPivot.add(
+        new THREE.Mesh(kusazuriCrimsonGeo, this.crimsonMat),
+        new THREE.Mesh(kusazuriIndigoGeo, this.indigoMat),
+        new THREE.Mesh(kusazuriGoldGeo, this.goldMat)
+      );
+      mount.add(panelPivot);
+      this.pelvis.add(mount);
+
+      this.kusazuriPanels.push({
+        pivot: panelPivot,
+        basePitch: spec.basePitch,
+        baseRoll: 0,
+        role: spec.role,
+        pitch: spec.basePitch,
+        roll: 0,
+      });
+    }
+
+    // --- 3. Sculpted Crimson Lacquer Torso (Dō) + Indigo Odoshi Flanking + Twisted Rope Obi & Bow ---
+    this.torso.position.set(0, 0.11, 0);
     this.pelvis.add(this.torso);
 
-    const torsoGeo = trackGeo(
+    const cuirassCrimsonGeo = trackGeo(
       mergeNormalizedGeometries(
         [
           {
-            geometry: new THREE.CylinderGeometry(0.32, 0.28, 0.72, 12),
-            matrix: _scratchMat.makeTranslation(0, 0.36, 0).clone(),
+            geometry: createSamuraiDoCuirass(),
+            matrix: makeMat(0, 0, 0),
+          },
+          // Sculpted front chest placard (muna-ita) & back plate (oshitsuke)
+          {
+            geometry: createCurvedArmorPlate(0.32, 0.22, 0.032, 0.068, 0.92, 8, 3),
+            matrix: makeMat(0, 0.54, 0.214),
           },
           {
-            // Wide sculpted ronin shoulder mantle for clear ASCII upper-body silhouette
-            geometry: new THREE.CylinderGeometry(0.24, 0.52, 0.36, 14),
-            matrix: _scratchMat.makeTranslation(0, 0.68, 0).clone(),
+            geometry: createCurvedArmorPlate(0.34, 0.34, 0.032, 0.065, 0.88, 8, 4),
+            matrix: makeMat(0, 0.46, -0.195, 0, Math.PI, 0),
+          },
+          // Stepped crimson lamellar abdomen bands
+          {
+            geometry: createCurvedArmorPlate(0.34, 0.11, 0.026, 0.072, 0.96, 8, 2),
+            matrix: makeMat(0, 0.34, 0.205),
+          },
+          {
+            geometry: createCurvedArmorPlate(0.32, 0.10, 0.026, 0.070, 0.96, 8, 2),
+            matrix: makeMat(0, 0.22, 0.196),
           },
         ],
         true
       )
     );
-    this.torso.add(new THREE.Mesh(torsoGeo, this.cloakMat));
+    this.torso.add(new THREE.Mesh(cuirassCrimsonGeo, this.crimsonMat));
 
-    const sashAndCharmGeo = trackGeo(
+    // Indigo odoshi chest-side woven bands & under-yoke (matches reference shoulder/side trim)
+    const torsoIndigoGeo = trackGeo(
       mergeNormalizedGeometries(
         [
           {
-            geometry: new THREE.TorusGeometry(0.31, 0.032, 8, 20),
-            matrix: new THREE.Matrix4()
-              .makeTranslation(0, 0.12, 0)
-              .multiply(new THREE.Matrix4().makeRotationX(Math.PI * 0.5)),
+            geometry: createCurvedArmorPlate(0.115, 0.25, 0.028, 0.026, 0.94, 4, 2),
+            matrix: makeMat(-0.205, 0.48, 0.145, 0, -0.58, 0),
           },
           {
-            geometry: new THREE.OctahedronGeometry(0.105, 0),
-            matrix: _scratchMat.makeTranslation(0.32, 0.12, 0.2).clone(),
+            geometry: createCurvedArmorPlate(0.115, 0.25, 0.028, 0.026, 0.94, 4, 2),
+            matrix: makeMat(0.205, 0.48, 0.145, 0, 0.58, 0),
+          },
+          {
+            geometry: new THREE.CylinderGeometry(0.198, 0.214, 0.10, 18),
+            matrix: makeMat(0, 0.14, 0, 0, 0, 0, 1.04, 1.0, 0.86),
           },
         ],
         true
       )
     );
-    this.torso.add(new THREE.Mesh(sashAndCharmGeo, charmMat));
+    this.torso.add(new THREE.Mesh(torsoIndigoGeo, this.indigoMat));
 
-    // --- 4. Head + Wide Conical Kasa Hat + Thin Luminous Rim Halo ---
-    this.headGroup.position.set(0, 0.88, 0);
+    // Dark iron upper shoulder yoke & collar gorget
+    const torsoIronGeo = trackGeo(
+      mergeNormalizedGeometries(
+        [
+          {
+            geometry: new THREE.TorusGeometry(0.152, 0.036, 7, 18),
+            matrix: makeMat(0, 0.74, 0.005, Math.PI * 0.5, 0, 0, 1.12, 0.96, 1.0),
+          },
+          {
+            geometry: createCurvedArmorPlate(0.095, 0.22, 0.026, 0.024, 1.0, 4, 2),
+            matrix: makeMat(-0.155, 0.72, 0.0, 0.12, 0, 0.24),
+          },
+          {
+            geometry: createCurvedArmorPlate(0.095, 0.22, 0.026, 0.024, 1.0, 4, 2),
+            matrix: makeMat(0.155, 0.72, 0.0, 0.12, 0, -0.24),
+          },
+        ],
+        true
+      )
+    );
+    this.torso.add(new THREE.Mesh(torsoIronGeo, this.ironMat));
+
+    // Thick 2-Strand Helical Twisted Rope Obi Belt + 2-Loop Bow + Golden Chest Clasps
+    const torsoGoldGeo = trackGeo(
+      mergeNormalizedGeometries(
+        [
+          {
+            geometry: createTwistedObiRopeGeometry(0.242, 0.208, 0.017, 14, 72, 6),
+            matrix: makeMat(0, 0.088, 0.0),
+          },
+          {
+            geometry: createTwistedObiRopeGeometry(0.238, 0.204, 0.015, 14, 72, 6),
+            matrix: makeMat(0, 0.048, 0.0),
+          },
+          // Sculpted front obi center wrap knot + left/right bow loops
+          {
+            geometry: new THREE.CylinderGeometry(0.032, 0.034, 0.056, 10),
+            matrix: makeMat(0.0, 0.072, 0.214, Math.PI * 0.5, 0, Math.PI * 0.5, 1.0, 1.1, 1.25),
+          },
+          {
+            geometry: new THREE.TorusGeometry(0.044, 0.015, 7, 14),
+            matrix: makeMat(-0.058, 0.082, 0.212, 0.18, -0.26, 0.28, 1.22, 0.78, 0.85),
+          },
+          {
+            geometry: new THREE.TorusGeometry(0.044, 0.015, 7, 14),
+            matrix: makeMat(0.058, 0.082, 0.212, 0.18, 0.26, -0.28, 1.22, 0.78, 0.85),
+          },
+          // Left & right golden chest clasp medallions (gyōyō) + gold upper chest trim strip
+          {
+            geometry: new THREE.CylinderGeometry(0.036, 0.040, 0.020, 8),
+            matrix: makeMat(-0.135, 0.625, 0.222, Math.PI * 0.5, 0, 0),
+          },
+          {
+            geometry: new THREE.CylinderGeometry(0.036, 0.040, 0.020, 8),
+            matrix: makeMat(0.135, 0.625, 0.222, Math.PI * 0.5, 0, 0),
+          },
+          {
+            geometry: createCurvedArmorPlate(0.325, 0.024, 0.022, 0.068, 1.0, 8, 1),
+            matrix: makeMat(0, 0.652, 0.218),
+          },
+          // Rear agemaki golden decorative cord knot on upper back
+          {
+            geometry: new THREE.TorusGeometry(0.048, 0.013, 6, 12),
+            matrix: makeMat(-0.046, 0.58, -0.218),
+          },
+          {
+            geometry: new THREE.TorusGeometry(0.048, 0.013, 6, 12),
+            matrix: makeMat(0.046, 0.58, -0.218),
+          },
+        ],
+        true
+      )
+    );
+    this.torso.add(new THREE.Mesh(torsoGoldGeo, this.goldMat));
+
+    // Articulated Braided Obi Rope Tails & Weighted Fringes draping over front kusazuri
+    const sashLeftCurve = new THREE.CatmullRomCurve3([
+      new THREE.Vector3(-0.018, 0.0, 0.008),
+      new THREE.Vector3(-0.055, -0.14, 0.022),
+      new THREE.Vector3(-0.072, -0.32, 0.015),
+    ]);
+    const sashRightCurve = new THREE.CatmullRomCurve3([
+      new THREE.Vector3(0.018, 0.0, 0.006),
+      new THREE.Vector3(0.058, -0.13, 0.018),
+      new THREE.Vector3(0.078, -0.28, 0.010),
+    ]);
+    const sashRibbonsGeo = trackGeo(
+      mergeNormalizedGeometries(
+        [
+          {
+            geometry: new THREE.TubeGeometry(sashLeftCurve, 12, 0.017, 7, false),
+            matrix: makeMat(0, 0, 0),
+          },
+          {
+            geometry: new THREE.ConeGeometry(0.028, 0.075, 7),
+            matrix: makeMat(-0.074, -0.35, 0.015, 0, 0, -0.08),
+          },
+          {
+            geometry: new THREE.TubeGeometry(sashRightCurve, 12, 0.016, 7, false),
+            matrix: makeMat(0, 0, 0),
+          },
+          {
+            geometry: new THREE.ConeGeometry(0.026, 0.072, 7),
+            matrix: makeMat(0.080, -0.31, 0.010, 0, 0, 0.12),
+          },
+        ],
+        true
+      )
+    );
+    this.sashRibbonsPivot.position.set(0.0, 0.065, 0.218);
+    this.sashRibbonsPivot.add(new THREE.Mesh(sashRibbonsGeo, this.goldMat));
+    this.torso.add(this.sashRibbonsPivot);
+
+    // --- 4. Head, Sculpted Iron Menpō Face Mask, Crimson Shinobi-o Chin Tie Bow & Toggleable Kabuto `[H]` ---
+    this.headGroup.position.set(0, 0.79, 0);
     this.torso.add(this.headGroup);
 
-    const headAndHatGeo = trackGeo(
+    const headIronGeo = trackGeo(
       mergeNormalizedGeometries(
         [
           {
-            geometry: new THREE.SphereGeometry(0.185, 10, 8),
-            matrix: _scratchMat.makeTranslation(0, 0.16, 0).clone(),
+            geometry: new THREE.CylinderGeometry(0.074, 0.092, 0.16, 12),
+            matrix: makeMat(0, 0.08, 0),
           },
           {
-            geometry: new THREE.CylinderGeometry(0.22, 0.76, 0.16, 22),
-            matrix: _scratchMat.makeTranslation(0, 0.34, 0).clone(),
+            geometry: new THREE.SphereGeometry(0.152, 14, 12),
+            matrix: makeMat(0, 0.24, 0.008, 0, 0, 0, 0.94, 1.06, 0.98),
+          },
+          // Sculpted iron Menpō cheek guards, fierce mustache ridge & chin plate
+          {
+            geometry: createCurvedArmorPlate(0.216, 0.118, 0.032, 0.068, 0.74, 8, 3),
+            matrix: makeMat(0, 0.185, 0.132, 0.12, 0, 0),
           },
           {
-            geometry: new THREE.CylinderGeometry(0.16, 0.22, 0.27, 14),
-            matrix: _scratchMat.makeTranslation(0, 0.52, 0).clone(),
+            geometry: new THREE.BoxGeometry(0.044, 0.056, 0.050),
+            matrix: makeMat(0, 0.232, 0.154, -0.18, 0, 0),
+          },
+          {
+            geometry: new THREE.BoxGeometry(0.145, 0.022, 0.032),
+            matrix: makeMat(0, 0.182, 0.166, 0.08, 0, 0),
           },
         ],
         true
       )
     );
-    this.headGroup.add(new THREE.Mesh(headAndHatGeo, hatMat));
+    this.headGroup.add(new THREE.Mesh(headIronGeo, this.ironMat));
 
-    const hatHaloGeo = trackGeo(new THREE.TorusGeometry(0.76, 0.02, 10, 40));
-    const hatHalo = new THREE.Mesh(hatHaloGeo, charmMat);
-    hatHalo.rotation.x = Math.PI * 0.5;
-    hatHalo.position.y = 0.28;
-    this.headGroup.add(hatHalo);
-
-    // --- 5. Articulated Shoulders, Flared Sleeves & Right-Hand Glowing Spirit Katana ---
-    const armGeo = trackGeo(
+    // Crimson Menpō mouth grimace, throat guard (Nodowa) & prominent Shinobi-o chin tie knot + bow tails
+    const menpoCrimsonGeo = trackGeo(
       mergeNormalizedGeometries(
         [
+          // Fierce crimson grimace / jaw accent
           {
-            geometry: new THREE.CylinderGeometry(0.11, 0.21, 0.48, 10),
-            matrix: _scratchMat.makeTranslation(0, -0.24, 0).clone(),
+            geometry: new THREE.BoxGeometry(0.095, 0.026, 0.026),
+            matrix: makeMat(0, 0.162, 0.164, 0.10, 0, 0),
+          },
+          // Crimson throat guard (nodowa)
+          {
+            geometry: createCurvedArmorPlate(0.172, 0.068, 0.022, 0.048, 0.85, 6, 2),
+            matrix: makeMat(0, 0.068, 0.105, -0.22, 0, 0),
+          },
+          // Prominent crimson shinobi-o chin tie knot + 2 bow loops + 2 hanging ribbon tails
+          {
+            geometry: new THREE.SphereGeometry(0.024, 8, 6),
+            matrix: makeMat(0, 0.102, 0.152),
           },
           {
-            geometry: new THREE.CylinderGeometry(0.12, 0.085, 0.36, 9),
-            matrix: _scratchMat.makeTranslation(0, -0.58, 0.03).clone(),
+            geometry: new THREE.TorusGeometry(0.032, 0.010, 6, 12),
+            matrix: makeMat(-0.036, 0.108, 0.150, 0.18, -0.28, 0.25, 1.15, 0.72, 0.85),
+          },
+          {
+            geometry: new THREE.TorusGeometry(0.032, 0.010, 6, 12),
+            matrix: makeMat(0.036, 0.108, 0.150, 0.18, 0.28, -0.25, 1.15, 0.72, 0.85),
+          },
+          {
+            geometry: new THREE.BoxGeometry(0.018, 0.115, 0.010),
+            matrix: makeMat(-0.026, 0.042, 0.156, -0.24, 0, -0.22),
+          },
+          {
+            geometry: new THREE.BoxGeometry(0.018, 0.105, 0.010),
+            matrix: makeMat(0.028, 0.046, 0.156, -0.24, 0, 0.24),
           },
         ],
         true
       )
     );
+    this.headGroup.add(new THREE.Mesh(menpoCrimsonGeo, this.crimsonMat));
 
-    this.leftShoulder.position.set(-0.4, 0.72, 0.02);
-    this.leftArm.add(new THREE.Mesh(armGeo, this.cloakMat));
-    this.leftShoulder.add(this.leftArm);
-    this.torso.add(this.leftShoulder);
-
-    this.rightShoulder.position.set(0.4, 0.72, 0.02);
-    this.rightArm.add(new THREE.Mesh(armGeo, this.cloakMat));
-    this.rightShoulder.add(this.rightArm);
-    this.torso.add(this.rightShoulder);
-
-    // Katana attached to right hand pivot (swings cleanly through full 3-hit combo!)
-    const bladeMetalMat = trackMat(
+    // Controlled luminous amber-gold Samurai eyes gleaming under the Kabuto visor
+    const eyeSlitMat = trackMat(
       new THREE.MeshBasicMaterial({
-        color: new THREE.Color(1.42, 1.04, 0.38),
+        color: new THREE.Color(1.22, 0.88, 0.34),
         toneMapped: false,
       })
     );
-    const bladeEdgeMat = trackMat(
-      new THREE.MeshBasicMaterial({
-        color: new THREE.Color(2.45, 0.54, 0.92),
-        toneMapped: false,
-      })
+    const eyeSlitGeo = trackGeo(new THREE.PlaneGeometry(0.048, 0.018));
+    const leftEyeSlit = new THREE.Mesh(eyeSlitGeo, eyeSlitMat);
+    leftEyeSlit.position.set(-0.046, 0.248, 0.152);
+    leftEyeSlit.rotation.set(-0.04, -0.18, -0.14);
+    leftEyeSlit.userData.skipNormalPass = true;
+    const rightEyeSlit = new THREE.Mesh(eyeSlitGeo, eyeSlitMat);
+    rightEyeSlit.position.set(0.046, 0.248, 0.152);
+    rightEyeSlit.rotation.set(-0.04, 0.18, 0.14);
+    rightEyeSlit.userData.skipNormalPass = true;
+    this.headGroup.add(leftEyeSlit, rightEyeSlit);
+
+    // Toggleable Kabuto Helmet (`hatGroup` toggled via `[H]`): Dark Iron Dome + Indigo Shikoro + Crimson Edge + Gold Kuwagata
+    const kabutoIronGeo = trackGeo(createKabutoDomeGeometry());
+    const shikoroIndigoGeo = trackGeo(createShikoroIndigoGeometry());
+    const shikoroCrimsonGeo = trackGeo(createShikoroCrimsonTrimGeometry());
+    const kuwagataGoldGeo = trackGeo(createKuwagataCrestGeometry());
+    this.hatGroup.add(
+      new THREE.Mesh(kabutoIronGeo, this.ironMat),
+      new THREE.Mesh(shikoroIndigoGeo, this.indigoMat),
+      new THREE.Mesh(shikoroCrimsonGeo, this.crimsonMat),
+      new THREE.Mesh(kuwagataGoldGeo, this.goldMat)
     );
-    const katanaHiltGeo = trackGeo(
+
+    this.hatGroup.visible = options.hatVisible ?? true;
+    this.hatVisible = this.hatGroup.visible;
+    this.headGroup.add(this.hatGroup);
+
+    // --- 5. Gold-Trimmed 4-Tier Curved Sode Pauldrons, Indigo Sleeves, Crimson Kote & Articulated Gauntlets ---
+    const sodeCrimsonGeo = trackGeo(
       mergeNormalizedGeometries(
         [
           {
-            geometry: new THREE.CylinderGeometry(0.026, 0.03, 0.36, 7),
-            matrix: _scratchMat.makeTranslation(0, -0.18, 0).clone(),
+            geometry: createCurvedArmorPlate(0.31, 0.098, 0.026, 0.058, 1.02, 6, 2),
+            matrix: makeMat(0.045, 0.042, 0, 0, Math.PI * 0.5, -0.22),
           },
           {
-            geometry: new THREE.CylinderGeometry(0.095, 0.095, 0.026, 10),
-            matrix: _scratchMat.makeTranslation(0, 0.01, 0).clone(),
+            geometry: createCurvedArmorPlate(0.33, 0.098, 0.026, 0.062, 1.03, 6, 2),
+            matrix: makeMat(0.072, -0.048, 0, 0, Math.PI * 0.5, -0.26),
+          },
+          {
+            geometry: createCurvedArmorPlate(0.345, 0.096, 0.026, 0.065, 1.03, 6, 2),
+            matrix: makeMat(0.098, -0.138, 0, 0, Math.PI * 0.5, -0.30),
+          },
+          // Crimson-laced Kote forearm vambrace plates
+          {
+            geometry: createCurvedArmorPlate(0.145, 0.25, 0.026, 0.044, 0.84, 6, 3),
+            matrix: makeMat(0.064, -0.49, 0.018, 0, Math.PI * 0.5, 0),
+          },
+          {
+            geometry: createCurvedArmorPlate(0.115, 0.22, 0.022, 0.032, 0.86, 5, 2),
+            matrix: makeMat(0.0, -0.49, 0.074),
+          },
+          // Sculpted crimson gauntlet backplate (tekko)
+          {
+            geometry: createCurvedArmorPlate(0.092, 0.092, 0.022, 0.018, 0.90, 4, 2),
+            matrix: makeMat(0.042, -0.665, 0.034, 0, Math.PI * 0.5, 0),
           },
         ],
         true
       )
     );
-    this.swordPivot.add(new THREE.Mesh(katanaHiltGeo, bladeMetalMat));
 
-    const bladeGeo = trackGeo(new THREE.BoxGeometry(0.056, 1.88, 0.028));
-    const bladeMesh = new THREE.Mesh(bladeGeo, bladeEdgeMat);
-    bladeMesh.position.y = 0.94;
-    this.swordPivot.add(bladeMesh);
+    const sodeIndigoGeo = trackGeo(
+      mergeNormalizedGeometries(
+        [
+          {
+            geometry: createCurvedArmorPlate(0.358, 0.094, 0.026, 0.068, 1.02, 6, 2),
+            matrix: makeMat(0.122, -0.228, 0, 0, Math.PI * 0.5, -0.32),
+          },
+          // Woven indigo upper-arm sleeve underneath the sode
+          {
+            geometry: new THREE.CylinderGeometry(0.094, 0.084, 0.34, 10),
+            matrix: makeMat(0, -0.17, 0),
+          },
+        ],
+        true
+      )
+    );
 
-    this.swordPivot.position.set(0.03, -0.74, 0.08);
+    const sodeGoldGeo = trackGeo(
+      mergeNormalizedGeometries(
+        [
+          // Outer U-shaped gold border frame hugging the 4-tier sode pauldron
+          {
+            geometry: createPlateGoldBorderFrame(0.345, 0.35, 0.062, 1.05, 0.013),
+            matrix: makeMat(0.096, -0.095, 0.0, 0, Math.PI * 0.5, -0.28),
+          },
+          // Gold wrist cuff ring & knuckle stud accent
+          {
+            geometry: new THREE.CylinderGeometry(0.068, 0.066, 0.024, 12),
+            matrix: makeMat(0, -0.618, 0.026),
+          },
+          {
+            geometry: new THREE.BoxGeometry(0.024, 0.024, 0.078),
+            matrix: makeMat(0.048, -0.695, 0.036),
+          },
+        ],
+        true
+      )
+    );
+
+    const forearmIronGeo = trackGeo(
+      mergeNormalizedGeometries(
+        [
+          // Inner forearm sleeve / elbow cap
+          {
+            geometry: new THREE.CylinderGeometry(0.078, 0.064, 0.34, 10),
+            matrix: makeMat(0, -0.49, 0.018),
+          },
+          {
+            geometry: new THREE.SphereGeometry(0.076, 8, 6),
+            matrix: makeMat(0, -0.34, 0.010, 0, 0, 0, 1.0, 0.88, 1.0),
+          },
+          // Articulated gauntlet palm, thumb & 4 curved armored fingers
+          {
+            geometry: new THREE.BoxGeometry(0.072, 0.086, 0.084),
+            matrix: makeMat(0, -0.665, 0.032),
+          },
+          {
+            geometry: new THREE.CylinderGeometry(0.016, 0.014, 0.068, 6),
+            matrix: makeMat(-0.028, -0.695, 0.072, 0.42, 0, 0.25),
+          },
+          {
+            geometry: new THREE.BoxGeometry(0.056, 0.064, 0.020),
+            matrix: makeMat(0.016, -0.734, 0.044, -0.22, 0, 0),
+          },
+          {
+            geometry: new THREE.BoxGeometry(0.054, 0.060, 0.020),
+            matrix: makeMat(0.014, -0.734, 0.020, -0.22, 0, 0),
+          },
+        ],
+        true
+      )
+    );
+
+    const buildArm = (shoulder: THREE.Group, arm: THREE.Group, sideSign: -1 | 1): void => {
+      shoulder.position.set(sideSign * 0.305, 0.655, 0.005);
+      const mirrorGroup = new THREE.Group();
+      mirrorGroup.scale.x = sideSign;
+      mirrorGroup.add(
+        new THREE.Mesh(sodeCrimsonGeo, this.crimsonMat),
+        new THREE.Mesh(sodeIndigoGeo, this.hakamaMat),
+        new THREE.Mesh(sodeGoldGeo, this.goldMat),
+        new THREE.Mesh(forearmIronGeo, this.ironMat)
+      );
+      arm.add(mirrorGroup);
+      shoulder.add(arm);
+      this.torso.add(shoulder);
+    };
+    buildArm(this.leftShoulder, this.leftArm, -1);
+    buildArm(this.rightShoulder, this.rightArm, 1);
+
+    // --- 6. Curved Katana & Glowing Runic Saya (Scabbard) ---
+    const sayaCurve = new THREE.CatmullRomCurve3([
+      new THREE.Vector3(0.0, 0.06, 0.0),
+      new THREE.Vector3(0.015, -0.34, -0.02),
+      new THREE.Vector3(0.042, -0.78, -0.05),
+      new THREE.Vector3(0.075, -1.24, -0.09),
+    ]);
+    const sayaGeo = trackGeo(new THREE.TubeGeometry(sayaCurve, 22, 0.024, 8, false));
+    const sayaMesh = new THREE.Mesh(sayaGeo, this.indigoMat);
+    sayaMesh.userData.skipNormalPass = true;
+
+    const sayaGoldGeo = trackGeo(
+      mergeNormalizedGeometries(
+        [
+          // Koiguchi mouth collar
+          {
+            geometry: new THREE.CylinderGeometry(0.029, 0.029, 0.055, 10),
+            matrix: makeMat(0.0, 0.055, 0.0),
+          },
+          // Kurikata cord knob
+          {
+            geometry: new THREE.TorusGeometry(0.026, 0.008, 6, 10),
+            matrix: makeMat(-0.018, -0.18, 0.015, 0, Math.PI * 0.5, 0),
+          },
+          // Kojiri endcap
+          {
+            geometry: new THREE.CylinderGeometry(0.027, 0.021, 0.065, 10),
+            matrix: makeMat(0.075, -1.24, -0.09, 0.06, 0, 0.08),
+          },
+        ],
+        true
+      )
+    );
+    const sayaGoldMesh = new THREE.Mesh(sayaGoldGeo, this.goldMat);
+    sayaGoldMesh.userData.skipNormalPass = true;
+
+    // Glowing Cyan/Gold Runic ASCII Strip hugging the curved Saya spine
+    const runicStripGeo = trackGeo(createRunicSayaRibbonGeometry(sayaCurve));
+    this.runicSayaMat = trackMat(
+      new THREE.ShaderMaterial({
+        vertexShader: RUNIC_SAYA_VERT,
+        fragmentShader: RUNIC_SAYA_FRAG,
+        transparent: true,
+        depthWrite: false,
+        side: THREE.DoubleSide,
+        blending: THREE.AdditiveBlending,
+        toneMapped: false,
+        uniforms: {
+          uGlyphAtlas: { value: this.armorAtlases.indigoAtlas.surfaceTexture },
+          uGlyphCount: { value: this.armorAtlases.indigoAtlas.glyphCount },
+          uTime: { value: 0 },
+          uCombatIntensity: { value: 0 },
+        },
+      })
+    );
+    const runicStripMesh = new THREE.Mesh(runicStripGeo, this.runicSayaMat);
+    runicStripMesh.userData.skipNormalPass = true;
+    runicStripMesh.renderOrder = 3;
+
+    // Katana hilt components (shared between stowed scabbard hilt & drawn hand katana)
+    const hiltWrapGeo = trackGeo(new THREE.CylinderGeometry(0.019, 0.022, 0.34, 8));
+    hiltWrapGeo.translate(0, -0.17, 0);
+
+    const hiltGoldGeo = trackGeo(
+      mergeNormalizedGeometries(
+        [
+          // Beveled oval golden Tsuba handguard
+          {
+            geometry: new THREE.CylinderGeometry(0.068, 0.068, 0.016, 14),
+            matrix: makeMat(0, 0.01, 0, 0, 0, 0, 1.12, 1.0, 0.86),
+          },
+          // Golden Fuchi collar & Kashira pommel
+          {
+            geometry: new THREE.CylinderGeometry(0.025, 0.024, 0.028, 10),
+            matrix: makeMat(0, -0.014, 0),
+          },
+          {
+            geometry: new THREE.CylinderGeometry(0.023, 0.020, 0.032, 10),
+            matrix: makeMat(0, -0.345, 0),
+          },
+        ],
+        true
+      )
+    );
+
+    // Stowed katana hilt protruding from left-hip saya when sheathed
+    const stowedWrap = new THREE.Mesh(hiltWrapGeo, this.ironMat);
+    const stowedGold = new THREE.Mesh(hiltGoldGeo, this.goldMat);
+    stowedWrap.userData.skipNormalPass = true;
+    stowedGold.userData.skipNormalPass = true;
+    this.scabbardKatanaHilt.add(stowedWrap, stowedGold);
+    this.scabbardKatanaHilt.position.set(0, 0.085, 0);
+    this.scabbardKatanaHilt.rotation.z = Math.PI;
+
+    this.scabbardGroup.position.set(-0.265, 0.04, 0.04);
+    this.scabbardGroup.rotation.set(1.26, -0.22, 0.16);
+    this.scabbardGroup.add(sayaMesh, sayaGoldMesh, runicStripMesh, this.scabbardKatanaHilt);
+    this.torso.add(this.scabbardGroup);
+
+    // Drawn Katana (in right hand during combat/cast)
+    const drawnWrap = new THREE.Mesh(hiltWrapGeo, this.ironMat);
+    const drawnGold = new THREE.Mesh(hiltGoldGeo, this.goldMat);
+    drawnWrap.userData.skipNormalPass = true;
+    drawnGold.userData.skipNormalPass = true;
+    this.swordPivot.add(drawnWrap, drawnGold);
+
+    const bladeGeo = trackGeo(createCurvedKatanaBladeGeometry(1.58));
+    const bladeBodyMesh = new THREE.Mesh(bladeGeo, this.ironMat);
+    bladeBodyMesh.position.y = 0.02;
+    bladeBodyMesh.userData.skipNormalPass = true;
+    this.swordPivot.add(bladeBodyMesh);
+
+    this.bladeEdgeMat = trackMat(
+      new THREE.MeshBasicMaterial({
+        color: new THREE.Color(0.32, 0.36, 0.42),
+        toneMapped: false,
+      })
+    );
+    const edgeSpineGeo = trackGeo(createCurvedKatanaBladeGeometry(1.58));
+    edgeSpineGeo.scale(1.04, 1.005, 0.55);
+    edgeSpineGeo.translate(0.008, 0.02, 0);
+    const bladeEdgeMesh = new THREE.Mesh(edgeSpineGeo, this.bladeEdgeMat);
+    bladeEdgeMesh.userData.skipNormalPass = true;
+    this.swordPivot.add(bladeEdgeMesh);
+
+    this.bladeFlames = createBillboardGlyphSystem(BLADE_FLAME_COUNT, flameAtlas, THREE.AdditiveBlending);
+    this.bladeFlames.mesh.userData.skipWaterReflection = true;
+    this.bladeFlames.mesh.visible = false;
+    this.bladeFlames.material.uniforms.uGlobalOpacity.value = 0.0;
+    this.swordPivot.add(this.bladeFlames.mesh);
+
+    this.swordPivot.position.set(0.02, -0.71, 0.06);
+    this.swordPivot.visible = false;
     this.rightArm.add(this.swordPivot);
 
-    // --- 6. 3-Segment Spring-Lagged Cloak/Cape (reacts to speed, turns, fall & wind) ---
-    const createCapePanelGeo = (topW: number, botW: number, height: number): THREE.BufferGeometry => {
-      const geo = new THREE.PlaneGeometry(1, height, 4, 2);
-      const pos = geo.attributes.position as THREE.BufferAttribute;
-      for (let i = 0; i < pos.count; i++) {
-        const x = pos.getX(i); // -0.5..0.5
-        const y = pos.getY(i); // -h/2..h/2
-        const t = 0.5 - y / height; // 0 at top, 1 at bottom
-        const width = topW + (botW - topW) * t;
-        const curveZ = -Math.cos(x * Math.PI) * 0.1;
-        pos.setXYZ(i, x * width, y - height * 0.5, curveZ);
-      }
-      geo.computeVertexNormals();
-      return trackGeo(geo);
-    };
+    // Sparse subtle amber ASCII embers drifting around the Samurai silhouette
+    this.ambientEmbers = createBillboardGlyphSystem(AMBIENT_EMBER_COUNT, flameAtlas, THREE.AdditiveBlending);
+    this.ambientEmbers.mesh.userData.skipWaterReflection = true;
+    this.visualPivot.add(this.ambientEmbers.mesh);
 
-    const capeGeo0 = createCapePanelGeo(0.76, 0.92, 0.52);
-    const capeGeo1 = createCapePanelGeo(0.92, 1.08, 0.52);
-    const capeGeo2 = createCapePanelGeo(1.08, 1.24, 0.48);
-
-    this.capeSeg0.position.set(0, 0.74, -0.26);
-    this.capeSeg0.add(new THREE.Mesh(capeGeo0, this.capeMat));
-
-    this.capeSeg1.position.set(0, -0.5, 0);
-    this.capeSeg1.add(new THREE.Mesh(capeGeo1, this.capeMat));
-    this.capeSeg0.add(this.capeSeg1);
-
-    this.capeSeg2.position.set(0, -0.5, 0);
-    this.capeSeg2.add(new THREE.Mesh(capeGeo2, this.capeMat));
-    this.capeSeg1.add(this.capeSeg2);
-
-    this.torso.add(this.capeSeg0);
-
+    // Mount procedural rig + drop-in SkinnedMesh GLB loader inside visualPivot
+    this.visualPivot.add(this.proceduralRigRoot);
+    this.skinnedGlb = new SkinnedAsciiCharacter({
+      lightRegistry: this.lightRegistry,
+      atlas: this.armorAtlases.crimsonAtlas,
+      targetHeight: 1.85,
+      crossfadeDuration: 0.15,
+    });
+    this.visualPivot.add(this.skinnedGlb.group);
     this.group.add(this.visualPivot);
 
-    // --- 7. Zero-GC 5-Slot Single-Mesh Afterimage Pool (only 1 DC per active ghost!) ---
+    // --- 7. Zero-GC 3-Slot Typographic `Z S M N` Armored Samurai Dash Clones + `ZZZZZZ` Ring ---
     const ghostGeo = trackGeo(
       mergeNormalizedGeometries(
         [
           {
-            geometry: new THREE.CylinderGeometry(0.32, 0.5, 1.78, 12),
-            matrix: _scratchMat.makeTranslation(0, 0.92, 0).clone(),
+            geometry: createSamuraiDoCuirass(),
+            matrix: makeMat(0, 1.07, 0),
           },
           {
-            geometry: new THREE.CylinderGeometry(0.22, 0.76, 0.16, 18),
-            matrix: _scratchMat.makeTranslation(0, 2.34, 0).clone(),
+            geometry: createKabutoDomeGeometry(),
+            matrix: makeMat(0, 1.86, 0),
           },
           {
-            geometry: new THREE.CylinderGeometry(0.16, 0.22, 0.26, 12),
-            matrix: _scratchMat.makeTranslation(0, 2.52, 0).clone(),
+            geometry: createShikoroIndigoGeometry(),
+            matrix: makeMat(0, 1.86, 0),
+          },
+          {
+            geometry: createKuwagataCrestGeometry(),
+            matrix: makeMat(0, 1.86, 0),
+          },
+          {
+            geometry: new THREE.CylinderGeometry(0.24, 0.38, 0.64, 12, 2, true),
+            matrix: makeMat(0, 0.72, 0),
           },
         ],
         true
       )
     );
 
-    for (let i = 0; i < AFTERIMAGE_POOL_SIZE; i++) {
+    for (let i = 0; i < DASH_AFTERIMAGE_POOL_SIZE; i++) {
       const ghostMat = trackMat(
-        new THREE.MeshBasicMaterial({
-          color: new THREE.Color(0.38, 0.68, 0.92),
+        new AsciiSurfaceMaterial({
+          atlas: dashAtlas,
+          lightRegistry: this.lightRegistry,
+          preset: 'dashGlyph',
           transparent: true,
           opacity: 0.0,
           depthWrite: false,
-          blending: THREE.NormalBlending,
-          toneMapped: true,
+          side: THREE.DoubleSide,
         })
       );
       const ghostMesh = new THREE.Mesh(ghostGeo, ghostMat);
@@ -467,22 +1884,89 @@ export class Player {
         material: ghostMat,
         age: RUN_AFTERIMAGE_LIFETIME,
         lifetime: RUN_AFTERIMAGE_LIFETIME,
-        peakOpacity: 0.3,
-        active: false,
+        peakOpacity: 0.58,
+        isDash: false,
+        activeSlot: false,
       });
+    }
+
+    this.dashRing = createBillboardGlyphSystem(DASH_RING_Z_COUNT, dashAtlas, THREE.AdditiveBlending);
+    this.dashRing.mesh.visible = false;
+    this.afterimageGroup.userData.skipWaterReflection = true;
+    this.afterimageGroup.add(this.dashRing.mesh);
+
+    if (options.scene) {
+      options.scene.add(this.group);
+      options.scene.add(this.afterimageGroup);
     }
   }
 
-  /**
-   * Triggers a squash impulse on landing or jump take-off.
-   */
+  public isHatVisible(): boolean {
+    return this.hatVisible;
+  }
+
+  public setHatVisible(visible: boolean): void {
+    this.hatVisible = visible;
+    this.hatGroup.visible = visible;
+  }
+
+  public toggleHat(): boolean {
+    this.setHatVisible(!this.hatVisible);
+    return this.hatVisible;
+  }
+
+  public getModelMode(): PlayerModelMode {
+    return this.modelMode;
+  }
+
+  public getGlbStatus(): Readonly<SkinnedGlbStatus> {
+    return this.skinnedGlb.getStatus();
+  }
+
+  public async setModelMode(mode: PlayerModelMode): Promise<Readonly<SkinnedGlbStatus>> {
+    this.modelMode = mode;
+    if (mode === 'glb' && !this.skinnedGlb.isLoaded()) {
+      await this.skinnedGlb.tryLoadDefaultModel();
+    }
+    this.syncActiveModelVisibility();
+    return this.skinnedGlb.getStatus();
+  }
+
+  public async loadCustomGlbFile(file: File): Promise<Readonly<SkinnedGlbStatus>> {
+    const ok = await this.skinnedGlb.loadFromFile(file);
+    if (ok) {
+      this.modelMode = 'glb';
+    }
+    this.syncActiveModelVisibility();
+    return this.skinnedGlb.getStatus();
+  }
+
+  private syncActiveModelVisibility(): void {
+    const useGlb = this.modelMode === 'glb' && this.skinnedGlb.isLoaded();
+    this.proceduralRigRoot.visible = !useGlb;
+    this.skinnedGlb.group.visible = useGlb;
+  }
+
+  public getWeaponCombatIntensity(): number {
+    return this.weaponIgnite;
+  }
+
+  public triggerCombatStance(duration = WEAPON_COMBAT_HOLD_SECONDS): void {
+    this.weaponCombatTimer = Math.max(this.weaponCombatTimer, duration);
+  }
+
   public triggerSquash(impulse: number): void {
     this.squashVel -= Math.max(0.2, Math.min(2.6, impulse));
   }
 
-  /**
-   * Immediately spawns a crisp non-blooming spectral afterimage ghost at the current pose.
-   */
+  public triggerDashRing(x?: number, y?: number, z?: number): void {
+    this.dashRingTimer = 0;
+    this.dashRingX = x ?? this.group.position.x;
+    this.dashRingY = (y ?? this.group.position.y) + 2.28;
+    this.dashRingZ = z ?? this.group.position.z;
+    this.dashRing.mesh.visible = true;
+  }
+
   public spawnAfterimage(isDash: boolean, force = false): void {
     if (this.disposed) return;
 
@@ -494,8 +1978,7 @@ export class Player {
         (px - this.lastGhostX) ** 2 +
         (py - this.lastGhostY) ** 2 +
         (pz - this.lastGhostZ) ** 2;
-      // Enforce spatial separation so ghosts form a clean trailing cadence rather than stacking
-      if (movedSq < (isDash ? 0.42 * 0.42 : 0.65 * 0.65)) {
+      if (movedSq < (isDash ? 0.26 * 0.26 : 0.68 * 0.68)) {
         return;
       }
     }
@@ -504,26 +1987,114 @@ export class Player {
     this.lastGhostZ = pz;
 
     const slot = this.afterimageSlots[this.nextAfterimageIdx];
-    this.nextAfterimageIdx = (this.nextAfterimageIdx + 1) % AFTERIMAGE_POOL_SIZE;
+    this.nextAfterimageIdx = (this.nextAfterimageIdx + 1) % DASH_AFTERIMAGE_POOL_SIZE;
 
     slot.mesh.position.set(px, py, pz);
     slot.mesh.rotation.set(
-      this.visualPivot.rotation.x + (isDash ? 0.22 : 0.08),
+      this.visualPivot.rotation.x + (isDash ? 0.24 : 0.08),
       this.group.rotation.y,
       this.visualPivot.rotation.z
     );
-    slot.mesh.scale.set(0.98, 0.99, 0.98);
+    slot.mesh.scale.set(0.99, 1.0, 0.99);
     slot.age = 0;
     slot.lifetime = isDash ? DASH_AFTERIMAGE_LIFETIME : RUN_AFTERIMAGE_LIFETIME;
-    slot.peakOpacity = isDash ? 0.36 : 0.24;
-    if (isDash) {
-      slot.material.color.setRGB(0.42, 0.78, 0.98);
-    } else {
-      slot.material.color.setRGB(0.32, 0.56, 0.78);
-    }
-    slot.material.opacity = slot.peakOpacity;
-    slot.active = true;
+    slot.peakOpacity = isDash ? 0.78 : 0.34;
+    slot.isDash = isDash;
+    slot.material.setAlphaOpacity(slot.peakOpacity);
+    slot.activeSlot = true;
     slot.mesh.visible = true;
+
+    if (isDash) {
+      this.dashRing.mesh.visible = true;
+      if (force) {
+        this.triggerDashRing(px, py, pz);
+      }
+    }
+  }
+
+  private updateParticles(
+    elapsedTime: number,
+    localVx: number,
+    localVz: number,
+    horizontalSpeed: number,
+    isDash: boolean,
+    isAttacking: boolean
+  ): void {
+    // SURFACE_FLAME_RAMP = ' .~+*^#' -> visible glyphs indices 2..6
+    const emberGlyphPool = [4, 3, 2, 5, 6]; // '*', '+', '~', '^', '#'
+    const speedRatio = Math.min(1.25, horizontalSpeed / 8.5);
+
+    // 1. Sparse subtle golden-amber ASCII embers drifting around Samurai silhouette
+    const eCount = this.ambientEmbers.count;
+    const eMeta = this.ambientEmbers.metaAttr;
+    const eCol = this.ambientEmbers.colorAttr;
+    const trailX = -localVx * 0.08;
+    const trailZ = -localVz * 0.08;
+
+    for (let i = 0; i < eCount; i++) {
+      const phaseOff = (i * 0.6180339) % 1.0;
+      const life = (elapsedTime * (0.48 + speedRatio * 0.32) + phaseOff) % 1.0;
+      const theta = i * 2.39996 + elapsedTime * 0.45 + life * 0.9;
+      const rad = 0.42 + (i % 4) * 0.14 + Math.sin(life * Math.PI) * 0.08;
+      const py = 0.25 + life * 2.15;
+      const px = Math.cos(theta) * rad + trailX * life * 0.9;
+      const pz = Math.sin(theta) * rad + trailZ * life * 0.9;
+
+      _scratchMat.makeTranslation(px, py, pz);
+      this.ambientEmbers.mesh.setMatrixAt(i, _scratchMat);
+
+      const env = Math.sin(life * Math.PI);
+      const glyphIdx = emberGlyphPool[(i + Math.floor(life * 4)) % emberGlyphPool.length];
+      const sz = 0.048 + (1.0 - life) * 0.032;
+      const alpha = env * (0.44 + this.weaponIgnite * 0.24);
+      eMeta.setXYZW(i, glyphIdx, sz, alpha, 0);
+
+      // Subtle warm amber & crimson ember tint (never washes out armor)
+      if (i % 3 === 0) {
+        eCol.setXYZ(i, 1.05, 0.36, 0.14);
+      } else {
+        eCol.setXYZ(i, 1.12, 0.72, 0.22);
+      }
+    }
+    this.ambientEmbers.mesh.instanceMatrix.needsUpdate = true;
+    eMeta.needsUpdate = true;
+    eCol.needsUpdate = true;
+
+    // 2. Flaming Katana Edge ASCII Flames — strictly active during combat stance / attacks / casts
+    if (this.weaponIgnite > 0.04) {
+      const bCount = this.bladeFlames.count;
+      const bMeta = this.bladeFlames.metaAttr;
+      const bCol = this.bladeFlames.colorAttr;
+      const slashBoost = (isAttacking ? 1.28 : isDash ? 1.12 : 1.0) * (0.7 + 0.3 * this.weaponIgnite);
+      for (let i = 0; i < bCount; i++) {
+        const baseFrac = i / Math.max(1, bCount - 1);
+        const life = (elapsedTime * (2.05 + (isAttacking ? 1.0 : 0.0)) + baseFrac) % 1.0;
+        const spineT = baseFrac * 0.88 + life * 0.12;
+        const curveX = 0.085 * spineT * spineT;
+        const swayX = Math.cos(elapsedTime * 11.5 + i * 2.1) * 0.022 * slashBoost;
+        const swayZ = Math.sin(elapsedTime * 12.8 + i * 1.6) * 0.020 * slashBoost - (isAttacking ? life * 0.10 : 0);
+        const py = 0.12 + spineT * 1.48;
+
+        _scratchMat.makeTranslation(curveX + 0.015 + swayX, py, swayZ);
+        this.bladeFlames.mesh.setMatrixAt(i, _scratchMat);
+
+        const env = Math.sin(life * Math.PI);
+        const glyphIdx = emberGlyphPool[(i + Math.floor(elapsedTime * 8.0)) % emberGlyphPool.length];
+        const sz = (0.072 + spineT * 0.036) * (0.82 + 0.28 * env) * slashBoost;
+        bMeta.setXYZW(i, glyphIdx, sz, (0.54 + 0.38 * env) * 0.84, 0);
+
+        if (life < 0.42) {
+          const u = life / 0.42;
+          bCol.setXYZ(i, THREE.MathUtils.lerp(1.30, 1.22, u), THREE.MathUtils.lerp(0.92, 0.58, u), THREE.MathUtils.lerp(0.30, 0.12, u));
+        } else {
+          const u = (life - 0.42) / 0.58;
+          bCol.setXYZ(i, THREE.MathUtils.lerp(1.22, 0.92, u), THREE.MathUtils.lerp(0.58, 0.24, u), THREE.MathUtils.lerp(0.12, 0.05, u));
+        }
+      }
+      this.bladeFlames.mesh.instanceMatrix.needsUpdate = true;
+      bMeta.needsUpdate = true;
+      bCol.needsUpdate = true;
+    }
   }
 
   public syncTransform(
@@ -540,21 +2111,80 @@ export class Player {
 
     this.group.position.set(position.x, position.y, position.z);
     this.group.rotation.y = yaw;
-    this.cloakMat.setMoveSpeed(horizontalSpeed);
-    this.capeMat.setMoveSpeed(horizontalSpeed);
+    this.crimsonMat.setMoveSpeed(horizontalSpeed);
+    this.indigoMat.setMoveSpeed(horizontalSpeed);
+    this.hakamaMat.setMoveSpeed(horizontalSpeed);
+    this.goldMat.setMoveSpeed(horizontalSpeed);
+    this.ironMat.setMoveSpeed(horizontalSpeed);
 
-    // 1. Contact shadow stays flush on ground beneath player & fades gently during jump
+    if (this.ownsLightRegistry) {
+      this.lightRegistry.update(safeDt, elapsedTime);
+    }
+
+    const worldVx = extras?.velocityX ?? Math.sin(yaw) * horizontalSpeed;
+    const worldVz = extras?.velocityZ ?? Math.cos(yaw) * horizontalSpeed;
+    const vy = extras?.verticalVelocity ?? 0;
+    const cosY = Math.cos(yaw);
+    const sinY = Math.sin(yaw);
+    const localVx = worldVx * cosY - worldVz * sinY;
+    const localVz = worldVx * sinY + worldVz * cosY;
+
+    const isDash = state === 'DASHING';
+    const isAttacking = state === 'ATTACK_1' || state === 'ATTACK_2' || state === 'ATTACK_3';
+    const isCombatActive = isAttacking || state === 'CAST_ABILITY';
+
+    // Update automatic sheathed-vs-combat katana stance (2.5s auto-sheathe decay)
+    const stance = stepWeaponCombatStance(
+      this.weaponCombatTimer,
+      this.weaponIgnite,
+      isCombatActive,
+      safeDt,
+      WEAPON_COMBAT_HOLD_SECONDS
+    );
+    this.weaponCombatTimer = stance.timer;
+    this.weaponIgnite = stance.ignite;
+
+    this.scabbardKatanaHilt.visible = this.weaponIgnite < 0.10;
+    this.swordPivot.visible = this.weaponIgnite >= 0.04;
+    this.bladeFlames.mesh.visible = this.weaponIgnite > 0.04;
+    this.bladeFlames.material.uniforms.uGlobalOpacity.value = this.weaponIgnite;
+    this.bladeEdgeMat.color.setRGB(
+      THREE.MathUtils.lerp(0.28, 1.28, this.weaponIgnite),
+      THREE.MathUtils.lerp(0.32, 0.70, this.weaponIgnite),
+      THREE.MathUtils.lerp(0.38, 0.18, this.weaponIgnite)
+    );
+    this.runicSayaMat.uniforms.uTime.value = elapsedTime;
+    this.runicSayaMat.uniforms.uCombatIntensity.value = this.weaponIgnite;
+
+    // 1. Contact shadow & Ground Character Telemetry Aura stay flush on terrain & tilt with slope
     const groundY = extras?.groundHeight ?? position.y;
     const heightAboveGround = Math.max(0, position.y - groundY);
-    this.contactShadowMesh.position.y = Math.max(-heightAboveGround + 0.035, -3.5);
+    const bankAngle = extras?.bankAngle ?? 0;
+    const slopePitch = extras?.slopePitch ?? 0;
+    const slopeRoll = extras?.slopeRoll ?? 0;
+
+    this.contactShadowMesh.position.y = Math.max(-heightAboveGround + 0.032, -3.5);
     const shadowScale = 1.0 + Math.min(0.65, heightAboveGround * 0.22);
     this.contactShadowMesh.scale.set(shadowScale, 1, shadowScale);
+    this.contactShadowMesh.rotation.set(slopePitch, 0, slopeRoll);
     this.contactShadowMat.uniforms.uOpacity.value = Math.max(
       0.18,
       0.86 * (1.0 - heightAboveGround * 0.26)
     );
 
-    // 2. Spring squash & stretch (landing compression & jump rebound)
+    this.footprintAuraMesh.position.y = Math.max(-heightAboveGround + 0.044, -3.48);
+    this.footprintAuraMesh.rotation.set(slopePitch, 0, slopeRoll);
+    const auraScale = 1.0 + this.weaponIgnite * 0.12;
+    this.footprintAuraMesh.scale.set(auraScale, 1, auraScale);
+    this.footprintAuraMat.uniforms.uTime.value = elapsedTime;
+    this.footprintAuraMat.uniforms.uCombatIntensity.value = this.weaponIgnite;
+    this.footprintAuraMat.uniforms.uMoveFactor.value = Math.min(1.0, horizontalSpeed / 8.5);
+    this.footprintAuraMat.uniforms.uOpacity.value = Math.max(
+      0.16,
+      0.86 * (1.0 - heightAboveGround * 0.38)
+    );
+
+    // 2. Spring squash & stretch
     const springK = 165.0;
     const springDamp = 16.5;
     const accel = (1.0 - this.squashY) * springK - this.squashVel * springDamp;
@@ -563,13 +2193,14 @@ export class Player {
     const invXZ = 1.0 / Math.sqrt(Math.max(0.5, this.squashY));
     this.visualPivot.scale.set(invXZ, this.squashY, invXZ);
 
-    // 3. Terrain slope + lateral banking alignment on root visualPivot
-    const bankAngle = extras?.bankAngle ?? 0;
-    const slopePitch = extras?.slopePitch ?? 0;
-    const slopeRoll = extras?.slopeRoll ?? 0;
+    // 3. Drive SkinnedMesh GLB mixer if active, otherwise animate procedural Samurai rig
+    this.syncActiveModelVisibility();
+    if (this.modelMode === 'glb' && this.skinnedGlb.isLoaded()) {
+      this.skinnedGlb.update(safeDt, state);
+    }
+
     const action = extras?.action;
 
-    // Default neutral pose targets
     let pelvisY = 0.96;
     let pelvisPitch = 0;
     let pelvisYaw = 0;
@@ -586,13 +2217,14 @@ export class Player {
     let rKneeX = 0;
 
     let lShX = 0.08;
-    let lShZ = 0.24;
-    let rShX = 0.14;
-    let rShZ = -0.24;
-    let rArmX = -0.18;
+    let lShZ = -0.18;
+    let lArmX = -0.14;
+    let lArmY = 0.0;
+    let rShX = 0.12;
+    let rShZ = 0.18;
+    let rArmX = -0.16;
     let rArmY = 0;
 
-    // Default ready katana pose held low-back at right side (clean heroic silhouette)
     let swordX = 1.25;
     let swordY = 0.18;
     let swordZ = -0.35;
@@ -609,7 +2241,6 @@ export class Player {
       const sinP = Math.sin(this.animPhase);
       const cosP = Math.cos(this.animPhase);
 
-      // Emit phase-locked footstep on exact stride zero-crossing
       const curSign = sinP >= 0 ? 1 : -1;
       if (curSign !== this.prevStrideSign && this.stepCooldown <= 0) {
         this.prevStrideSign = curSign;
@@ -617,8 +2248,8 @@ export class Player {
         extras?.onFootstep?.(curSign > 0 ? 'right' : 'left', isRun);
       }
 
-      const strideAmp = isRun ? 0.78 : 0.46;
-      const kneeAmp = isRun ? 0.95 : 0.48;
+      const strideAmp = isRun ? 0.8 : 0.48;
+      const kneeAmp = isRun ? 0.96 : 0.5;
       const bobAmp = isRun ? 0.095 : 0.048;
 
       pelvisY = 0.94 + Math.abs(sinP) * bobAmp - (isRun ? 0.05 : 0.01);
@@ -630,21 +2261,19 @@ export class Player {
       headPitch = -(pelvisPitch + torsoPitch) * 0.75;
       headRoll = sinP * 0.04;
 
-      // Natural biped gait: trailing knee bends during swing phase
       lHipX = sinP * strideAmp;
       rHipX = -sinP * strideAmp;
       lKneeX = Math.max(0, -cosP) * kneeAmp + 0.08;
       rKneeX = Math.max(0, cosP) * kneeAmp + 0.08;
 
-      lShX = -sinP * (isRun ? 0.68 : 0.36) + (isRun ? 0.18 : 0.06);
-      lShZ = isRun ? 0.3 : 0.22;
-      rShX = sinP * (isRun ? 0.36 : 0.22) + (isRun ? 0.28 : 0.14);
-      rShZ = isRun ? -0.34 : -0.24;
+      lShX = -sinP * (isRun ? 0.66 : 0.34) + (isRun ? 0.16 : 0.06);
+      lShZ = isRun ? -0.26 : -0.18;
+      rShX = sinP * (isRun ? 0.36 : 0.22) + (isRun ? 0.26 : 0.14);
+      rShZ = isRun ? 0.28 : 0.20;
       rArmX = isRun ? -0.34 : -0.18;
       swordX = isRun ? 1.62 : 1.32;
       swordZ = isRun ? -0.52 : -0.36;
     } else if (state === 'JUMPING' || state === 'FALLING') {
-      const vy = extras?.verticalVelocity ?? (state === 'JUMPING' ? 4 : -4);
       const isAscent = state === 'JUMPING' || vy > 0.2;
       blendLambda = 18.0;
 
@@ -653,16 +2282,15 @@ export class Player {
       torsoPitch = isAscent ? -0.08 : 0.14;
       headPitch = isAscent ? -0.12 : 0.18;
 
-      // Dynamic martial-arts airborne tuck
       lHipX = isAscent ? -0.58 : -0.34;
       lKneeX = isAscent ? 0.92 : 0.56;
       rHipX = isAscent ? 0.32 : 0.22;
       rKneeX = isAscent ? 0.38 : 0.44;
 
-      lShX = isAscent ? -0.55 : -0.82;
-      lShZ = 0.58;
-      rShX = isAscent ? -0.32 : -0.56;
-      rShZ = -0.52;
+      lShX = isAscent ? -0.52 : -0.78;
+      lShZ = -0.48;
+      rShX = isAscent ? -0.30 : -0.52;
+      rShZ = 0.44;
       swordX = 1.48;
       swordZ = -0.45;
     } else if (state === 'LANDING') {
@@ -680,9 +2308,9 @@ export class Player {
       rHipX = -0.36 * impact;
       rKneeX = 0.82 * impact;
       lShX = 0.32;
-      lShZ = 0.46;
+      lShZ = -0.38;
       rShX = 0.28;
-      rShZ = -0.44;
+      rShZ = 0.36;
       swordX = 1.55;
     } else if (state === 'DASHING') {
       blendLambda = 28.0;
@@ -697,100 +2325,100 @@ export class Player {
       rHipX = 0.62;
       rKneeX = 0.38;
       lShX = 0.64;
-      lShZ = 0.42;
+      lShZ = -0.34;
       rShX = 0.76;
-      rShZ = -0.38;
+      rShZ = 0.32;
       swordX = 1.85;
       swordZ = -0.25;
-    } else if (state === 'ATTACK_1' || state === 'ATTACK_2' || state === 'ATTACK_3') {
+    } else if (isAttacking) {
       const t = action?.attackProgress ?? 0.5;
-      // Fast windup -> explosive whip swing -> brief crisp follow-through
       const swing =
-        t < 0.22
-          ? -(t / 0.22) * 0.25
+        t < 0.2
+          ? -(t / 0.2) * 0.24
           : t < 0.68
-            ? -0.25 + ((t - 0.22) / 0.46) * 1.25
+            ? -0.24 + ((t - 0.2) / 0.48) * 1.24
             : 1.0;
-      blendLambda = 30.0;
+      blendLambda = 32.0;
 
       if (state === 'ATTACK_1') {
-        // Diagonal downward cut Right -> Left
-        pelvisY = 0.87;
-        pelvisPitch = 0.14;
-        pelvisYaw = THREE.MathUtils.lerp(-0.42, 0.58, Math.max(0, swing));
-        torsoPitch = 0.22;
-        torsoYaw = THREE.MathUtils.lerp(-0.68, 0.86, Math.max(0, swing));
-        headYaw = -torsoYaw * 0.65;
-        lHipX = -0.45;
-        lKneeX = 0.58;
-        rHipX = 0.42;
-        rKneeX = 0.32;
-        lShX = 0.28;
-        lShZ = 0.55;
-        rShX = THREE.MathUtils.lerp(-2.25, 0.88, Math.max(0, swing));
-        rShZ = THREE.MathUtils.lerp(-0.92, 0.48, Math.max(0, swing));
-        rArmX = -0.35;
-        swordX = 0.42;
-        swordY = 0.15;
-        swordZ = THREE.MathUtils.lerp(-0.4, 0.55, Math.max(0, swing));
+        pelvisY = 0.74;
+        pelvisPitch = 0.34;
+        pelvisYaw = THREE.MathUtils.lerp(-0.48, 0.66, Math.max(0, swing));
+        torsoPitch = 0.38;
+        torsoYaw = THREE.MathUtils.lerp(-0.76, 0.96, Math.max(0, swing));
+        headPitch = -0.30;
+        headYaw = -torsoYaw * 0.7;
+        lHipX = -0.88;
+        lKneeX = 1.04;
+        rHipX = 0.74;
+        rKneeX = 0.24;
+        lShX = 0.44;
+        lShZ = -0.58;
+        rShX = THREE.MathUtils.lerp(-2.32, 0.98, Math.max(0, swing));
+        rShZ = THREE.MathUtils.lerp(-0.88, 0.48, Math.max(0, swing));
+        rArmX = -0.4;
+        swordX = 0.48;
+        swordY = 0.16;
+        swordZ = THREE.MathUtils.lerp(-0.42, 0.58, Math.max(0, swing));
       } else if (state === 'ATTACK_2') {
-        // Ascending reverse cut Left -> Right + aggressive lunge
-        pelvisY = 0.84;
-        pelvisPitch = 0.18;
-        pelvisYaw = THREE.MathUtils.lerp(0.62, -0.56, Math.max(0, swing));
-        torsoPitch = 0.18;
-        torsoYaw = THREE.MathUtils.lerp(0.84, -0.82, Math.max(0, swing));
-        headYaw = -torsoYaw * 0.68;
-        lHipX = 0.46;
-        lKneeX = 0.28;
-        rHipX = -0.52;
-        rKneeX = 0.66;
-        lShX = 0.45;
-        lShZ = 0.64;
-        rShX = THREE.MathUtils.lerp(0.95, -2.05, Math.max(0, swing));
-        rShZ = THREE.MathUtils.lerp(0.65, -1.05, Math.max(0, swing));
-        rArmX = -0.25;
-        swordX = 0.58;
-        swordY = -0.25;
-        swordZ = THREE.MathUtils.lerp(0.55, -0.65, Math.max(0, swing));
+        pelvisY = 0.74;
+        pelvisPitch = 0.36;
+        pelvisYaw = THREE.MathUtils.lerp(0.68, -0.64, Math.max(0, swing));
+        torsoPitch = 0.34;
+        torsoYaw = THREE.MathUtils.lerp(0.90, -0.88, Math.max(0, swing));
+        headPitch = -0.28;
+        headYaw = -torsoYaw * 0.72;
+        lHipX = 0.74;
+        lKneeX = 0.24;
+        rHipX = -0.86;
+        rKneeX = 1.02;
+        lShX = 0.52;
+        lShZ = -0.64;
+        rShX = THREE.MathUtils.lerp(1.02, -2.14, Math.max(0, swing));
+        rShZ = THREE.MathUtils.lerp(0.62, -0.96, Math.max(0, swing));
+        rArmX = -0.28;
+        swordX = 0.6;
+        swordY = -0.24;
+        swordZ = THREE.MathUtils.lerp(0.58, -0.68, Math.max(0, swing));
       } else {
-        // Wide spinning horizontal finisher (360° heroic katana sweep)
         const spin = Math.max(0, swing) * Math.PI * 2.0;
-        pelvisY = 0.82;
-        pelvisPitch = 0.22;
+        pelvisY = 0.79;
+        pelvisPitch = 0.28;
         pelvisYaw = -spin * 0.55;
-        torsoPitch = 0.24;
+        torsoPitch = 0.28;
         torsoYaw = -spin * 0.45;
+        headPitch = -0.2;
         headYaw = 0;
-        lHipX = -0.48;
-        lKneeX = 0.62;
-        rHipX = 0.46;
-        rKneeX = 0.44;
-        lShX = -0.38;
-        lShZ = 0.92;
-        rShX = -1.28;
-        rShZ = -1.35;
-        rArmY = 0.4;
-        swordX = 0.12;
-        swordZ = -0.88;
+        lHipX = -0.64;
+        lKneeX = 0.78;
+        rHipX = 0.58;
+        rKneeX = 0.38;
+        lShX = -0.44;
+        lShZ = -0.86;
+        rShX = -1.32;
+        rShZ = 1.05;
+        rArmY = 0.42;
+        swordX = 0.14;
+        swordZ = -0.9;
       }
     } else if (state === 'CAST_ABILITY') {
       const t = action?.castProgress ?? 0.5;
       const lift = Math.sin(Math.min(1, t * 1.45) * Math.PI * 0.5) * (1.0 - Math.max(0, t - 0.72) * 2.5);
-      blendLambda = 20.0;
-      pelvisY = 0.98 + lift * 0.08;
-      torsoPitch = -0.14 * lift;
-      headPitch = -0.22 * lift;
-      lHipX = -0.18;
-      lKneeX = 0.24;
-      rHipX = 0.18;
-      rKneeX = 0.24;
-      lShX = -1.35 * lift;
-      lShZ = 0.72 * lift + 0.2;
-      rShX = -2.45 * lift;
-      rShZ = -0.35 * lift - 0.2;
-      swordX = 0.1;
-      swordZ = 0;
+      blendLambda = 22.0;
+      pelvisY = 0.86 + lift * 0.04;
+      pelvisPitch = 0.16 * lift;
+      torsoPitch = 0.28 * lift;
+      headPitch = -0.24 * lift;
+      lHipX = -0.42;
+      lKneeX = 0.54;
+      rHipX = 0.44;
+      rKneeX = 0.32;
+      lShX = -1.55 * lift;
+      lShZ = -0.26 * lift - 0.15;
+      rShX = -1.68 * lift;
+      rShZ = 0.24 * lift + 0.15;
+      swordX = 0.18;
+      swordZ = -0.1;
     } else if (state === 'INTERACT') {
       const t = action?.interactProgress ?? 0.5;
       const bow = Math.sin(t * Math.PI);
@@ -799,28 +2427,31 @@ export class Player {
       torsoPitch = bow * 0.26;
       headPitch = bow * 0.18;
       lShX = -bow * 0.58;
-      lShZ = 0.18;
-      rShX = 0.16;
-      rShZ = -0.24;
+      lShZ = -0.18;
+      rShX = 0.14;
+      rShZ = 0.20;
     } else {
-      // Calm, grounded IDLE breathing & micro stance sway
+      // Heroic grounded Samurai ready stance (matching reference: left arm poised by katana hilt)
       const breath = Math.sin(elapsedTime * 2.15);
       const sway = Math.sin(elapsedTime * 1.15);
       blendLambda = 12.0;
 
-      pelvisY = 0.96 + breath * 0.018;
-      torsoPitch = 0.02 + breath * 0.022;
-      torsoYaw = sway * 0.04;
-      headPitch = -breath * 0.02;
-      headYaw = -sway * 0.05;
-      lHipX = -0.04;
-      lKneeX = 0.07;
-      rHipX = 0.05;
-      rKneeX = 0.06;
-      lShX = 0.06 + breath * 0.03;
-      lShZ = 0.22 + breath * 0.02;
-      rShX = 0.14 - breath * 0.02;
-      rShZ = -0.24 - breath * 0.02;
+      pelvisY = 0.96 + breath * 0.014;
+      torsoPitch = 0.02 + breath * 0.016;
+      torsoYaw = sway * 0.035;
+      headPitch = -breath * 0.014;
+      headYaw = -sway * 0.04;
+      lHipX = -0.05;
+      lKneeX = 0.09;
+      rHipX = 0.06;
+      rKneeX = 0.08;
+      lShX = 0.06 + breath * 0.018;
+      lShZ = -0.22 - breath * 0.014;
+      lArmX = -0.46 + breath * 0.025;
+      lArmY = 0.24;
+      rShX = 0.06 - breath * 0.018;
+      rShZ = 0.22 + breath * 0.014;
+      rArmX = -0.20;
       swordX = 1.28 + breath * 0.03;
       swordZ = -0.34;
     }
@@ -853,6 +2484,8 @@ export class Player {
 
     this.leftShoulder.rotation.x = damp(this.leftShoulder.rotation.x, lShX, blendLambda, safeDt);
     this.leftShoulder.rotation.z = damp(this.leftShoulder.rotation.z, lShZ, blendLambda, safeDt);
+    this.leftArm.rotation.x = damp(this.leftArm.rotation.x, lArmX, blendLambda, safeDt);
+    this.leftArm.rotation.y = damp(this.leftArm.rotation.y, lArmY, blendLambda, safeDt);
     this.rightShoulder.rotation.x = damp(this.rightShoulder.rotation.x, rShX, blendLambda, safeDt);
     this.rightShoulder.rotation.z = damp(this.rightShoulder.rotation.z, rShZ, blendLambda, safeDt);
     this.rightArm.rotation.x = damp(this.rightArm.rotation.x, rArmX, blendLambda, safeDt);
@@ -862,40 +2495,61 @@ export class Player {
     this.swordPivot.rotation.y = damp(this.swordPivot.rotation.y, swordY, blendLambda, safeDt);
     this.swordPivot.rotation.z = damp(this.swordPivot.rotation.z, swordZ, blendLambda, safeDt);
 
-    // 5. 3-Segment Spring-Lagged Cloak / Cape Simulation (velocity + turn + fall + wind)
+    // 5. Dynamic Physical Articulation of the 6 Kusazuri Hip Skirt Panels + Golden Obi Tassels
     let yawDelta = yaw - this.prevYaw;
     while (yawDelta > Math.PI) yawDelta -= Math.PI * 2;
     while (yawDelta < -Math.PI) yawDelta += Math.PI * 2;
     this.prevYaw = yaw;
     const turnVel = THREE.MathUtils.clamp(yawDelta / safeDt, -8, 8);
 
-    const vy = extras?.verticalVelocity ?? 0;
-    const windWave = Math.sin(elapsedTime * 3.1) * 0.08 + Math.sin(elapsedTime * 5.7) * 0.04;
-    const speedLift = THREE.MathUtils.clamp(horizontalSpeed * 0.068, 0, 0.78);
-    const dashLift = state === 'DASHING' ? 0.36 : 0;
-    const fallLift = vy < -0.6 ? Math.min(0.55, Math.abs(vy) * 0.06) : 0;
+    const speedLift = THREE.MathUtils.clamp(horizontalSpeed * 0.055, 0, 0.56);
+    const dashLift = isDash ? 0.34 : 0;
+    const combatFlare = isAttacking ? 0.24 : state === 'CAST_ABILITY' ? 0.16 : 0;
+    const airFlare = vy < -0.5 ? Math.min(0.42, Math.abs(vy) * 0.045) : 0;
 
-    const targetCape0 = 0.14 + speedLift * 0.65 + dashLift + fallLift * 0.55 + windWave * 0.5;
-    const targetCape1 = 0.06 + speedLift * 0.45 + fallLift * 0.4 + Math.sin(elapsedTime * 4.2 - 0.8) * (0.06 + speedLift * 0.14);
-    const targetCape2 = 0.05 + speedLift * 0.35 + Math.sin(elapsedTime * 5.4 - 1.6) * (0.08 + speedLift * 0.18);
+    for (let i = 0; i < this.kusazuriPanels.length; i++) {
+      const k = this.kusazuriPanels[i];
+      let targetPitch = k.basePitch - combatFlare - airFlare;
+      let targetRoll = THREE.MathUtils.clamp(-turnVel * 0.045, -0.22, 0.22);
 
-    const targetRoll = THREE.MathUtils.clamp(-turnVel * 0.09, -0.45, 0.45);
+      if (k.role === 'frontLeft') {
+        targetPitch -= Math.max(0, -lHipX) * 0.68 + dashLift * 0.45;
+        targetRoll += lHipX * 0.12;
+      } else if (k.role === 'frontRight') {
+        targetPitch -= Math.max(0, -rHipX) * 0.68 + dashLift * 0.45;
+        targetRoll -= rHipX * 0.12;
+      } else if (k.role === 'backLeft') {
+        targetPitch -= Math.max(0, lHipX) * 0.65 + speedLift * 0.55 + dashLift * 0.72;
+      } else if (k.role === 'backRight') {
+        targetPitch -= Math.max(0, rHipX) * 0.65 + speedLift * 0.55 + dashLift * 0.72;
+      } else if (k.role === 'sideLeft') {
+        targetPitch -= (Math.abs(lHipX) * 0.28 + speedLift * 0.30 + dashLift * 0.38);
+      } else {
+        targetPitch -= (Math.abs(rHipX) * 0.28 + speedLift * 0.30 + dashLift * 0.38);
+      }
 
-    this.capePitch0 = damp(this.capePitch0, targetCape0, 10.5, safeDt);
-    this.capePitch1 = damp(this.capePitch1, targetCape1, 8.0, safeDt);
-    this.capePitch2 = damp(this.capePitch2, targetCape2, 6.5, safeDt);
+      k.pitch = damp(k.pitch, targetPitch, 14.0, safeDt);
+      k.roll = damp(k.roll, targetRoll, 12.0, safeDt);
+      k.pivot.rotation.set(k.pitch, 0, k.roll);
+    }
 
-    this.capeRoll0 = damp(this.capeRoll0, targetRoll, 9.5, safeDt);
-    this.capeRoll1 = damp(this.capeRoll1, this.capeRoll0 * 0.85, 7.2, safeDt);
-    this.capeRoll2 = damp(this.capeRoll2, this.capeRoll1 * 0.8, 5.8, safeDt);
+    const targetSashPitch =
+      0.06 + speedLift * 0.52 + dashLift * 0.60 + Math.sin(elapsedTime * 3.8 + this.animPhase * 0.5) * (0.04 + speedLift * 0.09);
+    const targetSashRoll = THREE.MathUtils.clamp(-turnVel * 0.08 + Math.cos(elapsedTime * 3.1) * 0.04, -0.38, 0.38);
+    this.sashPitch = damp(this.sashPitch, targetSashPitch, 11.0, safeDt);
+    this.sashRoll = damp(this.sashRoll, targetSashRoll, 10.0, safeDt);
+    this.sashRibbonsPivot.rotation.set(this.sashPitch, 0, this.sashRoll);
 
-    this.capeSeg0.rotation.set(this.capePitch0, 0, this.capeRoll0);
-    this.capeSeg1.rotation.set(this.capePitch1, 0, this.capeRoll1);
-    this.capeSeg2.rotation.set(this.capePitch2, 0, this.capeRoll2);
+    // 6. Sparse Amber ASCII Embers & Flaming Katana Ribbon
+    this.updateParticles(elapsedTime, localVx, localVz, horizontalSpeed, isDash, isAttacking);
 
-    // 6. Zero-GC 5-Slot Afterimage Trail (rapid burst during DASHING, subtle trail during RUNNING)
-    const isDash = state === 'DASHING';
-    const shouldTrail = isDash || state === 'RUNNING' || horizontalSpeed > 5.8;
+    // 7. Zero-GC `Z S M N` Dash Clone Pool + Per-Clone `ZZZZZZ` Rings (0.35s)
+    if (isDash && this.prevState !== 'DASHING') {
+      this.spawnAfterimage(true, true);
+    }
+    this.prevState = state;
+
+    const shouldTrail = isDash || state === 'RUNNING' || horizontalSpeed > 6.2;
     if (shouldTrail) {
       this.afterimageCooldown -= safeDt;
       if (this.afterimageCooldown <= 0) {
@@ -906,35 +2560,97 @@ export class Player {
       this.afterimageCooldown = 0;
     }
 
-    for (let i = 0; i < this.afterimageSlots.length; i++) {
-      const slot = this.afterimageSlots[i];
-      if (!slot.active) continue;
-      slot.age += safeDt;
-      if (slot.age >= slot.lifetime) {
-        slot.active = false;
-        slot.mesh.visible = false;
-        slot.material.opacity = 0;
-      } else {
-        const lifeT = slot.age / slot.lifetime;
-        slot.material.opacity = slot.peakOpacity * (1.0 - lifeT) * (1.0 - lifeT * 0.35);
-        const expand = 1.0 + lifeT * 0.08;
-        slot.mesh.scale.set(expand, 1.0 + lifeT * 0.025, expand);
+    let anyDashRingVisible = false;
+    const meta = this.dashRing.metaAttr;
+    const col = this.dashRing.colorAttr;
+
+    for (let sIdx = 0; sIdx < this.afterimageSlots.length; sIdx++) {
+      const slot = this.afterimageSlots[sIdx];
+      let slotRingActive = false;
+      let ringT = 0;
+
+      if (slot.activeSlot) {
+        slot.age += safeDt;
+        if (slot.age >= slot.lifetime) {
+          slot.activeSlot = false;
+          slot.isDash = false;
+          slot.mesh.visible = false;
+          slot.material.setAlphaOpacity(0);
+        } else {
+          const lifeT = slot.age / slot.lifetime;
+          const opacity = slot.peakOpacity * (1.0 - lifeT) * (1.0 - lifeT * 0.3);
+          slot.material.setAlphaOpacity(opacity);
+          const expand = 1.0 + lifeT * 0.08;
+          slot.mesh.scale.set(expand, 1.0 + lifeT * 0.03, expand);
+          if (slot.isDash) {
+            slotRingActive = true;
+            anyDashRingVisible = true;
+            ringT = lifeT;
+          }
+        }
       }
+
+      const ringRadius = 0.54 + ringT * 0.16;
+      const ringFade = slotRingActive ? (1.0 - ringT) * (1.0 - ringT * 0.2) : 0.0;
+      const cx = slot.mesh.position.x;
+      const cy = slot.mesh.position.y + 2.22 + ringT * 0.04;
+      const cz = slot.mesh.position.z;
+
+      for (let zIdx = 0; zIdx < DASH_Z_GLYPHS_PER_CLONE; zIdx++) {
+        const instIdx = sIdx * DASH_Z_GLYPHS_PER_CLONE + zIdx;
+        if (slotRingActive) {
+          const angle = (zIdx / DASH_Z_GLYPHS_PER_CLONE) * Math.PI * 2 + ringT * 0.45 + sIdx * 0.35;
+          const rx = cx + Math.cos(angle) * ringRadius;
+          const rz = cz + Math.sin(angle) * ringRadius;
+          _scratchMat.makeTranslation(rx, cy, rz);
+          this.dashRing.mesh.setMatrixAt(instIdx, _scratchMat);
+          meta.setXYZW(instIdx, 1, 0.22 + (1.0 - ringT) * 0.06, ringFade, 0);
+          col.setXYZ(instIdx, 1.06, 1.24, 1.42);
+        } else {
+          _scratchMat.makeTranslation(0, -100, 0);
+          this.dashRing.mesh.setMatrixAt(instIdx, _scratchMat);
+          meta.setXYZW(instIdx, 1, 0, 0, 0);
+        }
+      }
+    }
+
+    if (anyDashRingVisible) {
+      this.dashRing.mesh.visible = true;
+      this.dashRing.mesh.instanceMatrix.needsUpdate = true;
+      meta.needsUpdate = true;
+      col.needsUpdate = true;
+    } else if (this.dashRingTimer >= 0) {
+      this.dashRingTimer += safeDt;
+      if (this.dashRingTimer >= DASH_RING_DURATION) {
+        this.dashRingTimer = -1;
+        this.dashRing.mesh.visible = false;
+      }
+    } else {
+      this.dashRing.mesh.visible = false;
     }
   }
 
   public getLanternLightPosition(): THREE.Vector3 {
     this.charmLightPos.set(
       this.group.position.x,
-      this.group.position.y + 1.95,
+      this.group.position.y + 1.85,
       this.group.position.z
     );
     return this.charmLightPos;
   }
 
+  public getBladeLightPosition(out?: THREE.Vector3): THREE.Vector3 {
+    this.swordPivot.updateWorldMatrix(true, false);
+    _scratchWorldPos.set(0, 0.95, 0).applyMatrix4(this.swordPivot.matrixWorld);
+    const target = out ?? this.bladeLightPos;
+    target.copy(_scratchWorldPos);
+    return target;
+  }
+
   public dispose(): void {
     if (this.disposed) return;
     this.disposed = true;
+    this.skinnedGlb.dispose();
     for (let i = 0; i < this.geometries.length; i++) {
       this.geometries[i].dispose();
     }
@@ -943,7 +2659,22 @@ export class Player {
       this.ownedMaterials[i].dispose();
     }
     this.ownedMaterials.length = 0;
+    this.ambientEmbers.geometry.dispose();
+    this.ambientEmbers.material.dispose();
+    this.bladeFlames.geometry.dispose();
+    this.bladeFlames.material.dispose();
+    this.dashRing.geometry.dispose();
+    this.dashRing.material.dispose();
+    this.armorAtlases.dispose();
+    for (let i = 0; i < this.ownedAtlases.length; i++) {
+      this.ownedAtlases[i].dispose();
+    }
+    this.ownedAtlases.length = 0;
+    if (this.ownsLightRegistry) {
+      this.lightRegistry.dispose();
+    }
     this.afterimageSlots.length = 0;
+    this.kusazuriPanels.length = 0;
     this.afterimageGroup.clear();
     this.group.clear();
   }
