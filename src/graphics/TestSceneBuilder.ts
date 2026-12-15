@@ -1,10 +1,11 @@
 import * as THREE from 'three';
-import { OrbitControls } from 'three/addons/controls/OrbitControls.js';
 import { RoomEnvironment } from 'three/addons/environments/RoomEnvironment.js';
 import { createNoise2D } from 'simplex-noise';
 import type { InteractionSfx } from '../audio/InteractionSfx';
 import type { EventBus, KurojiEventMap } from '../core/EventBus';
+import { GAME_CONFIG } from '../core/GameConfig';
 import { InputManager } from '../engine/InputManager';
+import { CameraUpdateContext, ThirdPersonCamera } from '../engine/ThirdPersonCamera';
 import { Player, type PlayerModelMode, type SkinnedGlbStatus } from '../gameplay/player/Player';
 import { CylinderObstacle, PlayerMovement } from '../gameplay/player/PlayerMovement';
 import { PlayerStateMachine } from '../gameplay/player/PlayerStateMachine';
@@ -21,10 +22,7 @@ import type { CombatCallbacks, CombatPlayerContext } from '../combat/CombatSyste
 import { AsciiMaterialFactory } from './AsciiMaterialFactory';
 import { AsciiSpellVfx } from './AsciiSpellVfx';
 import { AsciiSurfaceMaterial, SceneLightRegistry } from './AsciiSurfaceMaterial';
-import {
-  CinematicPropsSystem,
-  computeSpellZoomMultiplier,
-} from './CinematicPropsSystem';
+import { CinematicPropsSystem } from './CinematicPropsSystem';
 import {
   AuraPreset,
   EmissiveFxBuilder,
@@ -49,7 +47,7 @@ import {
 } from './asciiMath';
 
 export const CHUNK_SIZE = 32;
-export const DEFAULT_FOG_DENSITY = 0.022;
+export const DEFAULT_FOG_DENSITY = 0.0135;
 export const DEFAULT_WIND_INTENSITY = 1.0;
 
 function createSeededRandom(seed: number): () => number {
@@ -206,7 +204,6 @@ function applyBoxWorldUVs(geo: THREE.BufferGeometry, uvScale = 0.55): void {
 export interface TestSceneHandle {
   scene: THREE.Scene;
   camera: THREE.PerspectiveCamera;
-  controls: OrbitControls;
   debugGroup: THREE.Group;
   lightRegistry: SceneLightRegistry;
   update: (dt: number, elapsedTime: number) => void;
@@ -244,16 +241,10 @@ export interface TestSceneHandle {
 
 const _dummy = new THREE.Object3D();
 const _tmpColor = new THREE.Color();
-const _camOffset = new THREE.Vector3();
-const _resetCamPos = new THREE.Vector3();
-const _resetCamTarget = new THREE.Vector3();
 const _aimHit = new THREE.Vector3();
 const _bladeLightPos = new THREE.Vector3();
-const HERO_CAM_POS = new THREE.Vector3(10.6, 8.6, 10.6);
-const HERO_CAM_TARGET = new THREE.Vector3(0.15, 1.25, -0.2);
+const _courtyardCamCtx: CameraUpdateContext = {};
 const HERO_ORIGIN = new THREE.Vector3(0.0, 0.0, 0.2);
-const HERO_CAM_REL_OFFSET = new THREE.Vector3().subVectors(HERO_CAM_POS, HERO_CAM_TARGET);
-const HERO_TARGET_REL_OFFSET = new THREE.Vector3().subVectors(HERO_CAM_TARGET, HERO_ORIGIN);
 const SHRINE_ORIGIN = new THREE.Vector3(4.2, 0.0, -6.2);
 const POND_ORIGIN = new THREE.Vector3(4.3, 0.025, 3.3);
 const POND_RADIUS = 4.15;
@@ -332,47 +323,40 @@ export function buildTestScene(
   const spellAtlas = GlyphAtlasGenerator.createSpellGlyphAtlas(maxAnisotropy);
   const pbrTextures = new ProceduralTextureLibrary({ maxAnisotropy, size: 512 });
   const lightRegistry = new SceneLightRegistry();
-  lightRegistry.setDirectionalLight(new THREE.Vector3(-14, 24, 11), 0x9ec5e8, 1.24);
-  lightRegistry.setHemisphereLight(0x284e6c, 0x090c10, 0.56);
+  lightRegistry.setDirectionalLight(new THREE.Vector3(-14, 24, 11), 0xb8d9f5, 1.52);
+  lightRegistry.setHemisphereLight(0x4a789e, 0x18222e, 0.92);
   lightRegistry.setFog(fogHex, DEFAULT_FOG_DENSITY);
 
   const materialFactory = new AsciiMaterialFactory(surfaceAtlas, lightRegistry);
   const contactShadowTex = trackTex(createContactShadowTexture());
 
-  // --- Camera + OrbitControls ---
-  const camera = new THREE.PerspectiveCamera(30, 16 / 9, 0.5, 140);
-  camera.position.copy(HERO_CAM_POS);
-  camera.lookAt(HERO_CAM_TARGET);
-
-  const controls = new OrbitControls(camera, webglRenderer.domElement);
-  controls.target.copy(HERO_CAM_TARGET);
-  controls.enableDamping = !isSoftwareGl;
-  controls.dampingFactor = 0.075;
-  controls.enablePan = true;
-  controls.panSpeed = 0.65;
-  controls.rotateSpeed = 0.72;
-  controls.zoomSpeed = 0.85;
-  controls.minDistance = 6.5;
-  controls.maxDistance = 32.0;
-  controls.minPolarAngle = 0.36;
-  controls.maxPolarAngle = 1.22;
-  controls.update();
-
-  let resettingCamera = false;
-  const onControlsStart = (): void => {
-    resettingCamera = false;
-  };
-  controls.addEventListener('start', onControlsStart);
+  // --- Locked Isometric Follow Camera (no free orbit) ---
+  const isoCamera = new ThirdPersonCamera(
+    16 / 9,
+    () => 0,
+    [],
+    isSoftwareGl,
+    {
+      ...GAME_CONFIG.camera,
+      isometricLocked: true,
+      baseFov: 26,
+      distance: 15.0,
+      fixedYaw: Math.PI * 0.25,
+      fixedPitch: Math.atan(Math.SQRT1_2),
+    }
+  );
+  const camera = isoCamera.camera;
+  isoCamera.update(0.016, HERO_ORIGIN);
 
   // --- Lighting Rig ---
-  const hemiLight = new THREE.HemisphereLight(0x284e6c, 0x090c10, 0.58);
+  const hemiLight = new THREE.HemisphereLight(0x4a789e, 0x18222e, 0.92);
   scene.add(hemiLight);
 
-  const moonLight = new THREE.DirectionalLight(0x9ec5e8, 1.24);
+  const moonLight = new THREE.DirectionalLight(0xb8d9f5, 1.52);
   moonLight.position.set(-14, 24, 11);
   if (!isSoftwareGl) {
     moonLight.castShadow = true;
-    moonLight.shadow.mapSize.set(1024, 1024);
+    moonLight.shadow.mapSize.set(2048, 2048);
     moonLight.shadow.camera.near = 4;
     moonLight.shadow.camera.far = 58;
     moonLight.shadow.camera.left = -18;
@@ -854,21 +838,11 @@ export function buildTestScene(
   slashFx.group.userData.skipWaterReflection = true;
   scene.add(slashFx.group);
 
-  let courtyardShakeTime = 0;
-  let courtyardShakeDuration = 0.001;
-  let courtyardShakeIntensity = 0;
-  let spellZoomElapsed = 0;
-  let spellZoomDuration = 0;
-  let prevSpellZoomMult = 1.0;
-
   const triggerCourtyardShake = (intensity: number, duration: number): void => {
-    courtyardShakeIntensity = Math.max(courtyardShakeIntensity, intensity);
-    courtyardShakeDuration = Math.max(duration, 0.05);
-    courtyardShakeTime = courtyardShakeDuration;
+    isoCamera.addShake(intensity, duration);
   };
   const triggerCourtyardSpellZoom = (duration: number): void => {
-    spellZoomElapsed = 0;
-    spellZoomDuration = Math.max(duration, 0.65);
+    isoCamera.triggerSpellZoom(Math.max(duration, 0.65), 0.12);
   };
 
   const spellVfx = new AsciiSpellVfx({
@@ -1282,6 +1256,7 @@ export function buildTestScene(
     { x: -2.75, z: 0.15, radius: 0.62 },
     { x: 5.15, z: -1.05, radius: 0.62 },
   ];
+  isoCamera.setObstaclesProvider(() => courtyardObstacles);
 
   const heroMovement = new PlayerMovement(
     { x: HERO_ORIGIN.x, y: HERO_ORIGIN.y, z: HERO_ORIGIN.z },
@@ -1374,35 +1349,15 @@ export function buildTestScene(
     const simDt = combatStep.simDt;
 
     if (input) {
-      // 1. Keyboard camera orbit (Q / C) around controls.target
-      const keyTurn = input.getCameraTurnAxis();
-      if (keyTurn !== 0) {
-        resettingCamera = false;
-        _camOffset.subVectors(camera.position, controls.target);
-        const angle = -keyTurn * 1.85 * dt;
-        const cosA = Math.cos(angle);
-        const sinA = Math.sin(angle);
-        const nx = _camOffset.x * cosA + _camOffset.z * sinA;
-        const nz = -_camOffset.x * sinA + _camOffset.z * cosA;
-        _camOffset.x = nx;
-        _camOffset.z = nz;
-        camera.position.copy(controls.target).add(_camOffset);
-      }
+      // 1. Drain mouse delta without orbiting locked isometric camera
+      input.consumeMouseDelta();
 
-      // 2. Keyboard camera zoom (+ / -)
+      // 2. Smooth scroll-wheel & keyboard (+ / -) isometric zoom
+      const wheelDelta = input.consumeWheelDelta();
       const keyZoom = input.getCameraZoomAxis();
-      if (keyZoom !== 0) {
-        resettingCamera = false;
-        _camOffset.subVectors(camera.position, controls.target);
-        const dist = _camOffset.length();
-        if (dist > 0.001) {
-          const nextDist = Math.max(
-            controls.minDistance,
-            Math.min(controls.maxDistance, dist * Math.exp(keyZoom * 1.15 * dt))
-          );
-          _camOffset.multiplyScalar(nextDist / dist);
-          camera.position.copy(controls.target).add(_camOffset);
-        }
+      const totalZoom = wheelDelta + keyZoom * 720 * dt;
+      if (totalZoom !== 0) {
+        isoCamera.applyZoomDelta(totalZoom);
       }
 
       // 3. Cursor-aimed 3-hit combo chaining & attack lunges
@@ -1465,18 +1420,12 @@ export function buildTestScene(
         }
       }
 
-      // 4. Camera-relative kinematic hero locomotion (WASD / Arrows / Shift / Space / Dash)
-      const fx = controls.target.x - camera.position.x;
-      const fz = controls.target.z - camera.position.z;
-      const cameraYaw = Math.atan2(-fx, -fz);
+      // 4. Isometric camera-relative kinematic hero locomotion (WASD / Arrows / Shift / Space / Dash)
+      const cameraYaw = isoCamera.getYaw();
       const axes = input.getMovementAxes();
       const wantsSprint = input.isActionDown('sprint');
       const wantsJump = input.wasActionJustPressed('jump');
       const wantsDash = input.wasActionJustPressed('dash');
-
-      const prevX = heroMovement.position.x;
-      const prevY = heroMovement.position.y;
-      const prevZ = heroMovement.position.z;
 
       const stepResult = heroMovement.step(simDt, {
         forwardAxis: axes.forward,
@@ -1564,19 +1513,6 @@ export function buildTestScene(
       courtyardSyncExtras.slopePitch = stepResult.slopePitch;
       courtyardSyncExtras.slopeRoll = stepResult.slopeRoll;
       courtyardSyncExtras.action = heroStateMachine.getAnimationSnapshot();
-
-      // Translate follow camera & orbit target smoothly with hero displacement
-      const dx = heroMovement.position.x - prevX;
-      const dy = heroMovement.position.y - prevY;
-      const dz = heroMovement.position.z - prevZ;
-      if (dx !== 0 || dy !== 0 || dz !== 0) {
-        controls.target.x += dx;
-        controls.target.y += dy * 0.35;
-        controls.target.z += dz;
-        camera.position.x += dx;
-        camera.position.y += dy * 0.35;
-        camera.position.z += dz;
-      }
 
       input.endFrame();
     } else {
@@ -1688,63 +1624,9 @@ export function buildTestScene(
     atmosphere.update(dt, elapsedTime);
     water.update(dt, elapsedTime);
 
-    // Smooth +12% combat spell zoom-out during monumental casts
-    let nextSpellZoomMult = 1.0;
-    if (spellZoomDuration > 0) {
-      spellZoomElapsed += dt;
-      nextSpellZoomMult = computeSpellZoomMultiplier(spellZoomElapsed, spellZoomDuration, 0.12);
-      if (spellZoomElapsed >= spellZoomDuration) {
-        spellZoomDuration = 0;
-        nextSpellZoomMult = 1.0;
-      }
-    }
-    if (Math.abs(nextSpellZoomMult - prevSpellZoomMult) > 1e-4 && !resettingCamera) {
-      _camOffset.subVectors(camera.position, controls.target);
-      const dist = _camOffset.length();
-      if (dist > 0.1) {
-        const ratio = nextSpellZoomMult / prevSpellZoomMult;
-        const clampedDist = Math.max(
-          controls.minDistance,
-          Math.min(controls.maxDistance, dist * ratio)
-        );
-        _camOffset.multiplyScalar(clampedDist / dist);
-        camera.position.copy(controls.target).add(_camOffset);
-      }
-      prevSpellZoomMult = nextSpellZoomMult;
-    }
-
-    if (resettingCamera) {
-      _resetCamTarget.set(
-        hx + HERO_TARGET_REL_OFFSET.x,
-        HERO_TARGET_REL_OFFSET.y,
-        hz + HERO_TARGET_REL_OFFSET.z
-      );
-      _resetCamPos.copy(_resetCamTarget).add(HERO_CAM_REL_OFFSET);
-
-      const alpha = isSoftwareGl ? 1.0 : 1.0 - Math.exp(-7.5 * dt);
-      camera.position.lerp(_resetCamPos, alpha);
-      controls.target.lerp(_resetCamTarget, alpha);
-      if (
-        camera.position.distanceToSquared(_resetCamPos) < 0.002 &&
-        controls.target.distanceToSquared(_resetCamTarget) < 0.002
-      ) {
-        camera.position.copy(_resetCamPos);
-        controls.target.copy(_resetCamTarget);
-        resettingCamera = false;
-      }
-    }
-
-    controls.update();
-
-    if (courtyardShakeTime > 0 && !isSoftwareGl) {
-      courtyardShakeTime = Math.max(0, courtyardShakeTime - dt);
-      const env = (courtyardShakeTime / courtyardShakeDuration) * courtyardShakeIntensity;
-      camera.position.x += Math.sin(elapsedTime * 54.0) * env;
-      camera.position.y += Math.cos(elapsedTime * 47.0) * env * 0.7;
-      if (courtyardShakeTime <= 0) {
-        courtyardShakeIntensity = 0;
-      }
-    }
+    _courtyardCamCtx.velocity = heroMovement.velocity;
+    _courtyardCamCtx.state = heroState;
+    isoCamera.update(simDt, heroMovement.position, _courtyardCamCtx);
   };
 
   // --- Live Calibration & Mode Controls ---
@@ -1878,11 +1760,11 @@ export function buildTestScene(
 
   const spawnEnemyWave = (): number => {
     const pos = heroMovement.position;
-    // Face wave into the open courtyard along camera look direction so all 4 archetypes stay cleanly in frame
-    const camFwdX = controls.target.x - camera.position.x;
-    const camFwdZ = controls.target.z - camera.position.z;
-    const spawnYaw =
-      Math.hypot(camFwdX, camFwdZ) > 0.05 ? Math.atan2(camFwdX, camFwdZ) : heroMovement.yaw;
+    // Face wave into the open courtyard along isometric camera look direction
+    const camYaw = isoCamera.getYaw();
+    const camFwdX = -Math.sin(camYaw);
+    const camFwdZ = -Math.cos(camYaw);
+    const spawnYaw = Math.atan2(camFwdX, camFwdZ);
     heroMovement.yaw = spawnYaw;
     const spawned = enemySystem.spawnTestWave(pos.x, pos.z, spawnYaw);
     interactionSfx?.playChannelerCastSfx();
@@ -1910,11 +1792,9 @@ export function buildTestScene(
     return out.set(heroMovement.position.x, heroMovement.position.y, heroMovement.position.z);
   };
 
-  const defaultCamDist = HERO_CAM_POS.distanceTo(HERO_CAM_TARGET);
   const getCameraZoomScale = (): number => {
-    const dist = camera.position.distanceTo(controls.target);
-    const ratio = dist / Math.max(defaultCamDist, 1.0);
-    return Math.max(0.85, Math.min(1.12, 0.72 + ratio * 0.28));
+    const dist = isoCamera.getDistance();
+    return Math.max(0.84, Math.min(1.12, 0.72 + (dist / 15.0) * 0.28));
   };
 
   const setTileDensity = (multiplier: number): void => {
@@ -1972,31 +1852,17 @@ export function buildTestScene(
   };
 
   const resetHeroCamera = (): void => {
-    _resetCamTarget.set(
-      heroMovement.position.x + HERO_TARGET_REL_OFFSET.x,
-      HERO_TARGET_REL_OFFSET.y,
-      heroMovement.position.z + HERO_TARGET_REL_OFFSET.z
-    );
-    _resetCamPos.copy(_resetCamTarget).add(HERO_CAM_REL_OFFSET);
-
-    if (isSoftwareGl) {
-      camera.position.copy(_resetCamPos);
-      controls.target.copy(_resetCamTarget);
-      controls.update();
-      resettingCamera = false;
-      return;
-    }
-    resettingCamera = true;
+    isoCamera.resetBehindYaw(0);
+    _courtyardCamCtx.velocity = heroMovement.velocity;
+    _courtyardCamCtx.state = heroStateMachine.getState();
+    isoCamera.update(0.016, heroMovement.position, _courtyardCamCtx);
   };
 
   const resize = (width: number, height: number): void => {
-    camera.aspect = Math.max(1, width) / Math.max(1, height);
-    camera.updateProjectionMatrix();
+    isoCamera.resize(width, height);
   };
 
   const dispose = (): void => {
-    controls.removeEventListener('start', onControlsStart);
-    controls.dispose();
 
     chunkGrid.dispose();
     shrineBoxHelper.dispose();
@@ -2039,7 +1905,6 @@ export function buildTestScene(
   return {
     scene,
     camera,
-    controls,
     debugGroup,
     lightRegistry,
     update,

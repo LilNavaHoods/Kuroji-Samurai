@@ -400,3 +400,52 @@ test('PlayerMovement setFacingYaw and cursor-aimed attack lunge propel hero alon
   assert.ok(res.horizontalSpeed > 4.0);
 });
 
+test('PlayerMovement decelerates with exponential damping to zero and clamps bankAngle cleanly', () => {
+  const movement = new PlayerMovement({ x: 0, y: 0, z: 0 }, () => 0);
+
+  for (let i = 0; i < 25; i++) {
+    movement.step(0.016, {
+      forwardAxis: 1,
+      rightAxis: 0,
+      cameraYaw: Math.PI * 0.25,
+      wantsSprint: true,
+      canSprint: true,
+      wantsJump: false,
+    });
+  }
+  const runSpeed = Math.hypot(movement.velocity.x, movement.velocity.z);
+  assert.ok(runSpeed > 7.5, `expected near-sprint speed, got ${runSpeed}`);
+
+  // Sharp diagonal reversal should keep bankAngle smoothly bounded <= 0.20
+  for (let i = 0; i < 6; i++) {
+    const turnRes = movement.step(0.016, {
+      forwardAxis: 1,
+      rightAxis: -1,
+      cameraYaw: Math.PI * 0.25,
+      wantsSprint: true,
+      canSprint: true,
+      wantsJump: false,
+    });
+    assert.ok(Math.abs(turnRes.bankAngle) <= 0.20 + 1e-6);
+  }
+
+  // Release input and verify smooth exponential deceleration snaps cleanly to 0
+  let prevSpeed = Math.hypot(movement.velocity.x, movement.velocity.z);
+  for (let i = 0; i < 45; i++) {
+    movement.step(0.016, {
+      forwardAxis: 0,
+      rightAxis: 0,
+      cameraYaw: Math.PI * 0.25,
+      wantsSprint: false,
+      canSprint: true,
+      wantsJump: false,
+    });
+    const curSpeed = Math.hypot(movement.velocity.x, movement.velocity.z);
+    assert.ok(curSpeed <= prevSpeed + 1e-6);
+    prevSpeed = curSpeed;
+  }
+  assert.equal(movement.velocity.x, 0);
+  assert.equal(movement.velocity.z, 0);
+});
+
+

@@ -86,6 +86,30 @@ float hash21(vec2 p) {
   return fract(p.x * p.y);
 }
 
+// Ordered 4x4 Bayer dithering matrix (Grainrad-style smooth tonal quantization without banding)
+float bayer4x4(vec2 cell) {
+  vec2 c = mod(floor(cell), 4.0);
+  int x = int(c.x);
+  int y = int(c.y);
+  int idx = y * 4 + x;
+  if (idx == 0)  return  0.0 / 16.0;
+  if (idx == 1)  return  8.0 / 16.0;
+  if (idx == 2)  return  2.0 / 16.0;
+  if (idx == 3)  return 10.0 / 16.0;
+  if (idx == 4)  return 12.0 / 16.0;
+  if (idx == 5)  return  4.0 / 16.0;
+  if (idx == 6)  return 14.0 / 16.0;
+  if (idx == 7)  return  6.0 / 16.0;
+  if (idx == 8)  return  3.0 / 16.0;
+  if (idx == 9)  return 11.0 / 16.0;
+  if (idx == 10) return  1.0 / 16.0;
+  if (idx == 11) return  9.0 / 16.0;
+  if (idx == 12) return 15.0 / 16.0;
+  if (idx == 13) return  7.0 / 16.0;
+  if (idx == 14) return 13.0 / 16.0;
+  return 5.0 / 16.0;
+}
+
 float valueNoise2D(vec2 p) {
   vec2 i = floor(p);
   vec2 f = fract(p);
@@ -395,27 +419,32 @@ void main() {
     odoshiMod = ((rowParity > 0.5 ? 0.13 : -0.09) + (seam - 0.5) * 0.10) * effOdoshi;
   }
 
-  // Strict dark opaque character backdrop (or rich burnished metal base for Aged Gold)
+  // Rich PBR-shaded solid surface base (Grainrad surface-texture model: solid volume + crisp ASCII overlay)
   vec3 litSurface = tintedAlbedo * (totalLight * foldAO + vec3(effEmissive * zoneGlowGain)) + rimLight;
-  vec3 baseUnderlay = mix(effUnderlayColor, effBgColor, 0.35);
-  vec3 materialUnderlay =
-    baseUnderlay * (0.42 + 0.36 * (ambientLight + directLight * 0.42 + pointLightSum * 0.48)) * mix(1.0, foldAO, 0.85) +
-    litSurface * (0.045 * uUnderlayStrength * uLumScale) +
-    specLight * (0.08 * uLumScale);
+  float solidSpec = pow(max(dot(N, Hdir), 1e-4), mix(20.0, 56.0, effMetallic)) * (0.28 + effMetallic * 0.72);
+  vec3 metallicHighlight = mix(uDirLightColor, effRimColor, 0.45) * solidSpec * (0.35 + uWetSpecularity * 0.65);
 
-  // Aged Gold metallic mode: clean burnished gold fill + specular ridge + subtle shadow micro-glyphs
+  vec3 baseUnderlay = mix(effUnderlayColor, tintedAlbedo * 0.42, clamp(uUnderlayStrength, 0.0, 1.0));
+  float solidFillWeight = effZoneId > 0.5 ? 0.62 : 0.46;
+  vec3 materialUnderlay =
+    baseUnderlay * (0.52 + 0.48 * (ambientLight + directLight * 0.55 + pointLightSum * 0.60)) * mix(1.0, foldAO, 0.78) +
+    litSurface * (solidFillWeight * clamp(uUnderlayStrength + 0.25, 0.25, 1.0) * clamp(uLumScale, 0.35, 1.25)) +
+    metallicHighlight +
+    specLight * (0.28 * clamp(uLumScale, 0.35, 1.25));
+
   if (effZoneId > 2.5 && effZoneId < 3.5) {
-    float metalSpec = pow(max(dot(N, Hdir), 1e-4), 28.0) * 0.85 + fresnel * 0.52;
-    vec3 deepGold = vec3(0.42, 0.25, 0.04);
-    vec3 midGold = vec3(0.82, 0.58, 0.14);
-    vec3 brightGold = vec3(1.0, 0.86, 0.38);
-    float goldShade = clamp(ndotl * 0.72 + hemiMix * 0.34 + metalSpec * 0.62 + effEmissive * 0.55, 0.0, 1.25);
+    // Aged Gold: burnished metallic lacquer with crisp specular crest
+    float metalSpec = pow(max(dot(N, Hdir), 1e-4), 32.0) * 0.92 + fresnel * 0.58;
+    vec3 deepGold = vec3(0.46, 0.28, 0.05);
+    vec3 midGold = vec3(0.86, 0.62, 0.16);
+    vec3 brightGold = vec3(1.0, 0.90, 0.44);
+    float goldShade = clamp(ndotl * 0.74 + hemiMix * 0.36 + metalSpec * 0.65 + effEmissive * 0.55, 0.0, 1.28);
     vec3 metalBase = mix(deepGold, midGold, clamp(goldShade, 0.0, 1.0));
-    metalBase = mix(metalBase, brightGold, smoothstep(0.58, 1.12, goldShade));
-    metalBase += effRimColor * fresnel * 0.34;
-    materialUnderlay = min(metalBase, vec3(0.98));
+    metalBase = mix(metalBase, brightGold, smoothstep(0.56, 1.10, goldShade));
+    metalBase += effRimColor * fresnel * 0.38;
+    materialUnderlay = min(metalBase, vec3(1.02));
   } else {
-    float underlayCap = effZoneId > 0.5 ? 0.16 : 0.11;
+    float underlayCap = effZoneId > 0.5 ? 0.76 : 0.52;
     materialUnderlay = min(materialUnderlay, vec3(underlayCap));
   }
 
@@ -445,12 +474,14 @@ void main() {
     1.0
   );
 
-  // Map luminance within material's configured glyph band [uMinGlyph, uMaxGlyph]
+  // Grainrad-style Ordered Bayer 4x4 dithering across glyph ramp [uMinGlyph, uMaxGlyph]
   float maxAllowedIdx = max(uGlyphCount - 1.0, 0.0);
   float minIdx = clamp(floor(uMinGlyph), 0.0, maxAllowedIdx);
   float maxIdx = clamp(floor(uMaxGlyph), minIdx, maxAllowedIdx);
   float bandSpan = max(maxIdx - minIdx + 1.0, 1.0);
-  float glyphIndex = minIdx + floor(clamp(calibratedLuma, 0.0, 0.9999) * bandSpan);
+  float bayerOffset = (bayer4x4(cellId) - 0.5) * (0.85 / bandSpan) * (0.45 + 0.55 * clarity);
+  float ditheredLuma = clamp(calibratedLuma + bayerOffset, 0.0, 0.9999);
+  float glyphIndex = minIdx + floor(ditheredLuma * bandSpan);
 
   // Safe inner UV inset prevents mipmap bleeding across neighboring glyphs + Grainrad cell separation
   vec2 safeLocalUv = mix(vec2(0.05), vec2(0.95), localUv);
@@ -501,11 +532,13 @@ void main() {
     vec3 shadowGlyphInk = vec3(0.28, 0.16, 0.02);
     composed = mix(materialUnderlay, shadowGlyphInk, glyphMask * shadowMask * 0.52);
   } else {
-    float inkPresence = smoothstep(0.015, 0.08, calibratedLuma + warmBoost * 0.35 + effEmissive * 0.25) * (0.42 + 0.58 * clarity);
-    composed = mix(materialUnderlay, inkColor, glyphMask * inkPresence);
+    float inkPresence = smoothstep(0.01, 0.075, calibratedLuma + warmBoost * 0.35 + effEmissive * 0.25) * (0.55 + 0.45 * clarity);
+    // Subtle dark recess around glyph strokes gives engraved/printed tactile depth on solid armor
+    vec3 recessedBase = materialUnderlay * mix(1.0, 0.78, (1.0 - glyphMask) * clarity * 0.45);
+    float glyphBlend = clamp(glyphMask * inkPresence * (effZoneId > 0.5 ? 0.88 : 0.78), 0.0, 0.92);
+    composed = mix(recessedBase, inkColor, glyphBlend);
     if (puddleMask > 0.01) {
-      // Glossy wet-puddle sheen lifts dark flagstones subtly without obscuring ASCII glyph silhouette
-      composed += puddleReflectSum * (0.34 + 0.44 * glyphMask);
+      composed += puddleReflectSum * (0.38 + 0.42 * glyphMask);
     }
   }
 

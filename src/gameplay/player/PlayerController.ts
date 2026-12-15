@@ -340,12 +340,7 @@ export class PlayerController {
 
     stepSpellCooldowns(this.spellCooldowns, dt);
 
-    const mouse = this.input.consumeMouseDelta();
-    const keyTurn = this.input.getCameraTurnAxis();
-    const turnDx = mouse.dx + keyTurn * 240 * dt;
-    if (turnDx !== 0 || mouse.dy !== 0) {
-      this.thirdPersonCamera.applyLookDelta(turnDx, mouse.dy);
-    }
+    this.input.consumeMouseDelta();
 
     const wheel = this.input.consumeWheelDelta();
     const keyZoom = this.input.getCameraZoomAxis();

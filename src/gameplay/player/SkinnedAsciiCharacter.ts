@@ -97,7 +97,7 @@ export class SkinnedAsciiCharacter {
     this.lightRegistry = options.lightRegistry;
     this.atlas = options.atlas;
     this.targetHeight = options.targetHeight ?? 1.85;
-    this.crossfadeDuration = options.crossfadeDuration ?? 0.15;
+    this.crossfadeDuration = options.crossfadeDuration ?? 0.18;
     this.group.visible = false;
   }
 
@@ -231,7 +231,11 @@ export class SkinnedAsciiCharacter {
           normalMap: normalTex,
           roughnessMap: roughTex,
           baseColor: baseHex,
-          tileScale: [16, 16],
+          tileScale: [28, 28],
+          underlayStrength: 0.74,
+          contrast: 1.46,
+          gamma: 0.84,
+          normalScale: 1.25,
           side: src?.side ?? THREE.FrontSide,
         });
         this.ownedMaterials.push(asciiMat);

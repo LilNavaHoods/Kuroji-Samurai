@@ -112,8 +112,12 @@ test('InputManager tracks keyboard camera turn (Z/C, [/]), zoom (+/-), and spell
   assert.equal(input.getCameraZoomAxis(), 0);
 });
 
-test('InputManager allows disabling mouseLook while keeping keyboard controls active', () => {
+test('InputManager defaults mouseLook to false while keeping keyboard and zoom controls active', () => {
   const input = new InputManager();
+  assert.equal(input.isMouseLookEnabled(), false);
+
+  input.setMouseLookEnabled(true);
+  assert.equal(input.isMouseLookEnabled(), true);
   input.setMouseLookEnabled(false);
   assert.equal(input.isMouseLookEnabled(), false);
 

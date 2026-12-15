@@ -587,7 +587,7 @@ export class SurvivalHUD {
     controlsHint.className =
       'ml-12 bg-[#050C14]/88 border border-[#192B3D] px-2.5 py-1 text-[10px] tracking-wide text-[#7E98B0]';
     controlsHint.textContent =
-      'WASD Mover · CTRL/RMB Dash · LMB/J Corte · Q Chamas · E Pilares · R Selo · K Onda · F Interagir · Z/C Câmera';
+      'WASD Mover · CTRL/RMB Dash · LMB/J Corte · Q Chamas · E Pilares · R Selo · K Onda · F Interagir · Scroll Zoom';
 
     const rightSlot = document.createElement('div');
     rightSlot.className = 'pointer-events-auto flex items-center gap-2';

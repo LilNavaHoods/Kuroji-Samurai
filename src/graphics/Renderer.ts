@@ -41,9 +41,9 @@ export interface FinalGradeConfig {
 }
 
 export const DEFAULT_FINAL_GRADE_CONFIG: FinalGradeConfig = {
-  vignetteIntensity: 0.24,
-  grainIntensity: 0.0,
-  exposure: 1.0,
+  vignetteIntensity: 0.16,
+  grainIntensity: 0.018,
+  exposure: 1.08,
 };
 
 export interface RenderStats {
@@ -75,7 +75,9 @@ const FinalAsciiOutputShader = {
     uMatrixBgSrgb: { value: new THREE.Vector3(0.0, 0.0157, 0.0078) }, // #000402
     uMatrixMix: { value: 0.0 },
     uVignetteIntensity: { value: DEFAULT_FINAL_GRADE_CONFIG.vignetteIntensity },
+    uGrainIntensity: { value: DEFAULT_FINAL_GRADE_CONFIG.grainIntensity },
     uExposure: { value: DEFAULT_FINAL_GRADE_CONFIG.exposure },
+    uTime: { value: 0.0 },
     uChromaticAberration: { value: 0.0 },
   },
   vertexShader: /* glsl */ `
@@ -93,7 +95,9 @@ const FinalAsciiOutputShader = {
     uniform vec3 uMatrixBgSrgb;
     uniform float uMatrixMix;
     uniform float uVignetteIntensity;
+    uniform float uGrainIntensity;
     uniform float uExposure;
+    uniform float uTime;
     uniform float uChromaticAberration;
 
     varying vec2 vUv;
@@ -130,6 +134,10 @@ const FinalAsciiOutputShader = {
       float dist = length(centered * vec2(1.08, 1.0));
       float vig = smoothstep(0.48, 0.99, dist) * uVignetteIntensity;
       srgb = mix(srgb, voidBg, clamp(vig, 0.0, 0.72));
+
+      // Subtle monochrome Grainrad film grain over illuminated areas post-tonemap
+      srgb += (fract(sin(dot(gl_FragCoord.xy + uTime * 37.0, vec2(12.9898, 78.233))) * 43758.5453) - 0.5) * uGrainIntensity * smoothstep(0.04, 0.25, dot(srgb, vec3(0.299, 0.587, 0.114)));
+      srgb = clamp(srgb, 0.0, 1.0);
 
       gl_FragColor = vec4(srgb, 1.0);
     }
@@ -248,7 +256,7 @@ export class Renderer {
 
     this.webgl.outputColorSpace = THREE.SRGBColorSpace;
     this.webgl.toneMapping = THREE.ACESFilmicToneMapping;
-    this.webgl.toneMappingExposure = 1.12;
+    this.webgl.toneMappingExposure = 1.18;
     this.webgl.setClearColor(backgroundHex, 1);
 
     const pixelRatio = this.isSoftwareGl
@@ -315,11 +323,12 @@ export class Renderer {
       Math.max(1, Math.floor(this.width * 0.5)),
       Math.max(1, Math.floor(this.height * 0.5))
     );
+    const selectiveThreshold = Math.max(0.88, this.bloomConfig.threshold);
     this.asciiBloomPass = new UnrealBloomPass(
       bloomRes,
       this.bloomConfig.strength,
       this.bloomConfig.radius,
-      this.bloomConfig.threshold
+      selectiveThreshold
     );
 
     this.asciiFinalPass = new ShaderPass(FinalAsciiOutputShader);
@@ -347,7 +356,7 @@ export class Renderer {
       bloomRes.clone(),
       this.bloomConfig.strength,
       this.bloomConfig.radius,
-      this.bloomConfig.threshold
+      selectiveThreshold
     );
     this.legacyFinalPass = new ShaderPass(FinalAsciiOutputShader);
 
@@ -458,11 +467,13 @@ export class Renderer {
 
   public updateBloomConfig(partial: Partial<BloomConfig>): void {
     this.bloomConfig = { ...this.bloomConfig, ...partial };
-    this.asciiBloomPass.threshold = this.bloomConfig.threshold;
+    const safeThreshold = Math.max(0.88, this.bloomConfig.threshold);
+    this.bloomConfig.threshold = safeThreshold;
+    this.asciiBloomPass.threshold = safeThreshold;
     this.asciiBloomPass.strength = this.bloomConfig.strength;
     this.asciiBloomPass.radius = this.bloomConfig.radius;
 
-    this.legacyBloomPass.threshold = this.bloomConfig.threshold;
+    this.legacyBloomPass.threshold = safeThreshold;
     this.legacyBloomPass.strength = this.bloomConfig.strength;
     this.legacyBloomPass.radius = this.bloomConfig.radius;
   }
@@ -475,8 +486,10 @@ export class Renderer {
     this.gradeConfig = { ...this.gradeConfig, ...partial };
     this.asciiFinalPass.uniforms.uVignetteIntensity.value = this.gradeConfig.vignetteIntensity;
     this.asciiFinalPass.uniforms.uExposure.value = this.gradeConfig.exposure;
+    this.asciiFinalPass.uniforms.uGrainIntensity.value = this.gradeConfig.grainIntensity;
     this.legacyFinalPass.uniforms.uVignetteIntensity.value = this.gradeConfig.vignetteIntensity;
     this.legacyFinalPass.uniforms.uExposure.value = this.gradeConfig.exposure;
+    this.legacyFinalPass.uniforms.uGrainIntensity.value = this.gradeConfig.grainIntensity;
     if (typeof partial.grainIntensity === 'number') {
       this.asciiPostProcess.updateCalibration({ grainIntensity: partial.grainIntensity });
     }
@@ -583,6 +596,8 @@ export class Renderer {
     if (this.contextLost || this.disposed) return;
 
     this.updateEffectTransitions(elapsedTime);
+    this.asciiFinalPass.uniforms.uTime.value = elapsedTime;
+    this.legacyFinalPass.uniforms.uTime.value = elapsedTime;
 
     if (this.renderMode === 'PURE_ASCII' || this.renderMode === 'MATRIX') {
       this.asciiScenePass.scene = scene;

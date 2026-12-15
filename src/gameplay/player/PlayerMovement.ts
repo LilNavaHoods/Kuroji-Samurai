@@ -349,17 +349,22 @@ export class PlayerMovement {
         rate = hasMoveInput ? airAccel : airDecel;
       }
 
-      const maxDelta = rate * safeDt;
-      const dvx = targetVx - this.velocity.x;
-      const dvz = targetVz - this.velocity.z;
-      const dvLen = Math.hypot(dvx, dvz);
-      if (dvLen <= maxDelta || dvLen < 0.0001) {
-        this.velocity.x = targetVx;
-        this.velocity.z = targetVz;
+      if (!hasMoveInput) {
+        const stopAlpha = 1 - Math.exp(-rate * 0.45 * safeDt);
+        this.velocity.x += (targetVx - this.velocity.x) * stopAlpha;
+        this.velocity.z += (targetVz - this.velocity.z) * stopAlpha;
+        if (Math.hypot(this.velocity.x, this.velocity.z) < 0.03) {
+          this.velocity.x = 0;
+          this.velocity.z = 0;
+        }
       } else {
-        const scale = maxDelta / dvLen;
-        this.velocity.x += dvx * scale;
-        this.velocity.z += dvz * scale;
+        const accelAlpha = 1 - Math.exp(-rate * 0.38 * safeDt);
+        this.velocity.x += (targetVx - this.velocity.x) * accelAlpha;
+        this.velocity.z += (targetVz - this.velocity.z) * accelAlpha;
+        if (Math.hypot(targetVx - this.velocity.x, targetVz - this.velocity.z) < 0.005) {
+          this.velocity.x = targetVx;
+          this.velocity.z = targetVz;
+        }
       }
     }
 
@@ -510,7 +515,7 @@ export class PlayerMovement {
     }
 
     const yawDelta = normalizeAngle(this.yaw - prevYaw);
-    const turnRate = safeDt > 0.0001 ? yawDelta / safeDt : 0;
+    const turnRate = clamp(safeDt > 0.0001 ? yawDelta / safeDt : 0, -12, 12);
     const speedRatio = clamp(horizontalSpeed / Math.max(1, cfg.runSpeed), 0, 1.25);
     const targetBank =
       this.grounded && !isDashing

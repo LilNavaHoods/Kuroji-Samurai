@@ -216,20 +216,20 @@ export class GlyphAtlasGenerator {
   }
 
   /**
-   * Builds a dedicated 1-row mipmapped strip atlas (64×80 px/glyph) for 3D Surface-Space ASCII
+   * Builds a dedicated 1-row mipmapped strip atlas (96×112 px/glyph) for 3D Surface-Space ASCII
    * materials with zero vertical mip-bleed and ClampToEdge wrapping.
    */
   public static createSurfaceStripAtlas(
     ramp: string,
-    maxAnisotropy = 8,
-    fontWeight = 680,
-    strokeReinforcement = 0.14,
+    maxAnisotropy = 16,
+    fontWeight = 700,
+    strokeReinforcement = 0.18,
     linearScreenFilter = true
   ): GlyphAtlasGenerator {
     return new GlyphAtlasGenerator({
       ramp,
-      glyphWidth: 64,
-      glyphHeight: 80,
+      glyphWidth: 96,
+      glyphHeight: 112,
       fontWeight,
       strokeReinforcement,
       maxAnisotropy,
@@ -277,30 +277,50 @@ export class GlyphAtlasGenerator {
     };
   }
 
-  public static createSamuraiArmorAtlasBundle(maxAnisotropy = 8): SamuraiArmorAtlasBundle {
+  private static resolveSamuraiArmorAnisotropy(requestedMaxAnisotropy: number): number {
+    const fallback = Math.max(1, Math.min(16, requestedMaxAnisotropy));
+    if (typeof document === 'undefined') return fallback;
+    try {
+      const probeCanvas = document.createElement('canvas');
+      const gl = probeCanvas.getContext('webgl2') ?? probeCanvas.getContext('webgl');
+      if (!gl) return fallback;
+      const ext =
+        gl.getExtension('EXT_texture_filter_anisotropic') ??
+        gl.getExtension('WEBKIT_EXT_TEXTURE_FILTER_ANISOTROPIC') ??
+        gl.getExtension('MOZ_EXT_TEXTURE_FILTER_ANISOTROPIC');
+      const gpuMax = ext ? Number(gl.getParameter(ext.MAX_TEXTURE_MAX_ANISOTROPY_EXT) || 1) : 1;
+      gl.getExtension('WEBGL_lose_context')?.loseContext();
+      return Math.max(1, Math.min(16, Math.max(fallback, gpuMax)));
+    } catch {
+      return fallback;
+    }
+  }
+
+  public static createSamuraiArmorAtlasBundle(maxAnisotropy = 16): SamuraiArmorAtlasBundle {
+    const effectiveAnisotropy = GlyphAtlasGenerator.resolveSamuraiArmorAnisotropy(maxAnisotropy);
     const crimsonAtlas = GlyphAtlasGenerator.createSurfaceStripAtlas(
       SURFACE_CRIMSON_RAMP,
-      maxAnisotropy,
-      680,
-      0.16
+      effectiveAnisotropy,
+      700,
+      0.18
     );
     const indigoAtlas = GlyphAtlasGenerator.createSurfaceStripAtlas(
       SURFACE_INDIGO_RAMP,
-      maxAnisotropy,
-      660,
-      0.16
+      effectiveAnisotropy,
+      700,
+      0.18
     );
     const goldAtlas = GlyphAtlasGenerator.createSurfaceStripAtlas(
       SURFACE_GOLD_RAMP,
-      maxAnisotropy,
-      600,
-      0.12
+      effectiveAnisotropy,
+      700,
+      0.18
     );
     const footprintAtlas = GlyphAtlasGenerator.createSurfaceStripAtlas(
       SURFACE_FOOTPRINT_RAMP,
-      maxAnisotropy,
-      660,
-      0.16
+      effectiveAnisotropy,
+      700,
+      0.18
     );
 
     return {

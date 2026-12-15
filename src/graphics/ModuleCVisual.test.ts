@@ -70,9 +70,10 @@ test('wrapToroidalCoord maps every slot bijectively inside centered window acros
   }
 });
 
-test('GAME_CONFIG.camera uses closer cinematic framing with smooth zoom range', () => {
-  assert.ok(GAME_CONFIG.camera.distance >= 5.5 && GAME_CONFIG.camera.distance <= 6.5);
-  assert.ok(GAME_CONFIG.camera.minDistance <= 3.5);
-  assert.ok(GAME_CONFIG.camera.maxDistance >= 14.0);
-  assert.ok((GAME_CONFIG.camera.baseFov ?? 48) <= 46);
+test('GAME_CONFIG.camera uses locked isometric framing with bounded zoom range', () => {
+  assert.equal(GAME_CONFIG.camera.isometricLocked, true);
+  assert.ok(GAME_CONFIG.camera.distance >= 12.5 && GAME_CONFIG.camera.distance <= 17.5);
+  assert.ok(GAME_CONFIG.camera.minDistance >= 8.0 && GAME_CONFIG.camera.minDistance <= 11.0);
+  assert.ok(GAME_CONFIG.camera.maxDistance >= 20.0);
+  assert.ok((GAME_CONFIG.camera.baseFov ?? 48) <= 30);
 });

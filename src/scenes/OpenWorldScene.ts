@@ -168,22 +168,22 @@ export class OpenWorldScene implements IGameScene {
     this.interactionSfx = options.interactionSfx;
 
     this.scene = new THREE.Scene();
-    this.scene.background = new THREE.Color(0x030508);
-    this.fog = new THREE.FogExp2(0x030508, 0.0112);
+    this.scene.background = new THREE.Color(0x050b12);
+    this.fog = new THREE.FogExp2(0x050b12, 0.0095);
     this.scene.fog = this.fog;
 
     // 1. Deterministic Heightfield
     this.heightfield = new TerrainHeightfield(this.worldSeed);
 
     // 2. Nocturnal Moonlight & Light Registry
-    const hemiLight = new THREE.HemisphereLight(0x6492ba, 0x162430, 0.96);
+    const hemiLight = new THREE.HemisphereLight(0x74a4cc, 0x1f3040, 1.08);
     this.scene.add(hemiLight);
 
-    this.moonLight = new THREE.DirectionalLight(0xb8d8f8, 1.88);
+    this.moonLight = new THREE.DirectionalLight(0xc8e4ff, 2.05);
     this.moonLight.position.set(-22, 34, -18);
     if (!options.isSoftwareGl) {
       this.moonLight.castShadow = true;
-      this.moonLight.shadow.mapSize.set(1024, 1024);
+      this.moonLight.shadow.mapSize.set(2048, 2048);
       this.moonLight.shadow.camera.near = 2;
       this.moonLight.shadow.camera.far = 96;
       const d = 32;
@@ -206,9 +206,9 @@ export class OpenWorldScene implements IGameScene {
     this.pbrTextures = new ProceduralTextureLibrary({ maxAnisotropy: maxAniso, size: 512 });
 
     this.lightRegistry = new SceneLightRegistry();
-    this.lightRegistry.setDirectionalLight(new THREE.Vector3(-22, 34, -18), 0xb8d8f8, 1.88);
-    this.lightRegistry.setHemisphereLight(0x6492ba, 0x162430, 0.96);
-    this.lightRegistry.setFog(0x030508, this.fog.density);
+    this.lightRegistry.setDirectionalLight(new THREE.Vector3(-22, 34, -18), 0xc8e4ff, 2.05);
+    this.lightRegistry.setHemisphereLight(0x74a4cc, 0x1f3040, 1.08);
+    this.lightRegistry.setFog(0x050b12, this.fog.density);
 
     // Dynamic warm lantern pool synced to both Three.js lights and SceneLightRegistry
     for (let i = 0; i < MAX_DYNAMIC_LANTERN_LIGHTS; i++) {
@@ -462,7 +462,7 @@ export class OpenWorldScene implements IGameScene {
       (x, z) => this.heightfield.getHeight(x, z),
       [],
       options.isSoftwareGl,
-      { distance: 6.2, minDistance: 3.4, maxDistance: 14.5 },
+      {},
       {
         obstaclesProvider: (x, z) =>
           this.chunkManager.collectNearbyObstacles(x, z, this.cameraObstaclesScratch),
@@ -954,7 +954,7 @@ export class OpenWorldScene implements IGameScene {
   public setFogDensity(density: number): void {
     const clamped = Math.max(0.004, Math.min(0.05, density));
     this.fog.density = clamped;
-    this.lightRegistry.setFog(0x030508, clamped);
+    this.lightRegistry.setFog(0x050b12, clamped);
   }
 
   public castSpell(key: SpellKey): boolean {

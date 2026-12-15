@@ -106,12 +106,15 @@ export class ThirdPersonCamera {
     this.obstacles = obstacles;
     this.obstaclesProvider = options.obstaclesProvider;
     this.isSoftwareGl = isSoftwareGl;
+    const isIsoLocked = this.config.isometricLocked !== false;
+    this.yaw = isIsoLocked ? (this.config.fixedYaw ?? Math.PI * 0.25) : 0;
+    this.pitch = isIsoLocked ? (this.config.fixedPitch ?? Math.atan(Math.SQRT1_2)) : 0.32;
     this.distance = this.config.distance;
     this.targetDistance = this.config.distance;
     this.currentSafeDistance = this.distance;
-    this.currentFov = this.config.baseFov ?? 44;
+    this.currentFov = this.config.baseFov ?? 26;
     this.lastAppliedFov = this.currentFov;
-    this.camera = new THREE.PerspectiveCamera(this.currentFov, Math.max(0.1, aspect), 0.2, 160);
+    this.camera = new THREE.PerspectiveCamera(this.currentFov, Math.max(0.1, aspect), 0.2, 180);
   }
 
   public setObstaclesProvider(
@@ -141,11 +144,13 @@ export class ThirdPersonCamera {
   }
 
   public setOrientation(yaw: number, pitch: number): void {
+    if (this.config.isometricLocked !== false) return;
     this.yaw = yaw;
     this.pitch = Math.max(this.config.minPitch, Math.min(this.config.maxPitch, pitch));
   }
 
   public applyLookDelta(dx: number, dy: number): void {
+    if (this.config.isometricLocked !== false) return;
     if (dx === 0 && dy === 0) return;
     this.yaw -= dx * this.config.mouseSensitivity;
     this.pitch = Math.max(
@@ -189,6 +194,13 @@ export class ThirdPersonCamera {
   }
 
   public resetBehindYaw(characterFacingYaw: number): void {
+    if (this.config.isometricLocked !== false) {
+      this.yaw = this.config.fixedYaw ?? Math.PI * 0.25;
+      this.pitch = this.config.fixedPitch ?? Math.atan(Math.SQRT1_2);
+      this.targetDistance = this.config.distance;
+      this.distance = this.config.distance;
+      return;
+    }
     this.yaw = characterFacingYaw + Math.PI;
     this.pitch = 0.32;
     this.targetDistance = this.config.distance;
@@ -288,7 +300,7 @@ export class ThirdPersonCamera {
         targetAheadZ = (context.velocity.z / speed) * factor;
       }
     }
-    const aheadAlpha = 1 - Math.exp(-5.2 * safeDt);
+    const aheadAlpha = 1 - Math.exp(-4.8 * safeDt);
     this.lookAheadX += (targetAheadX - this.lookAheadX) * aheadAlpha;
     this.lookAheadZ += (targetAheadZ - this.lookAheadZ) * aheadAlpha;
 
@@ -322,20 +334,23 @@ export class ThirdPersonCamera {
       this.currentSpellZoom = 1.0;
     }
 
+    const isIsoLocked = cfg.isometricLocked !== false;
     const desiredCombatDist = Math.min(
       this.config.maxDistance * 1.15,
       this.distance * this.currentSpellZoom
     );
     const pivotY = anchorPos.y + cfg.heightOffset;
-    const targetSafeDist = this.computeSafeDistance(
-      anchorPos.x,
-      pivotY,
-      anchorPos.z,
-      dirX,
-      dirY,
-      dirZ,
-      desiredCombatDist
-    );
+    const targetSafeDist = isIsoLocked
+      ? desiredCombatDist
+      : this.computeSafeDistance(
+          anchorPos.x,
+          pivotY,
+          anchorPos.z,
+          dirX,
+          dirY,
+          dirZ,
+          desiredCombatDist
+        );
 
     // Pull in rapidly when hitting terrain/walls, ease back out smoothly when clear
     const distRate = targetSafeDist < this.currentSafeDistance ? 22.0 : 7.5;
@@ -343,10 +358,11 @@ export class ThirdPersonCamera {
       (targetSafeDist - this.currentSafeDistance) * (1 - Math.exp(-distRate * safeDt));
 
     _rayDir.set(dirX, dirY, dirZ).multiplyScalar(this.currentSafeDistance);
+    const posAheadWeight = isIsoLocked ? 1.0 : 0.45;
     _desiredPos.set(
-      anchorPos.x + this.lookAheadX * 0.45 + _rayDir.x,
+      anchorPos.x + this.lookAheadX * posAheadWeight + _rayDir.x,
       pivotY + _rayDir.y,
-      anchorPos.z + this.lookAheadZ * 0.45 + _rayDir.z
+      anchorPos.z + this.lookAheadZ * posAheadWeight + _rayDir.z
     );
 
     // Final terrain ground clearance guard at the camera's exact XZ coordinate

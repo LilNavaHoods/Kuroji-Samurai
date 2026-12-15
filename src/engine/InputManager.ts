@@ -168,7 +168,7 @@ export class InputManager {
   private pointerInsideCanvas = false;
   private pointerOverUi = false;
   private enabled = true;
-  private mouseLookEnabled = true;
+  private mouseLookEnabled = false;
 
   private boundWindow: Window | null = null;
   private boundCanvas: HTMLElement | null = null;
@@ -192,7 +192,6 @@ export class InputManager {
       this.draggingCamera = false;
       this.accumMouseX = 0;
       this.accumMouseY = 0;
-      this.accumWheelY = 0;
     }
   }
 
@@ -467,7 +466,7 @@ export class InputManager {
     this.pointerInsideCanvas = true;
     this.pointerOverUi = false;
 
-    if (this.pointerLocked) {
+    if (this.pointerLocked || !this.mouseLookEnabled) {
       if (event.button === 0) {
         this.justPressedActions.add('attack');
       } else if (event.button === 2) {
@@ -533,12 +532,12 @@ export class InputManager {
   };
 
   private readonly onCanvasContextMenu = (event: MouseEvent): void => {
-    if (!this.enabled || !this.mouseLookEnabled) return;
+    if (!this.enabled) return;
     event.preventDefault();
   };
 
   private readonly onCanvasWheel = (event: WheelEvent): void => {
-    if (!this.enabled || !this.mouseLookEnabled) return;
+    if (!this.enabled) return;
     event.preventDefault();
     this.accumWheelY += event.deltaY;
   };

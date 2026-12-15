@@ -40,6 +40,9 @@ export interface ThirdPersonCameraConfig {
   dashFovBoost?: number;
   lookAheadDistance?: number;
   terrainRaySamples?: number;
+  isometricLocked?: boolean;
+  fixedYaw?: number;
+  fixedPitch?: number;
 }
 
 export interface SurvivalVitalsConfig {
@@ -75,16 +78,16 @@ export interface SurvivalForestConfig {
 export const GAME_CONFIG = {
   defaultScene: 'test' as SceneId,
   player: {
-    walkSpeed: 4.8,
-    runSpeed: 8.2,
-    acceleration: 24.0,
-    deceleration: 20.0,
+    walkSpeed: 5.2,
+    runSpeed: 8.8,
+    acceleration: 28.0,
+    deceleration: 24.0,
     airControl: 0.42,
     airAcceleration: 10.0,
     airDeceleration: 4.5,
     jumpVelocity: 7.5,
     gravity: 21.5,
-    turnSpeed: 12.0,
+    turnSpeed: 15.0,
     playerRadius: 0.48,
     worldHalfExtent: 28.0,
     coyoteTime: 0.12,
@@ -92,27 +95,30 @@ export const GAME_CONFIG = {
     dashSpeed: 16.5,
     dashDuration: 0.2,
     dashCooldown: 0.85,
-    maxBankAngle: 0.24,
+    maxBankAngle: 0.20,
     maxSlopeAlign: 0.28,
   } satisfies PlayerMovementConfig,
   camera: {
-    distance: 6.1,
-    minDistance: 3.2,
-    maxDistance: 14.5,
-    heightOffset: 1.85,
-    lookAtHeightOffset: 1.48,
-    minPitch: -0.22,
-    maxPitch: 0.92,
-    mouseSensitivity: 0.0028,
-    positionDamping: 11.5,
-    targetDamping: 14.5,
-    collisionPadding: 0.48,
-    groundClearance: 0.82,
-    baseFov: 44,
-    runFovBoost: 4.5,
-    dashFovBoost: 6.5,
-    lookAheadDistance: 0.95,
-    terrainRaySamples: 8,
+    distance: 14.5,
+    minDistance: 9.5,
+    maxDistance: 22.0,
+    heightOffset: 1.25,
+    lookAtHeightOffset: 1.15,
+    minPitch: 0.6154797,
+    maxPitch: 0.6154797,
+    mouseSensitivity: 0.0,
+    positionDamping: 9.5,
+    targetDamping: 12.0,
+    collisionPadding: 0.45,
+    groundClearance: 1.2,
+    baseFov: 26,
+    runFovBoost: 1.8,
+    dashFovBoost: 3.0,
+    lookAheadDistance: 2.1,
+    terrainRaySamples: 6,
+    isometricLocked: true,
+    fixedYaw: Math.PI * 0.25,
+    fixedPitch: Math.atan(Math.SQRT1_2),
   } satisfies ThirdPersonCameraConfig,
   survival: {
     initialHealth: 100,

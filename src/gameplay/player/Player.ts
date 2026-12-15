@@ -23,11 +23,11 @@ import {
 
 export type { PlayerModelMode, SkinnedGlbStatus };
 
-const DASH_AFTERIMAGE_POOL_SIZE = 3;
+const DASH_AFTERIMAGE_POOL_SIZE = 5;
 const RUN_AFTERIMAGE_LIFETIME = 0.24;
 const DASH_AFTERIMAGE_LIFETIME = 0.35;
 const RUN_AFTERIMAGE_INTERVAL = 0.085;
-const DASH_AFTERIMAGE_INTERVAL = 0.048;
+const DASH_AFTERIMAGE_INTERVAL = 0.036;
 
 const AMBIENT_EMBER_COUNT = 16;
 const BLADE_FLAME_COUNT = 34;
@@ -52,7 +52,7 @@ const CONTACT_SHADOW_FRAG = /* glsl */ `
     vec2 p = (vUv - 0.5) * 2.0;
     float r = length(p);
     if (r > 1.0) discard;
-    float core = exp(-r * r * 3.9);
+    float core = exp(-r * r * 3.1);
     float subtleRing = exp(-pow((r - 0.72) / 0.10, 2.0)) * 0.12;
     vec3 col = mix(vec3(0.01, 0.014, 0.024), vec3(0.18, 0.32, 0.44), subtleRing);
     float alpha = clamp((core * 0.80 + subtleRing) * uOpacity, 0.0, 0.86);
@@ -129,7 +129,9 @@ const FOOTPRINT_AURA_FRAG = /* glsl */ `
 
     vec3 baseCol = isOuter ? idleOuterCol : idleInnerCol;
     vec3 finalCol = mix(baseCol, combatCol, uCombatIntensity * 0.78);
-    float finalAlpha = glyphMask * ringMask * pulse * uOpacity * (isOuter ? 0.56 : 0.48);
+    float activity = max(uCombatIntensity, uMoveFactor);
+    float idleDamp = mix(0.58, 1.0, smoothstep(0.08, 0.22, activity));
+    float finalAlpha = glyphMask * ringMask * pulse * uOpacity * (isOuter ? 0.56 : 0.48) * idleDamp;
     gl_FragColor = vec4(finalCol, clamp(finalAlpha, 0.0, 0.78));
   }
 `;

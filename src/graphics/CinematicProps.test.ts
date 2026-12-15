@@ -37,10 +37,19 @@ test('computeSpellZoomMultiplier reaches +12% peak during spell hold and returns
   assert.ok(tail > 1.0 && tail < 1.12, `expected smooth return zoom, got ${tail}`);
 });
 
-test('ThirdPersonCamera calibrates oblique quarter-view pitch and zooms out +12% during spell cast', () => {
-  const cam = new ThirdPersonCamera(16 / 9, () => 0, [], false, { distance: 6.2 });
-  cam.resetBehindYaw(0);
-  assert.ok(cam.getPitch() >= 0.30 && cam.getPitch() <= 0.36, `expected quarter-view pitch ~0.32, got ${cam.getPitch()}`);
+test('ThirdPersonCamera enforces locked isometric framing and zooms out +12% during spell cast', () => {
+  const cam = new ThirdPersonCamera(16 / 9, () => 0, [], false, { distance: 14.5 });
+  const expectedIsoPitch = Math.atan(Math.SQRT1_2);
+  const expectedIsoYaw = Math.PI * 0.25;
+  assert.ok(Math.abs(cam.getPitch() - expectedIsoPitch) < 1e-5, `expected isometric pitch ~0.6155, got ${cam.getPitch()}`);
+  assert.ok(Math.abs(cam.getYaw() - expectedIsoYaw) < 1e-5, `expected isometric yaw PI/4, got ${cam.getYaw()}`);
+
+  // Rotation attempts must not unlock the isometric angle
+  cam.applyLookDelta(180, 90);
+  cam.setOrientation(1.2, 0.15);
+  cam.resetBehindYaw(1.4);
+  assert.ok(Math.abs(cam.getPitch() - expectedIsoPitch) < 1e-5);
+  assert.ok(Math.abs(cam.getYaw() - expectedIsoYaw) < 1e-5);
 
   const anchor = { x: 0, y: 0, z: 0 };
   for (let i = 0; i < 30; i++) cam.update(0.016, anchor);
@@ -66,6 +75,14 @@ test('ThirdPersonCamera calibrates oblique quarter-view pitch and zooms out +12%
     Math.abs(cam.getActiveDistance() - baseDist) < 0.08,
     `expected camera distance to settle back to ${baseDist.toFixed(2)}, got ${cam.getActiveDistance().toFixed(2)}`
   );
+
+  // Explicit unlocked mode still honors resetBehindYaw when requested
+  const freeCam = new ThirdPersonCamera(16 / 9, () => 0, [], false, {
+    isometricLocked: false,
+    distance: 6.2,
+  });
+  freeCam.resetBehindYaw(0);
+  assert.ok(freeCam.getPitch() >= 0.30 && freeCam.getPitch() <= 0.36);
 });
 
 test('wetFlagstone preset resolves with high wet specularity and dark slate base', () => {

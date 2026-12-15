@@ -165,6 +165,30 @@ const ASCII_WORLD_FRAG = /* glsl */ `
     return fract(q.x * q.y);
   }
 
+  // Ordered 4x4 Bayer dithering matrix (Grainrad-style smooth tonal quantization without banding)
+  float bayer4x4(vec2 cell) {
+    vec2 c = mod(floor(cell), 4.0);
+    int x = int(c.x);
+    int y = int(c.y);
+    int idx = y * 4 + x;
+    if (idx == 0)  return  0.0 / 16.0;
+    if (idx == 1)  return  8.0 / 16.0;
+    if (idx == 2)  return  2.0 / 16.0;
+    if (idx == 3)  return 10.0 / 16.0;
+    if (idx == 4)  return 12.0 / 16.0;
+    if (idx == 5)  return  4.0 / 16.0;
+    if (idx == 6)  return 14.0 / 16.0;
+    if (idx == 7)  return  6.0 / 16.0;
+    if (idx == 8)  return  3.0 / 16.0;
+    if (idx == 9)  return 11.0 / 16.0;
+    if (idx == 10) return  1.0 / 16.0;
+    if (idx == 11) return  9.0 / 16.0;
+    if (idx == 12) return 15.0 / 16.0;
+    if (idx == 13) return  7.0 / 16.0;
+    if (idx == 14) return 13.0 / 16.0;
+    return 5.0 / 16.0;
+  }
+
   vec2 projectStableAsciiCoords(vec3 worldPos, vec3 worldNormal, vec3 stablePos, vec3 stableNormal, vec2 uv) {
     float effFreq = (uDensity * uGlobalDensityMultiplier) / max(uCharScale, 0.05);
 
@@ -272,11 +296,11 @@ const ASCII_WORLD_FRAG = /* glsl */ `
 
     vec3 litSurface = tintedPrimary * effectiveLight + rimContrib + tintedPrimary * (uEmissiveLift * 0.55);
     vec3 materialUnderlay =
-      uSecondaryColor * (0.5 + 0.65 * (hemiContrib + dirContrib * 0.45 + pointContrib * 0.55)) +
-      litSurface * (0.28 * uUnderlayStrength) +
-      specLight * 0.4;
+      uSecondaryColor * (0.58 + 0.62 * (hemiContrib + dirContrib * 0.55 + pointContrib * 0.62)) +
+      litSurface * (0.48 * clamp(uUnderlayStrength + 0.18, 0.25, 1.0)) +
+      specLight * 0.52;
     if (uEmissiveLift <= 0.01) {
-      materialUnderlay = min(materialUnderlay, vec3(0.45));
+      materialUnderlay = min(materialUnderlay, vec3(0.62));
     }
 
     float rawLuma = dot(litSurface, vec3(0.2126, 0.7152, 0.0722));
@@ -294,7 +318,8 @@ const ASCII_WORLD_FRAG = /* glsl */ `
     float minIdx = clamp(floor(uMinGlyph), 0.0, maxAllowed);
     float maxIdx = clamp(floor(uMaxGlyph), minIdx, maxAllowed);
     float span = max(maxIdx - minIdx + 1.0, 1.0);
-    float glyphIdx = minIdx + floor(clamp(calibratedLuma, 0.0, 0.9999) * span);
+    float bayerBias = (bayer4x4(cellId) - 0.5) * (0.80 / span) * (0.45 + 0.55 * comfortFade);
+    float glyphIdx = minIdx + floor(clamp(calibratedLuma + bayerBias, 0.0, 0.9999) * span);
 
     // Inset UV inside glyph cell to eliminate mipmap bleeding between adjacent strip symbols
     vec2 safeUv = mix(vec2(0.055), vec2(0.945), localUv);
@@ -320,7 +345,8 @@ const ASCII_WORLD_FRAG = /* glsl */ `
 
     float inkVisibility =
       smoothstep(0.015, 0.09, calibratedLuma + uEmissiveLift * 0.25) * (0.4 + 0.6 * comfortFade);
-    vec3 composed = mix(materialUnderlay, inkColor, glyphMask * inkVisibility);
+    vec3 solidBase = materialUnderlay * mix(1.0, 0.82, (1.0 - glyphMask) * comfortFade * 0.40);
+    vec3 composed = mix(solidBase, inkColor, clamp(glyphMask * inkVisibility * 0.82, 0.0, 0.90));
 
     // 6. Native FogExp2 Distance Attenuation
     float fogFactor = 1.0 - exp(-uFogDensity * uFogDensity * vViewDist * vViewDist);

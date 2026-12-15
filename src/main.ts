@@ -438,7 +438,7 @@ export function mountAsciiEngine(container: HTMLElement): AsciiEngineHandle {
     combatOverlay.clear();
     combatOverlay.setArenaHudMode(sceneId === 'test');
     input.setEnabled(true);
-    input.setMouseLookEnabled(isExplorationScene);
+    input.setMouseLookEnabled(false);
     input.resetAll();
 
     if (isExplorationScene) {
