@@ -53,6 +53,7 @@ uniform float uSelfEmissive;
 uniform float uHitFlash;
 uniform vec3 uHitFlashColor;
 uniform float uDissolve;
+uniform float uAsciiConvert;
 
 uniform vec3 uDirLightDir;
 uniform vec3 uDirLightColor;
@@ -540,6 +541,24 @@ void main() {
     if (puddleMask > 0.01) {
       composed += puddleReflectSum * (0.38 + 0.42 * glyphMask);
     }
+  }
+
+  if (uAsciiConvert < 0.999) {
+    float convertT = clamp(uAsciiConvert, 0.0, 1.0);
+    float diagCoord = clamp(
+      0.5 + (vWorldPos.x * 0.045 - vWorldPos.z * 0.045 + vWorldPos.y * 0.065),
+      0.02,
+      0.98
+    );
+    float sweepFront = mix(-0.14, 1.14, convertT);
+    float ditherWave = (bayer4x4(cellId) - 0.5) * 0.05;
+    float asciiMask = 1.0 - smoothstep(sweepFront - 0.09, sweepFront + 0.09, diagCoord + ditherWave);
+    float activeWindow = smoothstep(0.0, 0.035, convertT) * (1.0 - smoothstep(0.965, 1.0, convertT));
+    float borderPulse = exp(-pow((diagCoord - sweepFront) / 0.042, 2.0)) * activeWindow;
+    float colorShift = clamp(0.5 + 0.5 * sin(diagCoord * 16.0 + cellHash * 6.2831853), 0.0, 1.0);
+    vec3 convertBorderColor = mix(vec3(1.18, 0.22, 0.34), vec3(0.26, 0.94, 1.16), colorShift);
+    vec3 solidShaded = min(litSurface + metallicHighlight * 0.85, vec3(1.15));
+    composed = mix(solidShaded, composed, asciiMask) + convertBorderColor * borderPulse * (0.62 + 0.58 * glyphMask);
   }
 
   if (dissolveEdgeGlow > 0.001) {

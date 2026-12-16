@@ -251,11 +251,11 @@ export class GlyphAtlasGenerator {
     );
   }
 
-  public static createSurfaceAtlasBundle(maxAnisotropy = 8): SurfaceAtlasBundle {
-    const heroAtlas = GlyphAtlasGenerator.createSurfaceStripAtlas(SURFACE_HERO_RAMP, maxAnisotropy, 680, 0.18);
-    const stoneAtlas = GlyphAtlasGenerator.createSurfaceStripAtlas(SURFACE_STONE_RAMP, maxAnisotropy, 600, 0.14);
-    const barkAtlas = GlyphAtlasGenerator.createSurfaceStripAtlas(SURFACE_BARK_RAMP, maxAnisotropy, 640, 0.18);
-    const waterAtlas = GlyphAtlasGenerator.createSurfaceStripAtlas(SURFACE_WATER_RAMP, maxAnisotropy, 660, 0.20, false);
+  public static createSurfaceAtlasBundle(maxAnisotropy = 16): SurfaceAtlasBundle {
+    const heroAtlas = GlyphAtlasGenerator.createSurfaceStripAtlas(SURFACE_HERO_RAMP, maxAnisotropy, 700, 0.18);
+    const stoneAtlas = GlyphAtlasGenerator.createSurfaceStripAtlas(SURFACE_STONE_RAMP, maxAnisotropy, 700, 0.18);
+    const barkAtlas = GlyphAtlasGenerator.createSurfaceStripAtlas(SURFACE_BARK_RAMP, maxAnisotropy, 700, 0.18);
+    const waterAtlas = GlyphAtlasGenerator.createSurfaceStripAtlas(SURFACE_WATER_RAMP, maxAnisotropy, 700, 0.20, false);
     const dashAtlas = GlyphAtlasGenerator.createSurfaceStripAtlas(SURFACE_DASH_RAMP, maxAnisotropy, 760, 0.34, false);
     const flameAtlas = GlyphAtlasGenerator.createSurfaceStripAtlas(SURFACE_FLAME_RAMP, maxAnisotropy, 700, 0.24);
 

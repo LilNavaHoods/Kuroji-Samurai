@@ -38,10 +38,10 @@ test('computeSpellZoomMultiplier reaches +12% peak during spell hold and returns
 });
 
 test('ThirdPersonCamera enforces locked isometric framing and zooms out +12% during spell cast', () => {
-  const cam = new ThirdPersonCamera(16 / 9, () => 0, [], false, { distance: 14.5 });
-  const expectedIsoPitch = Math.atan(Math.SQRT1_2);
+  const cam = new ThirdPersonCamera(16 / 9, () => 0, [], false, { distance: 15.0 });
+  const expectedIsoPitch = 0.68;
   const expectedIsoYaw = Math.PI * 0.25;
-  assert.ok(Math.abs(cam.getPitch() - expectedIsoPitch) < 1e-5, `expected isometric pitch ~0.6155, got ${cam.getPitch()}`);
+  assert.ok(Math.abs(cam.getPitch() - expectedIsoPitch) < 1e-5, `expected isometric pitch 0.68, got ${cam.getPitch()}`);
   assert.ok(Math.abs(cam.getYaw() - expectedIsoYaw) < 1e-5, `expected isometric yaw PI/4, got ${cam.getYaw()}`);
 
   // Rotation attempts must not unlock the isometric angle

@@ -39,6 +39,8 @@ export interface ArticulatedNpcRig {
   visualPivot: THREE.Group;
   torsoGroup: THREE.Group;
   headGroup: THREE.Group;
+  haloMesh?: THREE.Mesh;
+  haloBaseY?: number;
   leftShoulder: THREE.Group;
   rightShoulder: THREE.Group;
   propPivot: THREE.Group;
@@ -52,6 +54,7 @@ export interface SharedNpcRigResources {
   sashBeltGeo: THREE.BufferGeometry;
   hatWideGeo: THREE.BufferGeometry;
   hatGuardianGeo: THREE.BufferGeometry;
+  haloGeo: THREE.TorusGeometry;
   staffGeo: THREE.BufferGeometry;
   lanternGeo: THREE.OctahedronGeometry;
   darkLegMat: AsciiSurfaceMaterial;
@@ -60,6 +63,7 @@ export interface SharedNpcRigResources {
   materials: Record<NpcArchetype, AsciiSurfaceMaterial>;
   accentEmissiveMat: THREE.MeshBasicMaterial;
   guardianLanternMat: THREE.MeshBasicMaterial;
+  haloMat: THREE.MeshBasicMaterial;
 }
 
 export interface SpawnedNpc extends ArticulatedNpcRig {
@@ -300,6 +304,9 @@ export function createSharedNpcRigResources(
   const clothPbr = pbrTextures?.wovenHakamaCloth;
   const hatPbr = pbrTextures?.darkTimber;
 
+  const haloGeo = new THREE.TorusGeometry(0.30, 0.022, 10, 32);
+  haloGeo.rotateX(Math.PI * 0.5);
+
   return {
     darkLegsGeo,
     neckHeadGeo,
@@ -308,6 +315,7 @@ export function createSharedNpcRigResources(
     sashBeltGeo,
     hatWideGeo: createNpcArchedGatGeo(false),
     hatGuardianGeo: createNpcArchedGatGeo(true),
+    haloGeo,
     staffGeo: new THREE.CylinderGeometry(0.024, 0.028, 2.02, 7),
     lanternGeo: new THREE.OctahedronGeometry(0.135, 0),
     darkLegMat: new AsciiSurfaceMaterial({
@@ -341,8 +349,9 @@ export function createSharedNpcRigResources(
         lightRegistry,
         preset: 'npcSilver',
         pbrSet: clothPbr,
-        normalScale: 1.05,
-        tileScale: [14, 15],
+        normalScale: 1.08,
+        tileScale: [24, 26],
+        underlayStrength: 0.72,
         lumScale: 0.96,
         contrast: 1.54,
         gamma: 0.78,
@@ -353,8 +362,9 @@ export function createSharedNpcRigResources(
         lightRegistry,
         preset: 'npcCrimson',
         pbrSet: clothPbr,
-        normalScale: 1.05,
-        tileScale: [14, 15],
+        normalScale: 1.08,
+        tileScale: [24, 26],
+        underlayStrength: 0.72,
         lumScale: 0.96,
         contrast: 1.54,
         gamma: 0.78,
@@ -365,8 +375,9 @@ export function createSharedNpcRigResources(
         lightRegistry,
         preset: 'npcEmerald',
         pbrSet: clothPbr,
-        normalScale: 1.05,
-        tileScale: [14, 15],
+        normalScale: 1.08,
+        tileScale: [24, 26],
+        underlayStrength: 0.72,
         lumScale: 0.96,
         contrast: 1.54,
         gamma: 0.78,
@@ -377,11 +388,12 @@ export function createSharedNpcRigResources(
         lightRegistry,
         preset: 'npcSilver',
         pbrSet: clothPbr,
-        normalScale: 1.05,
+        normalScale: 1.08,
         accentColor: 0x4d748a,
         accentStrength: 0.82,
-        tileScale: [14, 15],
-        lumScale: 0.90,
+        tileScale: [24, 26],
+        underlayStrength: 0.72,
+        lumScale: 0.92,
         side: THREE.DoubleSide,
       }),
     },
@@ -391,6 +403,10 @@ export function createSharedNpcRigResources(
     }),
     guardianLanternMat: new THREE.MeshBasicMaterial({
       color: new THREE.Color(0.45, 0.82, 0.95),
+      toneMapped: false,
+    }),
+    haloMat: new THREE.MeshBasicMaterial({
+      color: new THREE.Color(1.72, 1.34, 0.36),
       toneMapped: false,
     }),
   };
@@ -404,6 +420,7 @@ export function disposeSharedNpcRigResources(res: SharedNpcRigResources): void {
   res.sashBeltGeo.dispose();
   res.hatWideGeo.dispose();
   res.hatGuardianGeo.dispose();
+  res.haloGeo.dispose();
   res.staffGeo.dispose();
   res.lanternGeo.dispose();
   res.darkLegMat.dispose();
@@ -415,6 +432,7 @@ export function disposeSharedNpcRigResources(res: SharedNpcRigResources): void {
   res.materials.hermit.dispose();
   res.accentEmissiveMat.dispose();
   res.guardianLanternMat.dispose();
+  res.haloMat.dispose();
 }
 
 export function instantiateArticulatedNpcRig(
@@ -471,6 +489,16 @@ export function instantiateArticulatedNpcRig(
     hatMesh.userData.skipNormalPass = true;
     headGroup.add(hatMesh);
   }
+
+  let haloMesh: THREE.Mesh | undefined;
+  let haloBaseY: number | undefined;
+  if (archetype === 'guardian' || archetype === 'monk') {
+    haloBaseY = archetype === 'guardian' ? 0.74 : 0.68;
+    haloMesh = new THREE.Mesh(res.haloGeo, res.haloMat);
+    haloMesh.position.set(0, haloBaseY, 0);
+    haloMesh.userData.skipNormalPass = true;
+    headGroup.add(haloMesh);
+  }
   torsoGroup.add(headGroup);
 
   // Archetype handheld staff & glowing lantern
@@ -496,6 +524,8 @@ export function instantiateArticulatedNpcRig(
     visualPivot,
     torsoGroup,
     headGroup,
+    haloMesh,
+    haloBaseY,
     leftShoulder,
     rightShoulder,
     propPivot,
@@ -510,6 +540,12 @@ export function animateArticulatedNpcRig(
 ): void {
   const breath = Math.sin(elapsedTime * 1.9 + animPhase);
   const slowLook = Math.sin(elapsedTime * 0.72 + animPhase * 1.7);
+
+  if (rig.haloMesh && rig.haloBaseY !== undefined) {
+    rig.haloMesh.position.y = rig.haloBaseY + Math.sin(elapsedTime * 2.4 + animPhase) * 0.045;
+    rig.haloMesh.rotation.z = Math.sin(elapsedTime * 1.3 + animPhase) * 0.06;
+    rig.haloMesh.rotation.y = elapsedTime * 0.55 + animPhase;
+  }
 
   if (state === 'patrol_property') {
     const stride = Math.sin(animPhase);
@@ -833,6 +869,7 @@ export class NpcSystem {
     this.res.darkLegMat.wireframe = wireframe;
     this.res.darkNeckMat.wireframe = wireframe;
     this.res.hatMat.wireframe = wireframe;
+    this.res.haloMat.wireframe = wireframe;
   }
 
   public dispose(): void {

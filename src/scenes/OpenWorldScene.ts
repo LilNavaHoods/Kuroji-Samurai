@@ -7,6 +7,7 @@ import { SceneId } from '../core/GameConfig';
 import { InputManager } from '../engine/InputManager';
 import { IGameScene } from '../engine/SceneManager';
 import { ThirdPersonCamera } from '../engine/ThirdPersonCamera';
+import { AllySummonSystem } from '../entities/AllySummonSystem';
 import { BirdFlockingSystem } from '../entities/BirdFlockingSystem';
 import { EnemySystem } from '../entities/EnemySystem';
 import { NpcActionKind, NpcDialoguePayload, NpcSystem } from '../entities/NpcSystem';
@@ -27,9 +28,12 @@ import {
   CrimsonAbilityHandle,
   EmissiveFxBuilder,
   SlashTrailHandle,
+  getAuraPresetSpec,
+  getAuraPrimaryColorHex,
+  getNextAuraPreset,
 } from '../graphics/EmissiveFxBuilder';
 import { GlyphAtlasGenerator, SurfaceAtlasBundle } from '../graphics/GlyphAtlasGenerator';
-import { AtmosphericParticlesSystem } from '../graphics/GlyphParticleSystem';
+import { AsciiWillOTheWisp, AtmosphericParticlesSystem } from '../graphics/GlyphParticleSystem';
 import { PlayerFollowGrassCarpet } from '../graphics/OrganicFoliageSystem';
 import { ProceduralTextureLibrary } from '../graphics/ProceduralTextureLibrary';
 import { RenderMode } from '../graphics/Renderer';
@@ -113,10 +117,14 @@ export class OpenWorldScene implements IGameScene {
   private readonly crimsonAbility: CrimsonAbilityHandle;
   private readonly slashFx: SlashTrailHandle;
   private readonly spellVfx: AsciiSpellVfx;
+  private readonly allySummon: AllySummonSystem;
   private readonly grassCarpet: PlayerFollowGrassCarpet;
   private readonly atmosphere: AtmosphericParticlesSystem;
+  private readonly sanctuaryWisp: AsciiWillOTheWisp;
+  private readonly companionWisp: AsciiWillOTheWisp;
 
   private readonly fog: THREE.FogExp2;
+  private readonly hemiLight: THREE.HemisphereLight;
   private readonly moonLight: THREE.DirectionalLight;
   private readonly dynamicLanterns: DynamicLanternSlot[] = [];
 
@@ -176,8 +184,8 @@ export class OpenWorldScene implements IGameScene {
     this.heightfield = new TerrainHeightfield(this.worldSeed);
 
     // 2. Nocturnal Moonlight & Light Registry
-    const hemiLight = new THREE.HemisphereLight(0x74a4cc, 0x1f3040, 1.08);
-    this.scene.add(hemiLight);
+    this.hemiLight = new THREE.HemisphereLight(0x74a4cc, 0x1f3040, 1.08);
+    this.scene.add(this.hemiLight);
 
     this.moonLight = new THREE.DirectionalLight(0xc8e4ff, 2.05);
     this.moonLight.position.set(-22, 34, -18);
@@ -436,6 +444,21 @@ export class OpenWorldScene implements IGameScene {
     });
     this.scene.add(this.spellVfx.group);
 
+    this.allySummon = new AllySummonSystem({
+      scene: this.scene,
+      lightRegistry: this.lightRegistry,
+      heroAtlas: this.surfaceBundle.heroAtlas,
+      pbrTextures: this.pbrTextures,
+      groundHeightSampler: (x, z) => this.heightfield.getHeight(x, z),
+      spellVfx: this.spellVfx,
+      enemySystem: this.enemySystem,
+      combatCallbacks: this.combatCallbacks,
+      eventBus: this.eventBus,
+      onAllySlashSfx: () => this.interactionSfx?.playSwordSlash(2),
+      isSoftwareGl: options.isSoftwareGl,
+    });
+    this.scene.add(this.allySummon.group);
+
     this.movement = new PlayerMovement(
       { x: spawnX, y: spawnY, z: spawnZ },
       (x, z) => this.heightfield.getHeight(x, z),
@@ -484,6 +507,7 @@ export class OpenWorldScene implements IGameScene {
       groundHeightSampler: (x, z) => this.heightfield.getHeight(x, z),
       slashFx: this.slashFx,
       spellVfx: this.spellVfx,
+      allySummon: this.allySummon,
       zoneResolver: (x, z) => {
         const prop = this.chunkManager.getActivePropertyAt(x, z);
         if (prop) return prop.name.toUpperCase();
@@ -509,8 +533,8 @@ export class OpenWorldScene implements IGameScene {
       gridSide: options.isSoftwareGl ? 32 : 40,
       cellSpacing: 0.54,
       seed: this.heightfield.seed + 2311,
-      baseColorHex: 0x030607,
-      tipColorHex: 0x101c1f,
+      baseColorHex: 0x16261a,
+      tipColorHex: 0x5c7d4c,
       getHeight: (x, z) => this.heightfield.getHeight(x, z),
       isExcluded: (x, z) => {
         const s = this.heightfield.sampleTerrainInto(x, z, this.grassSampleScratch);
@@ -538,6 +562,47 @@ export class OpenWorldScene implements IGameScene {
     });
     this.atmosphere.setRainIntensity(0.25);
     this.scene.add(this.atmosphere.group);
+
+    // 6b. Dynamic ASCII Will-o'-the-Wisps (sanctuary clearing + gentle player companion)
+    this.sanctuaryWisp = new AsciiWillOTheWisp({
+      lightRegistry: this.lightRegistry,
+      scene: this.scene,
+      lightId: 'wispLight',
+      anchorPosition: new THREE.Vector3(spawnX + 3.2, spawnY + 2.25, spawnZ - 3.6),
+      glyphCount: 28,
+      orbitRadiusX: 2.85,
+      orbitRadiusZ: 2.25,
+      orbitSpeed: 0.54,
+      verticalAmplitude: 0.44,
+      colorHex: 0x52c8ff,
+      lightDistance: 11.0,
+      lightIntensity: 1.95,
+      seed: this.heightfield.seed + 3107,
+      maxAnisotropy: maxAniso,
+      isSoftwareGl: options.isSoftwareGl,
+    });
+    this.scene.add(this.sanctuaryWisp.mesh);
+
+    this.companionWisp = new AsciiWillOTheWisp({
+      lightRegistry: this.lightRegistry,
+      scene: this.scene,
+      lightId: 'wispCompanionLight',
+      anchorPosition: new THREE.Vector3(spawnX - 2.6, spawnY + 2.35, spawnZ + 1.8),
+      glyphCount: 26,
+      orbitRadiusX: 3.05,
+      orbitRadiusZ: 2.55,
+      orbitSpeed: 0.44,
+      verticalAmplitude: 0.38,
+      colorHex: 0x52c8ff,
+      lightDistance: 11.0,
+      lightIntensity: 1.95,
+      followSmoothing: 1.45,
+      seed: this.heightfield.seed + 6419,
+      maxAnisotropy: maxAniso,
+      isSoftwareGl: options.isSoftwareGl,
+    });
+    this.companionWisp.setFollowTarget(spawnX, spawnY + 2.35, spawnZ);
+    this.scene.add(this.companionWisp.mesh);
 
     // 7. Wire Unified `[F]` Interactions, Dialogue Actions, Combat SFX & Monumental `[Q]/[E]/[R]` Spells
     this.unsubscribers.push(
@@ -608,21 +673,42 @@ export class OpenWorldScene implements IGameScene {
     );
 
     this.onWindowKeyDown = (event: KeyboardEvent): void => {
-      if (!this.activeDialogue) return;
-      if (event.key === 'Escape') {
-        this.closeDialogue();
-      } else if (event.key === '1') {
-        this.executeNpcAction(
-          this.activeDialogue.npcId,
-          this.activeDialogue.actionKind,
-          this.activeDialogue.propertyId
-        );
+      if (this.activeDialogue) {
+        if (event.key === 'Escape') {
+          this.closeDialogue();
+        } else if (event.key === '1') {
+          this.executeNpcAction(
+            this.activeDialogue.npcId,
+            this.activeDialogue.actionKind,
+            this.activeDialogue.propertyId
+          );
+        }
+        return;
+      }
+
+      if (event.repeat || event.ctrlKey || event.metaKey || event.altKey) return;
+      const target = event.target as HTMLElement | null;
+      if (
+        target &&
+        (target.tagName === 'INPUT' || target.tagName === 'TEXTAREA' || target.tagName === 'SELECT')
+      ) {
+        return;
+      }
+      if (event.code === 'KeyG') {
+        const nextAura = getNextAuraPreset(this.auraPreset);
+        this.setAuraPreset(nextAura);
+        this.interactionSfx?.playLanternToggle(true);
+        const spec = getAuraPresetSpec(nextAura);
+        this.eventBus.emit('interaction:feedback', {
+          message: `Aura Elemental: ${spec.label}`,
+        });
       }
     };
     if (typeof window !== 'undefined') {
       window.addEventListener('keydown', this.onWindowKeyDown);
     }
 
+    this.setAuraPreset(this.auraPreset);
     this.player.syncTransform(
       this.movement.position,
       this.movement.yaw,
@@ -780,14 +866,13 @@ export class OpenWorldScene implements IGameScene {
       return;
     }
 
-    // Fallback when nothing interactable is within 3.2m: cycle hero lantern aura
-    const nextAura: AuraPreset =
-      this.auraPreset === 'GOLDEN_FLAME' ? 'SPECTRAL_BLUE' : 'GOLDEN_FLAME';
+    // Fallback when nothing interactable is within 3.2m: cycle elemental hero aura
+    const nextAura = getNextAuraPreset(this.auraPreset);
     this.setAuraPreset(nextAura);
     this.interactionSfx?.playLanternToggle(true);
+    const spec = getAuraPresetSpec(nextAura);
     this.eventBus.emit('interaction:feedback', {
-      message:
-        nextAura === 'GOLDEN_FLAME' ? 'Aura da Lanterna: Chama Dourada' : 'Aura da Lanterna: Azul Espectral',
+      message: `Aura Elemental: ${spec.label}`,
     });
   }
 
@@ -852,8 +937,13 @@ export class OpenWorldScene implements IGameScene {
 
   public setAuraPreset(preset: AuraPreset): void {
     this.auraPreset = preset;
-    const charmColor = preset === 'GOLDEN_FLAME' ? 0xffc66e : 0x7dd3fc;
+    this.player.setAuraPreset(preset);
+    this.emissiveFx.setAuraPreset(preset);
+    const charmColor = getAuraPrimaryColorHex(preset);
     this.lightRegistry.updatePointLight('owPlayerCharm', undefined, undefined, charmColor);
+    if (typeof document !== 'undefined') {
+      document.body.dataset.auraPreset = preset;
+    }
   }
 
   public setRenderMode(mode: RenderMode): void {
@@ -869,9 +959,12 @@ export class OpenWorldScene implements IGameScene {
     this.birdFlockingSystem.setWireframe(isWire);
     this.wolfPackSystem.setWireframe(isWire);
     this.enemySystem.setWireframe(isWire);
+    this.allySummon.setWireframe(isWire);
     this.emissiveFx.setWireframe(isWire);
     this.spellVfx.setWireframe(isWire);
     this.grassCarpet.setWireframe(isWire);
+    this.sanctuaryWisp.setWireframe(isWire);
+    this.companionWisp.setWireframe(isWire);
     this.atmosphere.setWireframe(isWire);
   }
 
@@ -955,6 +1048,10 @@ export class OpenWorldScene implements IGameScene {
     const clamped = Math.max(0.004, Math.min(0.05, density));
     this.fog.density = clamped;
     this.lightRegistry.setFog(0x050b12, clamped);
+  }
+
+  public setTemperatureCycleEnabled(enabled: boolean): void {
+    this.lightRegistry.setTemperatureCycleEnabled(enabled);
   }
 
   public castSpell(key: SpellKey): boolean {
@@ -1187,7 +1284,14 @@ export class OpenWorldScene implements IGameScene {
 
     this.emissiveFx.update(dt, elapsedTime);
     this.spellVfx.update(dt, elapsedTime);
+    this.allySummon.update(simDt, elapsedTime, pos, this.movement.yaw);
+    this.companionWisp.setFollowTarget(pos.x, pos.y + 2.35, pos.z);
+    this.sanctuaryWisp.update(dt, elapsedTime);
+    this.companionWisp.update(dt, elapsedTime);
     this.lightRegistry.update(dt, elapsedTime);
+    this.moonLight.color.copy(this.lightRegistry.dirLightColor);
+    this.hemiLight.color.copy(this.lightRegistry.hemiSkyColor);
+    this.hemiLight.groundColor.copy(this.lightRegistry.hemiGroundColor);
     this.materialFactory.update(dt, elapsedTime);
 
     this.atmosphere.group.position.set(pos.x, pos.y, pos.z);
@@ -1238,6 +1342,7 @@ export class OpenWorldScene implements IGameScene {
       document.body.dataset.lastDamageDealt = String(this.enemySystem.combat.getLastDamageDealt());
       document.body.dataset.playerHealth = String(Math.round(this.survival.vitals.getHealth()));
       document.body.dataset.combatHitstop = combatStep.hitstopActive ? 'true' : 'false';
+      document.body.dataset.activeAllies = String(this.allySummon.getActiveCount());
     }
   }
 
@@ -1260,12 +1365,15 @@ export class OpenWorldScene implements IGameScene {
     this.birdFlockingSystem.dispose();
     this.wolfPackSystem.dispose();
     this.enemySystem.dispose();
+    this.allySummon.dispose();
     this.controller.dispose();
     this.player.dispose();
     this.chunkManager.dispose();
     this.grassCarpet.dispose();
     this.spellVfx.dispose();
     this.emissiveFx.dispose();
+    this.sanctuaryWisp.dispose();
+    this.companionWisp.dispose();
     this.atmosphere.dispose();
     this.materialFactory.dispose();
     this.pbrTextures.dispose();

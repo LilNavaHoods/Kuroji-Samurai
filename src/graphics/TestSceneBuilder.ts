@@ -17,6 +17,7 @@ import {
   type ArticulatedNpcRig,
   type NpcArchetype,
 } from '../entities/NpcSystem';
+import { AllySummonSystem } from '../entities/AllySummonSystem';
 import { EnemySystem } from '../entities/EnemySystem';
 import type { CombatCallbacks, CombatPlayerContext } from '../combat/CombatSystem';
 import { AsciiMaterialFactory } from './AsciiMaterialFactory';
@@ -27,14 +28,21 @@ import {
   AuraPreset,
   EmissiveFxBuilder,
   MergeGeometryEntry,
+  getAuraPresetSpec,
+  getAuraPrimaryColorHex,
+  getNextAuraPreset,
   mergeNormalizedGeometries,
 } from './EmissiveFxBuilder';
 import { GlyphAtlasGenerator } from './GlyphAtlasGenerator';
-import { AtmosphericParticlesSystem, GlyphParticleSystem } from './GlyphParticleSystem';
+import {
+  AsciiWillOTheWisp,
+  AtmosphericParticlesSystem,
+  GlyphParticleSystem,
+} from './GlyphParticleSystem';
 import { OrganicFoliageSystem } from './OrganicFoliageSystem';
 import { ProceduralTextureLibrary } from './ProceduralTextureLibrary';
 import { ReflectiveWater } from './ReflectiveWater';
-import { RenderMode } from './Renderer';
+import { RenderMode, requestDimensionalSlice } from './Renderer';
 import {
   GrassGlyphMode,
   SPELL_DEFINITIONS,
@@ -227,6 +235,8 @@ export interface TestSceneHandle {
   setAuraPreset: (preset: AuraPreset) => void;
   getAuraPreset: () => AuraPreset;
   setFogDensity: (density: number) => void;
+  setTemperatureCycleEnabled?: (enabled: boolean) => void;
+  setAsciiConvert?: (amount: number) => void;
   resetHeroCamera: () => void;
   triggerAbility: (pos?: { x: number; y: number; z: number }) => void;
   castSpell: (key: SpellKey, ignoreCooldown?: boolean) => boolean;
@@ -338,11 +348,6 @@ export function buildTestScene(
     isSoftwareGl,
     {
       ...GAME_CONFIG.camera,
-      isometricLocked: true,
-      baseFov: 26,
-      distance: 15.0,
-      fixedYaw: Math.PI * 0.25,
-      fixedPitch: Math.atan(Math.SQRT1_2),
     }
   );
   const camera = isoCamera.camera;
@@ -392,7 +397,7 @@ export function buildTestScene(
     decay: 1.45,
   });
 
-  // --- Ground Soil Plane (1 DC) with ultra-dark triplanar 3D Surface ASCII ---
+  // --- Ground Soil Plane (1 DC) with calibrated triplanar 3D Surface ASCII ---
   const soilMat = trackMat(
     new AsciiSurfaceMaterial({
       atlas: surfaceBundle.stoneAtlas,
@@ -400,7 +405,7 @@ export function buildTestScene(
       preset: 'terrainDark',
       pbrSet: pbrTextures.terrainSoilMossRock,
       normalScale: 0.78,
-      triplanarScale: 4.5,
+      triplanarScale: 6.4,
     }),
     false
   );
@@ -419,7 +424,9 @@ export function buildTestScene(
       preset: 'wetFlagstone',
       pbrSet: pbrTextures.wetFlagstone,
       normalScale: 1.08,
-      lumScale: 0.38,
+      triplanarScale: 8.2,
+      lumScale: 0.48,
+      underlayStrength: 0.56,
       wetPuddleReflect: 1.05,
     }),
     false
@@ -432,8 +439,9 @@ export function buildTestScene(
       pbrSet: pbrTextures.wetFlagstone,
       normalScale: 1.08,
       mappingMode: 'triplanar',
-      triplanarScale: 4.8,
-      lumScale: 0.35,
+      triplanarScale: 8.2,
+      lumScale: 0.48,
+      underlayStrength: 0.56,
       wetSpecularity: 0.95,
       wetPuddleReflect: 1.12,
     }),
@@ -963,6 +971,22 @@ export function buildTestScene(
     },
   };
 
+  // --- Autonomous Crimson Allies Summon System (Vídeo 7 — 2 pooled warriors) ---
+  const allySummon = new AllySummonSystem({
+    scene,
+    lightRegistry,
+    heroAtlas: surfaceBundle.heroAtlas,
+    pbrTextures,
+    groundHeightSampler: () => 0,
+    spellVfx,
+    enemySystem,
+    combatCallbacks: courtyardCombatCallbacks,
+    eventBus,
+    onAllySlashSfx: () => interactionSfx?.playSwordSlash(2),
+    isSoftwareGl,
+  });
+  scene.add(allySummon.group);
+
   const spellCooldowns = createInitialSpellCooldowns();
   const cursorPointScratch = { x: 0, z: 0 };
 
@@ -1109,7 +1133,7 @@ export function buildTestScene(
     foliageAtlas,
     barkAtlas: surfaceBundle.barkAtlas,
     barkTextures: pbrTextures.bark,
-    grassCount: isSoftwareGl ? 1800 : 2900,
+    grassCount: isSoftwareGl ? 2400 : 5200,
     areaRadius: 15.6,
     seed: 7713,
     treePosition: TREE_ORIGIN,
@@ -1173,16 +1197,55 @@ export function buildTestScene(
   atmosphere.group.userData.skipWaterReflection = true;
   scene.add(atmosphere.group);
 
-  // --- Reflective Obsidian Pond (1 DC) w/ Reactive ASCII Ripples & Reflection ---
+  // --- Layer 2d: Dynamic Floating ASCII Will-o'-the-Wisps (Video 5 — real-time ASCII wall/roof/grass lighting) ---
+  const shrineWisp = new AsciiWillOTheWisp({
+    lightRegistry,
+    scene,
+    lightId: 'wispLight',
+    anchorPosition: new THREE.Vector3(2.3, 2.25, -3.1),
+    glyphCount: 28,
+    orbitRadiusX: 2.55,
+    orbitRadiusZ: 1.95,
+    orbitSpeed: 0.56,
+    verticalAmplitude: 0.42,
+    colorHex: 0x52c8ff,
+    lightDistance: 11.0,
+    lightIntensity: 1.95,
+    seed: 3107,
+    maxAnisotropy,
+    isSoftwareGl,
+  });
+  scene.add(shrineWisp.mesh);
+
+  const gardenWisp = new AsciiWillOTheWisp({
+    lightRegistry,
+    scene,
+    lightId: 'wispLightGarden',
+    anchorPosition: new THREE.Vector3(-2.5, 1.9, 1.9),
+    glyphCount: 26,
+    orbitRadiusX: 2.05,
+    orbitRadiusZ: 1.75,
+    orbitSpeed: 0.48,
+    verticalAmplitude: 0.36,
+    colorHex: 0x52c8ff,
+    lightDistance: 11.0,
+    lightIntensity: 1.95,
+    seed: 6419,
+    maxAnisotropy,
+    isSoftwareGl,
+  });
+  scene.add(gardenWisp.mesh);
+
+  // --- Reflective Obsidian Pond (1 DC) w/ Reactive ASCII Ripples & Aura Reflection ---
   const water = new ReflectiveWater({
     radius: POND_RADIUS,
     position: POND_ORIGIN,
     fogColor: fogHex,
     fogDensity: DEFAULT_FOG_DENSITY,
     isSoftwareGl,
-    waterAtlas: surfaceBundle.waterAtlas,
     maxAnisotropy,
   });
+  water.setAuraColor(getAuraPrimaryColorHex('GOLDEN_FLAME'));
   scene.add(water.mesh);
 
   // --- F1 Debug Helpers Group ---
@@ -1234,7 +1297,7 @@ export function buildTestScene(
 
   scene.add(debugGroup);
 
-  // --- Kinematic Hero Controller (WASD / Arrows / Shift / Space + Q/C & +/- Camera) ---
+  // --- Kinematic Hero Controller (WASD / Arrows / Shift / Space + Locked Isometric Follow Camera & Scroll/+/- Zoom) ---
   const courtyardObstacles: CylinderObstacle[] = [
     // Pagoda shrine base footprint
     { x: SHRINE_ORIGIN.x, z: SHRINE_ORIGIN.z, radius: 3.9 },
@@ -1485,8 +1548,7 @@ export function buildTestScene(
       }
       if (input.wasActionJustPressed('contextAction')) {
         heroStateMachine.notifyInteract();
-        const nextPreset: AuraPreset =
-          emissiveFx.getAuraPreset() === 'GOLDEN_FLAME' ? 'SPECTRAL_BLUE' : 'GOLDEN_FLAME';
+        const nextPreset = getNextAuraPreset(emissiveFx.getAuraPreset());
         setAuraPreset(nextPreset);
       }
 
@@ -1557,8 +1619,12 @@ export function buildTestScene(
       water.setPlayerState(0, -100, 0, 0, 0, 0);
     }
     water.setReflector(0, 0, 0, 0, 0);
-    if (pondDist < POND_RADIUS + 0.45 && heroGrounded && heroSpeed > 0.45) {
-      water.triggerRipple(hx, hz, elapsedTime, heroSprinting ? 1.2 : 0.82, heroSprinting ? 0.14 : 0.24);
+    if (pondDist < POND_RADIUS + 0.45 && heroGrounded) {
+      if (heroSpeed > 0.45) {
+        water.triggerRipple(hx, hz, elapsedTime, heroSprinting ? 1.25 : 0.88, heroSprinting ? 0.14 : 0.22);
+      } else {
+        water.triggerRipple(hx, hz, elapsedTime, 0.72, 0.72);
+      }
     }
 
     glyphParticles.setAnchorPosition(hx, hy, hz);
@@ -1582,6 +1648,7 @@ export function buildTestScene(
       document.body.dataset.lastDamageDealt = String(enemySystem.combat.getLastDamageDealt());
       document.body.dataset.playerHealth = String(arenaPlayerHealth);
       document.body.dataset.combatHitstop = combatStep.hitstopActive ? 'true' : 'false';
+      document.body.dataset.activeAllies = String(allySummon.getActiveCount());
       const coordKey = `${hx.toFixed(2)},${hy.toFixed(2)},${hz.toFixed(2)}`;
       if (coordKey !== lastDataCoordKey) {
         lastDataCoordKey = coordKey;
@@ -1618,7 +1685,13 @@ export function buildTestScene(
     emissiveFx.update(dt, elapsedTime);
     cinematicProps.update(dt, elapsedTime);
     spellVfx.update(dt, elapsedTime);
+    allySummon.update(simDt, elapsedTime, heroMovement.position, heroMovement.yaw);
+    shrineWisp.update(dt, elapsedTime);
+    gardenWisp.update(dt, elapsedTime);
     lightRegistry.update(dt, elapsedTime);
+    moonLight.color.copy(lightRegistry.dirLightColor);
+    hemiLight.color.copy(lightRegistry.hemiSkyColor);
+    hemiLight.groundColor.copy(lightRegistry.hemiGroundColor);
     foliage.update(dt, elapsedTime);
     glyphParticles.update(dt, elapsedTime);
     atmosphere.update(dt, elapsedTime);
@@ -1626,7 +1699,7 @@ export function buildTestScene(
 
     _courtyardCamCtx.velocity = heroMovement.velocity;
     _courtyardCamCtx.state = heroState;
-    isoCamera.update(simDt, heroMovement.position, _courtyardCamCtx);
+    isoCamera.update(dt, heroMovement.position, _courtyardCamCtx);
   };
 
   // --- Live Calibration & Mode Controls ---
@@ -1644,8 +1717,11 @@ export function buildTestScene(
     cinematicProps.setWireframe(isWire);
     spellVfx.setWireframe(isWire);
     enemySystem.setWireframe(isWire);
+    allySummon.setWireframe(isWire);
     glyphParticles.setPureAsciiMode(isAsciiLike);
     glyphParticles.setWireframe(isWire);
+    shrineWisp.setWireframe(isWire);
+    gardenWisp.setWireframe(isWire);
     atmosphere.setWireframe(isWire);
     water.setWireframe(isWire);
 
@@ -1689,9 +1765,10 @@ export function buildTestScene(
       const fx = Math.sin(yaw);
       const fz = Math.cos(yaw);
       heroStateMachine.notifyCastAbility();
-      spellVfx.castFlameCurtain(pos, yaw);
-      triggerCourtyardShake(0.14, 0.24);
-      triggerCourtyardSpellZoom(1.2);
+      spellVfx.castDimensionalSlash(pos, yaw);
+      requestDimensionalSlice(0.42);
+      triggerCourtyardShake(0.16, 0.26);
+      triggerCourtyardSpellZoom(1.24);
       interactionSfx?.playFlameCurtainSfx();
       const flamePayload = {
         type: 'flame_curtain' as const,
@@ -1738,11 +1815,13 @@ export function buildTestScene(
       return true;
     }
 
+    const castYaw = resolveCourtyardAimYaw();
+    if (castYaw !== undefined) heroMovement.setFacingYaw(castYaw);
     const yaw = heroMovement.yaw;
     heroStateMachine.notifyCastAbility();
-    spellVfx.castRuneNova(pos);
-    triggerCourtyardShake(0.08, 0.24);
-    triggerCourtyardSpellZoom(1.45);
+    allySummon.summon(pos, yaw);
+    triggerCourtyardShake(0.12, 0.24);
+    triggerCourtyardSpellZoom(1.36);
     interactionSfx?.playRuneNovaSfx();
     const novaPayload = {
       type: 'rune_nova' as const,
@@ -1755,6 +1834,13 @@ export function buildTestScene(
     };
     eventBus?.emit('combat:spellCast', novaPayload);
     enemySystem.handlePlayerSpellCast(novaPayload, courtyardCombatCallbacks);
+    eventBus?.emit('combat:floatingText', {
+      worldX: pos.x + Math.sin(yaw) * 2.1,
+      worldY: pos.y + 2.4,
+      worldZ: pos.z + Math.cos(yaw) * 2.1,
+      text: 'ALIADOS CARMESIM',
+      kind: 'heavy',
+    });
     return true;
   };
 
@@ -1837,9 +1923,39 @@ export function buildTestScene(
   const setAuraPreset = (preset: AuraPreset): void => {
     emissiveFx.setAuraPreset(preset);
     glyphParticles.setAuraPreset(preset);
-    const charmColor = preset === 'GOLDEN_FLAME' ? 0xffc66e : 0x7dd3fc;
-    lightRegistry.updatePointLight('heroCharmLight', undefined, undefined, charmColor);
+    heroPlayer.setAuraPreset(preset);
+    const primaryHex = getAuraPrimaryColorHex(preset);
+    lightRegistry.updatePointLight('heroCharmLight', undefined, undefined, primaryHex);
+    water.setAuraColor(primaryHex);
+    if (typeof document !== 'undefined') {
+      document.body.dataset.auraPreset = preset;
+    }
   };
+
+  setAuraPreset('GOLDEN_FLAME');
+
+  const onAuraCycleKeyDown = (event: KeyboardEvent): void => {
+    if (event.repeat || event.ctrlKey || event.metaKey || event.altKey) return;
+    const target = event.target as HTMLElement | null;
+    if (
+      target &&
+      (target.tagName === 'INPUT' || target.tagName === 'TEXTAREA' || target.tagName === 'SELECT')
+    ) {
+      return;
+    }
+    if (event.code === 'KeyG') {
+      const nextPreset = getNextAuraPreset(emissiveFx.getAuraPreset());
+      setAuraPreset(nextPreset);
+      interactionSfx?.playLanternToggle(true);
+      const spec = getAuraPresetSpec(nextPreset);
+      eventBus?.emit('interaction:feedback', {
+        message: `Aura Elemental: ${spec.label}`,
+      });
+    }
+  };
+  if (typeof window !== 'undefined') {
+    window.addEventListener('keydown', onAuraCycleKeyDown);
+  }
 
   const getAuraPreset = (): AuraPreset => emissiveFx.getAuraPreset();
 
@@ -1863,6 +1979,9 @@ export function buildTestScene(
   };
 
   const dispose = (): void => {
+    if (typeof window !== 'undefined') {
+      window.removeEventListener('keydown', onAuraCycleKeyDown);
+    }
 
     chunkGrid.dispose();
     shrineBoxHelper.dispose();
@@ -1875,9 +1994,12 @@ export function buildTestScene(
     foliage.dispose();
     cinematicProps.dispose();
     spellVfx.dispose();
+    allySummon.dispose();
     enemySystem.dispose();
     emissiveFx.dispose();
     glyphParticles.dispose();
+    shrineWisp.dispose();
+    gardenWisp.dispose();
     atmosphere.dispose();
     water.dispose();
 
@@ -1928,6 +2050,8 @@ export function buildTestScene(
     setAuraPreset,
     getAuraPreset,
     setFogDensity,
+    setTemperatureCycleEnabled: (enabled: boolean) => lightRegistry.setTemperatureCycleEnabled(enabled),
+    setAsciiConvert: (amount: number) => lightRegistry.setGlobalAsciiConvert(amount),
     resetHeroCamera,
     triggerAbility,
     castSpell,

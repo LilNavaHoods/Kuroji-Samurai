@@ -120,10 +120,12 @@ function createOverlappingCharacterTuftGeometry(): THREE.BufferGeometry {
   const indices: number[] = [];
 
   const cards = [
-    { ox: 0.0, oz: 0.0, width: 0.032, height: 0.44, subSeed: 0.0 },
-    { ox: -0.046, oz: 0.034, width: 0.028, height: 0.36, subSeed: 1.0 },
-    { ox: 0.044, oz: -0.032, width: 0.026, height: 0.31, subSeed: 2.0 },
-    { ox: -0.018, oz: -0.044, width: 0.030, height: 0.39, subSeed: 3.0 },
+    { ox: 0.0, oz: 0.0, width: 0.082, height: 0.60, subSeed: 0.0 },
+    { ox: -0.125, oz: 0.088, width: 0.074, height: 0.52, subSeed: 1.0 },
+    { ox: 0.120, oz: -0.084, width: 0.070, height: 0.46, subSeed: 2.0 },
+    { ox: -0.058, oz: -0.118, width: 0.076, height: 0.55, subSeed: 3.0 },
+    { ox: 0.078, oz: 0.112, width: 0.068, height: 0.44, subSeed: 4.0 },
+    { ox: -0.132, oz: -0.034, width: 0.070, height: 0.40, subSeed: 5.0 },
   ];
 
   let vOffset = 0;
@@ -224,21 +226,23 @@ const CHAR_GRASS_VERT = /* glsl */ `
     float flutter = sin(uTime * 5.6 + subPhase * 1.7) * 0.12;
     float sway = (waveA + waveB + flutter) * 0.19 * uWindIntensity * bend;
 
-    // Slight natural fan tilt per sub-card so overlapping hairline characters visibly layer
-    float fanLean = (aCardParams.z - 1.5) * 0.042 * vHeightT;
+    // Slight natural fan tilt per sub-card so overlapping dense blades visibly layer into a continuous carpet
+    float fanLean = (aCardParams.z - 2.5) * 0.036 * vHeightT;
 
-    // Physical radial deflection around player position
+    // Smooth physical radial deflection around player position
     vec2 away = worldBase.xz - uPlayerPos.xz;
     float distPlayer = length(away);
-    float deflectT = 1.0 - smoothstep(0.22, max(uPlayerDeflectRadius, 0.35), distPlayer);
+    float deflectRadius = max(uPlayerDeflectRadius, 0.45);
+    float deflectT = 1.0 - smoothstep(0.18, deflectRadius, distPlayer);
     vec2 deflectDir = distPlayer > 0.001 ? (away / distPlayer) : vec2(1.0, 0.0);
-    float deflectAmt = deflectT * deflectT * 0.44 * bend;
+    float smoothDeflect = deflectT * deflectT * (3.0 - 2.0 * deflectT);
+    float deflectAmt = smoothDeflect * 0.58 * bend;
 
     vec3 worldPos = worldBase;
     worldPos += camRightXZ * (aCardCorner.x * w + fanLean);
     worldPos.x += sway + deflectDir.x * deflectAmt;
     worldPos.z += sway * 0.58 + deflectDir.y * deflectAmt;
-    worldPos.y += vHeightT * h - (abs(sway) * 0.14 + deflectAmt * 0.30);
+    worldPos.y += vHeightT * h - (abs(sway) * 0.14 + deflectAmt * 0.34);
 
     vWorldPos = worldPos;
     vInstanceColor = instCol;
@@ -312,17 +316,17 @@ const CHAR_GRASS_FRAG = /* glsl */ `
     float glyphAlpha = smoothstep(0.36, 0.58, rawInk);
     if (glyphAlpha < 0.45) discard;
 
-    // Realistic nocturnal vertical gradient: deep moss/petrol root -> dark forest body -> subtle moonlit tip
-    vec3 albedo = mix(uBaseColor, uTipColor, pow(vHeightT, 0.88)) * vInstanceColor;
-    float rootAo = mix(0.26, 1.0, smoothstep(0.0, 0.62, vHeightT));
+    // Lush olive-emerald vertical gradient: deep shaded root -> rich olive body -> moonlit emerald tip
+    vec3 albedo = mix(uBaseColor, uTipColor, pow(vHeightT, 0.74)) * vInstanceColor;
+    float rootAo = mix(0.36, 1.0, smoothstep(0.0, 0.55, vHeightT));
 
     vec3 Ldir = normalize(uDirLightDir);
-    float upLight = clamp(0.38 + Ldir.y * 0.52, 0.0, 1.0);
-    vec3 lighting = uDirLightColor * uDirLightIntensity * (0.28 + upLight * 0.56);
-    lighting += mix(uHemiGroundColor, uHemiSkyColor, vHeightT) * (uHemiIntensity * 0.92);
+    float upLight = clamp(0.45 + Ldir.y * 0.52, 0.0, 1.0);
+    vec3 lighting = uDirLightColor * uDirLightIntensity * (0.38 + upLight * 0.62);
+    lighting += mix(uHemiGroundColor, uHemiSkyColor, vHeightT) * (uHemiIntensity * 1.08);
 
-    // Dynamic warm amber tip lighting strictly near lanterns (< 2.5 m) + lantern/ability fill
-    float warmProximity = 0.0;
+    // Dynamic reaction to SceneLightRegistry point lights (lanterns, Will-o'-the-Wisp, katana glow, spells)
+    vec3 pointTipGlow = vec3(0.0);
     for (int i = 0; i < MAX_POINT_LIGHTS; i++) {
       if (i >= uPointLightCount) break;
       vec3 toLight = uPointLightPos[i] - vWorldPos;
@@ -331,24 +335,23 @@ const CHAR_GRASS_FRAG = /* glsl */ `
       if (dist < maxDist) {
         float normDist = clamp(dist / maxDist, 0.0, 1.0);
         float falloff = pow(1.0 - normDist * normDist, 2.0);
-        float atten = falloff / (1.0 + pow(dist, max(uPointLightDecay[i], 1.0)) * 0.16);
-        lighting += uPointLightColor[i] * atten * (0.32 + vHeightT * 0.52);
-        float warmth = smoothstep(0.0, 0.3, uPointLightColor[i].r - uPointLightColor[i].b * 0.8);
-        float nearLantern = 1.0 - smoothstep(0.65, 2.55, dist);
-        warmProximity += atten * warmth * nearLantern;
+        float atten = falloff / (1.0 + pow(dist, max(uPointLightDecay[i], 1.0)) * 0.14);
+        vec3 pCol = uPointLightColor[i];
+        lighting += pCol * atten * (0.55 + vHeightT * 0.85);
+        float nearLight = 1.0 - smoothstep(0.55, maxDist * 0.65, dist);
+        pointTipGlow += pCol * atten * nearLight * 0.36;
       }
     }
 
-    float tipMask = smoothstep(0.58, 1.0, vHeightT);
-    vec3 coolRim = vec3(0.11, 0.24, 0.28) * tipMask * 0.032;
-    vec3 warmRim = vec3(1.0, 0.58, 0.22) * clamp(warmProximity * 0.65, 0.0, 1.0) * tipMask * 0.24;
+    float tipMask = smoothstep(0.46, 1.0, vHeightT);
+    vec3 coolRim = mix(vec3(0.16, 0.34, 0.24), uHemiSkyColor, 0.35) * tipMask * 0.09;
+    vec3 linearLit = max(albedo * lighting * rootAo * 1.15 + coolRim + pointTipGlow * tipMask, vec3(0.0));
+    // Display-space curve keeps olive-emerald tones readable under both moonlight and warm lanterns
+    vec3 lit = min(pow(linearLit, vec3(0.76)), vec3(0.84));
 
-    // Grounded abyssal nocturnal value ceiling keeps hero, stones & flames cleanly separated
-    vec3 lit = min(albedo * lighting * rootAo * 0.64 + coolRim + warmRim, vec3(0.26));
-
-    // Distance fade into dark void (#030508)
-    float distFade = 1.0 - exp(-uFogDensity * uFogDensity * vViewDist * vViewDist * 1.25);
-    vec3 finalCol = mix(lit, vec3(0.0005, 0.001, 0.0018), clamp(distFade, 0.0, 0.94));
+    // Distance fade into calibrated atmospheric fog
+    float distFade = 1.0 - exp(-uFogDensity * uFogDensity * vViewDist * vViewDist * 1.15);
+    vec3 finalCol = mix(lit, uFogColor, clamp(distFade, 0.0, 0.94));
 
     gl_FragColor = vec4(finalCol, 1.0);
   }
@@ -537,8 +540,8 @@ export class CharacterGrassField {
     this.ownsAtlas = !options.foliageAtlas;
     this.foliageAtlas = options.foliageAtlas ?? GlyphAtlasGenerator.createFoliageGlyphAtlas(4);
 
-    // 4 overlapping hairline 3D character cards per tuft -> dense carpet of whisper-thin streaks in 1 draw call!
-    const targetCount = Math.min(options.grassCount ?? 2400, 3400);
+    // 6 overlapping 3D character cards per tuft -> lush continuous olive-emerald carpet in 1 draw call
+    const targetCount = Math.min(options.grassCount ?? 5200, 6400);
     const areaRadius = options.areaRadius ?? 15.5;
     const rng = createSeededRng(options.seed ?? 7713);
     const noise2D = createNoise2D(createSeededRng((options.seed ?? 7713) + 19));
@@ -561,12 +564,12 @@ export class CharacterGrassField {
         uUseExternalDepth: { value: 0.0 },
         uTime: { value: 0.0 },
         uWindIntensity: { value: 1.0 },
-        uBladeScale: { value: 1.0 },
-        uMaxDistance: { value: options.maxDrawDistance ?? 42.0 },
+        uBladeScale: { value: 1.08 },
+        uMaxDistance: { value: options.maxDrawDistance ?? 44.0 },
         uPlayerPos: { value: new THREE.Vector3(0, -100, 0) },
-        uPlayerDeflectRadius: { value: 1.85 },
-        uBaseColor: { value: new THREE.Color(options.baseColorHex ?? 0x060b0c) },
-        uTipColor: { value: new THREE.Color(options.tipColorHex ?? 0x192629) },
+        uPlayerDeflectRadius: { value: 2.15 },
+        uBaseColor: { value: new THREE.Color(options.baseColorHex ?? 0x16261a) },
+        uTipColor: { value: new THREE.Color(options.tipColorHex ?? 0x5c7d4c) },
         ...makeLightUniforms(this.lightRegistry),
       },
     });
@@ -579,7 +582,7 @@ export class CharacterGrassField {
 
     const bounds = options.areaBounds;
     let placed = 0;
-    const maxAttempts = targetCount * 5;
+    const maxAttempts = targetCount * 6;
 
     for (let attempt = 0; attempt < maxAttempts && placed < targetCount; attempt++) {
       let x: number;
@@ -589,21 +592,21 @@ export class CharacterGrassField {
         z = bounds.minZ + rng() * (bounds.maxZ - bounds.minZ);
       } else {
         const angle = rng() * Math.PI * 2;
-        const radial = Math.sqrt(rng()) * areaRadius;
+        const radial = Math.pow(rng(), 0.62) * areaRadius;
         x = Math.cos(angle) * radial;
         z = Math.sin(angle) * radial;
       }
 
       if (options.isExcluded && options.isExcluded(x, z)) continue;
 
-      const bias = options.clusterBias ? THREE.MathUtils.clamp(options.clusterBias(x, z), 0, 1) : 0.45;
+      const bias = options.clusterBias ? THREE.MathUtils.clamp(options.clusterBias(x, z), 0, 1) : 0.48;
       const patchNoise = noise2D(x * 0.24, z * 0.24);
-      if (patchNoise + bias * 0.42 < -0.22 && rng() > 0.22 + bias * 0.35) continue;
+      if (patchNoise + bias * 0.48 < -0.58 && rng() > 0.55) continue;
 
-      const clumpSize = 2 + Math.floor(rng() * (bias > 0.62 ? 4 : 3));
+      const clumpSize = 2 + (bias > 0.55 && rng() > 0.4 ? 1 : 0);
       for (let c = 0; c < clumpSize && placed < targetCount; c++) {
-        const bx = x + (rng() - 0.5) * 0.28;
-        const bz = z + (rng() - 0.5) * 0.28;
+        const bx = x + (rng() - 0.5) * 0.48;
+        const bz = z + (rng() - 0.5) * 0.48;
         if (
           bounds &&
           (bx < bounds.minX || bx > bounds.maxX || bz < bounds.minZ || bz > bounds.maxZ)
@@ -612,8 +615,8 @@ export class CharacterGrassField {
         }
         if (options.isExcluded && options.isExcluded(bx, bz)) continue;
 
-        const heightScale = 0.58 + rng() * 0.74 + Math.max(0, patchNoise) * 0.24 + bias * 0.14;
-        const widthScale = 0.76 + rng() * 0.38;
+        const heightScale = 0.66 + rng() * 0.72 + Math.max(0, patchNoise) * 0.24 + bias * 0.16;
+        const widthScale = 0.84 + rng() * 0.38;
         const by = options.getHeight ? options.getHeight(bx, bz) - 0.02 : 0;
 
         _dummy.position.set(bx, by, bz);
@@ -622,12 +625,12 @@ export class CharacterGrassField {
         _dummy.updateMatrix();
         this.mesh.setMatrixAt(placed, _dummy.matrix);
 
-        const warmReed = noise2D(bx * 0.52 + 11, bz * 0.52 - 7) > 0.62;
+        const warmReed = noise2D(bx * 0.52 + 11, bz * 0.52 - 7) > 0.66;
         if (warmReed) {
-          _tmpColor.setRGB(0.92 + rng() * 0.14, 0.88 + rng() * 0.12, 0.68 + rng() * 0.10);
+          _tmpColor.setRGB(0.96 + rng() * 0.14, 0.94 + rng() * 0.12, 0.72 + rng() * 0.10);
         } else {
-          const v = 0.68 + rng() * 0.32;
-          _tmpColor.setRGB(v * 0.78, v * 1.0, v * 0.94);
+          const v = 0.78 + rng() * 0.28;
+          _tmpColor.setRGB(v * 0.86, v * 1.04, v * 0.88);
         }
         this.mesh.setColorAt(placed, _tmpColor);
         placed++;
@@ -868,9 +871,11 @@ export class OrganicFoliageSystem {
     this.grassField = new CharacterGrassField({
       lightRegistry: options.lightRegistry,
       foliageAtlas: this.foliageAtlas,
-      grassCount: options.grassCount ?? 2600,
+      grassCount: options.grassCount ?? 5200,
       seed: options.seed ?? 7713,
       areaRadius: options.areaRadius ?? 15.5,
+      baseColorHex: 0x16261a,
+      tipColorHex: 0x5c7d4c,
       isExcluded: options.isExcluded,
       clusterBias: options.clusterBias,
     });
@@ -1118,12 +1123,12 @@ export class PlayerFollowGrassCarpet {
         uUseExternalDepth: { value: 0.0 },
         uTime: { value: 0.0 },
         uWindIntensity: { value: 1.0 },
-        uBladeScale: { value: 0.96 },
+        uBladeScale: { value: 1.06 },
         uMaxDistance: { value: maxDist },
         uPlayerPos: { value: new THREE.Vector3(0, -100, 0) },
-        uPlayerDeflectRadius: { value: 1.75 },
-        uBaseColor: { value: new THREE.Color(options.baseColorHex ?? 0x030607) },
-        uTipColor: { value: new THREE.Color(options.tipColorHex ?? 0x101c1f) },
+        uPlayerDeflectRadius: { value: 2.15 },
+        uBaseColor: { value: new THREE.Color(options.baseColorHex ?? 0x16261a) },
+        uTipColor: { value: new THREE.Color(options.tipColorHex ?? 0x5c7d4c) },
         ...makeLightUniforms(this.lightRegistry),
       },
     });

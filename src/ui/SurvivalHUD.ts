@@ -163,6 +163,16 @@ export class SurvivalHUD {
   private activeDialogue: NpcDialoguePayload | null = null;
   private toastTimer: number | null = null;
 
+  private readonly reticleEl: HTMLDivElement;
+  private readonly reticleRingEl: SVGCircleElement;
+  private readonly reticleDotEl: SVGCircleElement;
+  private readonly canvasEl: HTMLCanvasElement | null;
+  private readonly prevCanvasCursor: string;
+  private readonly suppressedExternalReticles: Array<{ el: HTMLElement; prevDisplay: string }> = [];
+  private reticleVisible = false;
+  private reticleX = -9999;
+  private reticleY = -9999;
+  private reticlePulseTimer: number | null = null;
   private lastZone = '';
   private lastBiome = '';
   private lastPropertyKey = '';
@@ -610,8 +620,78 @@ export class SurvivalHUD {
     bottomStack.className = 'flex flex-col gap-1.5';
     bottomStack.append(centerOverlay, bottomRow);
 
-    this.root.append(topRow, bottomStack);
+    // --- Circular Dashed Aiming Reticle (SVG tactical ring following free cursor in isometric mode) ---
+    const svgNs = 'http://www.w3.org/2000/svg';
+    this.reticleEl = document.createElement('div');
+    this.reticleEl.className =
+      'pointer-events-none fixed top-0 left-0 z-30 w-9 h-9 opacity-0 transition-opacity duration-75 will-change-transform';
+    this.reticleEl.setAttribute('aria-hidden', 'true');
+    this.reticleEl.setAttribute('data-testid', 'survival-aim-reticle');
+
+    const reticleSvg = document.createElementNS(svgNs, 'svg');
+    reticleSvg.setAttribute('viewBox', '0 0 36 36');
+    reticleSvg.setAttribute('width', '36');
+    reticleSvg.setAttribute('height', '36');
+    reticleSvg.classList.add('block', 'w-full', 'h-full', 'overflow-visible');
+
+    const outerShadow = document.createElementNS(svgNs, 'circle');
+    outerShadow.setAttribute('cx', '18');
+    outerShadow.setAttribute('cy', '18');
+    outerShadow.setAttribute('r', '12.5');
+    outerShadow.setAttribute('fill', 'none');
+    outerShadow.setAttribute('stroke', 'rgba(2, 6, 12, 0.88)');
+    outerShadow.setAttribute('stroke-width', '3.6');
+    outerShadow.setAttribute('stroke-dasharray', '5 3.5');
+
+    this.reticleRingEl = document.createElementNS(svgNs, 'circle');
+    this.reticleRingEl.setAttribute('cx', '18');
+    this.reticleRingEl.setAttribute('cy', '18');
+    this.reticleRingEl.setAttribute('r', '12.5');
+    this.reticleRingEl.setAttribute('fill', 'none');
+    this.reticleRingEl.setAttribute('stroke', '#E0F2FE');
+    this.reticleRingEl.setAttribute('stroke-width', '1.65');
+    this.reticleRingEl.setAttribute('stroke-dasharray', '5 3.5');
+    this.reticleRingEl.setAttribute('stroke-linecap', 'round');
+
+    const ticksPath = document.createElementNS(svgNs, 'path');
+    ticksPath.setAttribute('d', 'M18 1.5V4.5 M18 31.5V34.5 M1.5 18H4.5 M31.5 18H34.5');
+    ticksPath.setAttribute('stroke', 'rgba(103, 232, 249, 0.85)');
+    ticksPath.setAttribute('stroke-width', '1.25');
+    ticksPath.setAttribute('stroke-linecap', 'round');
+
+    this.reticleDotEl = document.createElementNS(svgNs, 'circle');
+    this.reticleDotEl.setAttribute('cx', '18');
+    this.reticleDotEl.setAttribute('cy', '18');
+    this.reticleDotEl.setAttribute('r', '1.9');
+    this.reticleDotEl.setAttribute('fill', '#67E8F9');
+    this.reticleDotEl.setAttribute('stroke', 'rgba(2, 6, 12, 0.92)');
+    this.reticleDotEl.setAttribute('stroke-width', '0.85');
+
+    reticleSvg.append(outerShadow, this.reticleRingEl, ticksPath, this.reticleDotEl);
+    this.reticleEl.append(reticleSvg);
+
+    this.canvasEl = container.querySelector<HTMLCanvasElement>('canvas');
+    this.prevCanvasCursor = this.canvasEl ? this.canvasEl.style.cursor : '';
+    if (this.canvasEl) {
+      this.canvasEl.style.cursor = 'none';
+    }
+
+    // Suppress any generic fallback cursor reticle inside container so only one reticle renders
+    const existingReticles = container.querySelectorAll<HTMLElement>('[data-testid="cursor-aim-reticle"]');
+    for (let i = 0; i < existingReticles.length; i++) {
+      const el = existingReticles[i];
+      this.suppressedExternalReticles.push({ el, prevDisplay: el.style.display });
+      el.style.display = 'none';
+    }
+
+    this.root.append(topRow, bottomStack, this.reticleEl);
     container.appendChild(this.root);
+
+    if (typeof window !== 'undefined') {
+      window.addEventListener('mousemove', this.onWindowMouseMove, { passive: true });
+      window.addEventListener('mousedown', this.onWindowMouseDown, { passive: true });
+      document.addEventListener('mouseleave', this.onDocumentMouseLeave);
+    }
 
     this.unsubscribers.push(
       eventBus.on('vitals:changed', (snap) => this.applyVitals(snap)),
@@ -621,6 +701,13 @@ export class SurvivalHUD {
       eventBus.on('interaction:promptChanged', ({ prompt }) => this.applyInteractionPrompt(prompt)),
       eventBus.on('dialogue:changed', ({ dialogue }) => this.applyDialogue(dialogue)),
       eventBus.on('interaction:feedback', ({ message }) => this.showToast(message)),
+      eventBus.on('player:attack', () => this.pulseAimReticle('#FBBF24')),
+      eventBus.on('player:dash', () => this.pulseAimReticle('#67E8F9')),
+      eventBus.on('combat:spellCast', ({ type }) => {
+        if (type === 'flame_curtain') this.pulseAimReticle('#FB923C');
+        else if (type === 'spirit_pillars') this.pulseAimReticle('#38BDF8');
+        else if (type === 'rune_nova') this.pulseAimReticle('#C084FC');
+      }),
       eventBus.on('combat:statsChanged', (stats) => {
         if (this.disposed) return;
         const txt = `INIMIGOS ${stats.activeEnemies} · ABATES ${stats.defeatedEnemies}`;
@@ -634,6 +721,59 @@ export class SurvivalHUD {
         }
       })
     );
+  }
+
+  private readonly onWindowMouseMove = (event: MouseEvent): void => {
+    if (this.disposed) return;
+    const target = event.target as HTMLElement | null;
+    const overUi = Boolean(
+      target &&
+        typeof target.closest === 'function' &&
+        target.closest('[data-studio-ui], button, input, select, textarea, a, [role="button"]')
+    );
+    this.updateAimReticle(event.clientX, event.clientY, !overUi);
+  };
+
+  private readonly onWindowMouseDown = (event: MouseEvent): void => {
+    if (this.disposed) return;
+    if (event.button === 0 && this.reticleVisible) {
+      this.pulseAimReticle('#FBBF24');
+    } else if (event.button === 2 && this.reticleVisible) {
+      this.pulseAimReticle('#67E8F9');
+    }
+  };
+
+  private readonly onDocumentMouseLeave = (): void => {
+    this.updateAimReticle(this.reticleX, this.reticleY, false);
+  };
+
+  public updateAimReticle(clientX: number, clientY: number, visible: boolean): void {
+    if (this.disposed) return;
+    if (visible !== this.reticleVisible) {
+      this.reticleVisible = visible;
+      this.reticleEl.classList.toggle('opacity-0', !visible);
+      this.reticleEl.classList.toggle('opacity-100', visible);
+    }
+    if (visible && (clientX !== this.reticleX || clientY !== this.reticleY)) {
+      this.reticleX = clientX;
+      this.reticleY = clientY;
+      this.reticleEl.style.transform = `translate3d(${clientX - 18}px, ${clientY - 18}px, 0)`;
+    }
+  }
+
+  public pulseAimReticle(accentHex: string): void {
+    if (this.disposed) return;
+    this.reticleRingEl.setAttribute('stroke', accentHex);
+    this.reticleDotEl.setAttribute('fill', accentHex);
+    if (this.reticlePulseTimer !== null) {
+      window.clearTimeout(this.reticlePulseTimer);
+    }
+    this.reticlePulseTimer = window.setTimeout(() => {
+      if (this.disposed) return;
+      this.reticleRingEl.setAttribute('stroke', '#E0F2FE');
+      this.reticleDotEl.setAttribute('fill', '#67E8F9');
+      this.reticlePulseTimer = null;
+    }, 180);
   }
 
   public setRightInset(drawerOpen: boolean): void {
@@ -941,10 +1081,27 @@ export class SurvivalHUD {
   public dispose(): void {
     if (this.disposed) return;
     this.disposed = true;
+    if (typeof window !== 'undefined') {
+      window.removeEventListener('mousemove', this.onWindowMouseMove);
+      window.removeEventListener('mousedown', this.onWindowMouseDown);
+      document.removeEventListener('mouseleave', this.onDocumentMouseLeave);
+    }
     if (this.toastTimer !== null) {
       window.clearTimeout(this.toastTimer);
       this.toastTimer = null;
     }
+    if (this.reticlePulseTimer !== null) {
+      window.clearTimeout(this.reticlePulseTimer);
+      this.reticlePulseTimer = null;
+    }
+    if (this.canvasEl) {
+      this.canvasEl.style.cursor = this.prevCanvasCursor;
+    }
+    for (let i = 0; i < this.suppressedExternalReticles.length; i++) {
+      const entry = this.suppressedExternalReticles[i];
+      entry.el.style.display = entry.prevDisplay;
+    }
+    this.suppressedExternalReticles.length = 0;
     for (let i = 0; i < this.unsubscribers.length; i++) {
       this.unsubscribers[i]();
     }

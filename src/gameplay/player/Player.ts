@@ -2,7 +2,12 @@ import * as THREE from 'three';
 import { PlayerMovementState } from '../../core/EventBus';
 import { AsciiMaterialFactory } from '../../graphics/AsciiMaterialFactory';
 import { AsciiSurfaceMaterial, SceneLightRegistry } from '../../graphics/AsciiSurfaceMaterial';
-import { mergeNormalizedGeometries, type MergeGeometryEntry } from '../../graphics/EmissiveFxBuilder';
+import {
+  getAuraPresetSpec,
+  mergeNormalizedGeometries,
+  type AuraPreset,
+  type MergeGeometryEntry,
+} from '../../graphics/EmissiveFxBuilder';
 import { GlyphAtlasGenerator, type SamuraiArmorAtlasBundle } from '../../graphics/GlyphAtlasGenerator';
 import type { ProceduralTextureLibrary } from '../../graphics/ProceduralTextureLibrary';
 import {
@@ -29,11 +34,20 @@ const DASH_AFTERIMAGE_LIFETIME = 0.35;
 const RUN_AFTERIMAGE_INTERVAL = 0.085;
 const DASH_AFTERIMAGE_INTERVAL = 0.036;
 
-const AMBIENT_EMBER_COUNT = 16;
+const AMBIENT_EMBER_COUNT = 42;
 const BLADE_FLAME_COUNT = 34;
 const DASH_Z_GLYPHS_PER_CLONE = 20;
 const DASH_RING_Z_COUNT = DASH_AFTERIMAGE_POOL_SIZE * DASH_Z_GLYPHS_PER_CLONE;
 const DASH_RING_DURATION = 0.35;
+
+// Dedicated elemental aura glyph strip: 1:'#', 2:'*', 3:'+', 4:'^', 5:'|', 6:':', 7:'.', 8:'~', 9:'8'
+const AURA_ELEMENTAL_RAMP = ' #*+^|:.~8';
+const SPECTRAL_BLUE_GLYPHS: readonly number[] = [1, 2, 3];
+const GOLDEN_FLAME_GLYPHS: readonly number[] = [1, 2, 4, 8, 3];
+const LIGHTNING_ARC_GLYPHS: readonly number[] = [3, 2, 5, 1];
+const FROST_CRYSTAL_GLYPHS: readonly number[] = [2, 3, 7, 9];
+const CELESTIAL_GOLD_GLYPHS: readonly number[] = [3, 5, 6];
+const BLADE_FLAME_GLYPHS: readonly number[] = [4, 3, 2, 5, 6];
 
 const CONTACT_SHADOW_VERT = /* glsl */ `
   varying vec2 vUv;
@@ -77,6 +91,8 @@ const FOOTPRINT_AURA_FRAG = /* glsl */ `
   uniform float uOpacity;
   uniform float uCombatIntensity;
   uniform float uMoveFactor;
+  uniform vec3 uAuraOuterColor;
+  uniform vec3 uAuraInnerColor;
 
   varying vec2 vUv;
 
@@ -123,14 +139,12 @@ const FOOTPRINT_AURA_FRAG = /* glsl */ `
     if (glyphMask < 0.04) discard;
 
     float pulse = 0.78 + 0.22 * sin(uTime * 2.5 + cellIndex * 0.55);
-    vec3 idleOuterCol = vec3(0.42, 0.74, 0.92);
-    vec3 idleInnerCol = vec3(0.90, 0.66, 0.26);
     vec3 combatCol = vec3(1.10, 0.40, 0.20);
 
-    vec3 baseCol = isOuter ? idleOuterCol : idleInnerCol;
-    vec3 finalCol = mix(baseCol, combatCol, uCombatIntensity * 0.78);
+    vec3 baseCol = isOuter ? uAuraOuterColor : uAuraInnerColor;
+    vec3 finalCol = mix(baseCol, combatCol, uCombatIntensity * 0.55);
     float activity = max(uCombatIntensity, uMoveFactor);
-    float idleDamp = mix(0.58, 1.0, smoothstep(0.08, 0.22, activity));
+    float idleDamp = mix(0.55, 1.0, smoothstep(0.08, 0.22, activity));
     float finalAlpha = glyphMask * ringMask * pulse * uOpacity * (isOuter ? 0.56 : 0.48) * idleDamp;
     gl_FragColor = vec4(finalCol, clamp(finalAlpha, 0.0, 0.78));
   }
@@ -894,6 +908,7 @@ export class Player {
   private lastGhostX = Number.NaN;
   private lastGhostY = Number.NaN;
   private lastGhostZ = Number.NaN;
+  private auraPreset: AuraPreset = 'GOLDEN_FLAME';
   private disposed = false;
 
   constructor(materialFactory: AsciiMaterialFactory, options: PlayerVisualOptions = {}) {
@@ -931,6 +946,9 @@ export class Player {
         this.ownedAtlases.push(a);
         return a;
       })();
+
+    const auraAtlas = GlyphAtlasGenerator.createSurfaceStripAtlas(AURA_ELEMENTAL_RAMP, 4, 700, 0.24, false);
+    this.ownedAtlases.push(auraAtlas);
 
     this.armorAtlases = GlyphAtlasGenerator.createSamuraiArmorAtlasBundle(4);
 
@@ -1048,6 +1066,8 @@ export class Player {
           uOpacity: { value: 0.82 },
           uCombatIntensity: { value: 0 },
           uMoveFactor: { value: 0 },
+          uAuraOuterColor: { value: new THREE.Color(1.08, 0.56, 0.16) },
+          uAuraInnerColor: { value: new THREE.Color(1.32, 1.06, 0.52) },
         },
       })
     );
@@ -1818,10 +1838,11 @@ export class Player {
     this.swordPivot.visible = false;
     this.rightArm.add(this.swordPivot);
 
-    // Sparse subtle amber ASCII embers drifting around the Samurai silhouette
-    this.ambientEmbers = createBillboardGlyphSystem(AMBIENT_EMBER_COUNT, flameAtlas, THREE.AdditiveBlending);
+    // Elemental ASCII aura glyphs wrapping the Samurai silhouette (5 presets)
+    this.ambientEmbers = createBillboardGlyphSystem(AMBIENT_EMBER_COUNT, auraAtlas, THREE.AdditiveBlending);
     this.ambientEmbers.mesh.userData.skipWaterReflection = true;
     this.visualPivot.add(this.ambientEmbers.mesh);
+    this.setAuraPreset(this.auraPreset);
 
     // Mount procedural rig + drop-in SkinnedMesh GLB loader inside visualPivot
     this.visualPivot.add(this.proceduralRigRoot);
@@ -2014,6 +2035,25 @@ export class Player {
     }
   }
 
+  public setAuraPreset(preset: AuraPreset): void {
+    this.auraPreset = preset;
+    const spec = getAuraPresetSpec(preset);
+    (this.footprintAuraMat.uniforms.uAuraOuterColor.value as THREE.Color).setRGB(
+      spec.midRgb[0],
+      spec.midRgb[1],
+      spec.midRgb[2]
+    );
+    (this.footprintAuraMat.uniforms.uAuraInnerColor.value as THREE.Color).setRGB(
+      spec.coreRgb[0],
+      spec.coreRgb[1],
+      spec.coreRgb[2]
+    );
+  }
+
+  public getAuraPreset(): AuraPreset {
+    return this.auraPreset;
+  }
+
   private updateParticles(
     elapsedTime: number,
     localVx: number,
@@ -2022,41 +2062,143 @@ export class Player {
     isDash: boolean,
     isAttacking: boolean
   ): void {
-    // SURFACE_FLAME_RAMP = ' .~+*^#' -> visible glyphs indices 2..6
-    const emberGlyphPool = [4, 3, 2, 5, 6]; // '*', '+', '~', '^', '#'
     const speedRatio = Math.min(1.25, horizontalSpeed / 8.5);
+    const spec = getAuraPresetSpec(this.auraPreset);
+    const coreR = spec.coreRgb[0];
+    const coreG = spec.coreRgb[1];
+    const coreB = spec.coreRgb[2];
+    const midR = spec.midRgb[0];
+    const midG = spec.midRgb[1];
+    const midB = spec.midRgb[2];
+    const outR = spec.outerRgb[0];
+    const outG = spec.outerRgb[1];
+    const outB = spec.outerRgb[2];
 
-    // 1. Sparse subtle golden-amber ASCII embers drifting around Samurai silhouette
+    // 1. 5 Elemental ASCII Auras wrapping the Samurai (zero-GC)
     const eCount = this.ambientEmbers.count;
     const eMeta = this.ambientEmbers.metaAttr;
     const eCol = this.ambientEmbers.colorAttr;
     const trailX = -localVx * 0.08;
     const trailZ = -localVz * 0.08;
+    const preset = this.auraPreset;
 
     for (let i = 0; i < eCount; i++) {
       const phaseOff = (i * 0.6180339) % 1.0;
-      const life = (elapsedTime * (0.48 + speedRatio * 0.32) + phaseOff) % 1.0;
-      const theta = i * 2.39996 + elapsedTime * 0.45 + life * 0.9;
-      const rad = 0.42 + (i % 4) * 0.14 + Math.sin(life * Math.PI) * 0.08;
-      const py = 0.25 + life * 2.15;
-      const px = Math.cos(theta) * rad + trailX * life * 0.9;
-      const pz = Math.sin(theta) * rad + trailZ * life * 0.9;
+      let px = 0;
+      let py = 0;
+      let pz = 0;
+      let glyphIdx = 1;
+      let sz = 0.07;
+      let alpha = 0.65;
+      let cr = coreR;
+      let cg = coreG;
+      let cb = coreB;
+
+      if (preset === 'SPECTRAL_BLUE') {
+        // Electric blue rising flames (#, *, +)
+        const life = (elapsedTime * (0.64 + speedRatio * 0.35) + phaseOff) % 1.0;
+        const theta = i * 2.39996 + elapsedTime * 1.15 + life * 1.4;
+        const rad = 0.36 + (i % 4) * 0.12 + Math.sin(life * Math.PI) * 0.14;
+        py = 0.24 + life * 2.25;
+        px = Math.cos(theta) * rad + trailX * life * 0.9;
+        pz = Math.sin(theta) * rad + trailZ * life * 0.9;
+        const env = Math.sin(life * Math.PI);
+        glyphIdx = SPECTRAL_BLUE_GLYPHS[(i + Math.floor(elapsedTime * 5.0 + life * 3.0)) % SPECTRAL_BLUE_GLYPHS.length];
+        sz = 0.105 + (1.0 - life) * 0.068;
+        alpha = env * (0.82 + this.weaponIgnite * 0.18);
+        const mixCore = Math.max(0, 1.0 - life * 1.35);
+        cr = THREE.MathUtils.lerp(outR, coreR, mixCore);
+        cg = THREE.MathUtils.lerp(outG, coreG, mixCore);
+        cb = THREE.MathUtils.lerp(outB, coreB, mixCore);
+      } else if (preset === 'GOLDEN_FLAME') {
+        // Amber-orange fire wrapping kabuto/hat and both forearms
+        const life = (elapsedTime * (0.68 + speedRatio * 0.3) + phaseOff) % 1.0;
+        const env = Math.sin(life * Math.PI);
+        const zone = i % 3;
+        if (zone === 0) {
+          // Kabuto brim flame crown
+          const theta = (i * 1.618) + elapsedTime * 1.25 + life * 0.85;
+          const rad = 0.32 + (i % 3) * 0.06 - life * 0.06;
+          px = Math.cos(theta) * rad + trailX * life * 0.7;
+          pz = Math.sin(theta) * rad + trailZ * life * 0.7;
+          py = 1.72 + life * 0.68;
+          sz = 0.098 + (1.0 - life) * 0.058;
+        } else {
+          // Left & right forearms fiery sleeves
+          const side = zone === 1 ? -1 : 1;
+          const wrapAng = elapsedTime * 2.6 + i * 1.7 + life * 2.4;
+          const armRad = 0.14 + life * 0.08;
+          px = side * 0.40 + Math.cos(wrapAng) * armRad + trailX * life * 0.6;
+          pz = 0.06 + Math.sin(wrapAng) * armRad + trailZ * life * 0.6;
+          py = 0.86 + life * 0.62 + Math.sin(elapsedTime * 2.4 + side) * 0.04;
+          sz = 0.090 + (1.0 - life) * 0.052;
+        }
+        glyphIdx = GOLDEN_FLAME_GLYPHS[(i + Math.floor(life * 5.0)) % GOLDEN_FLAME_GLYPHS.length];
+        alpha = env * (0.80 + this.weaponIgnite * 0.18);
+        const mixCore = Math.max(0, 1.0 - life * 1.25);
+        cr = THREE.MathUtils.lerp(outR, coreR, mixCore);
+        cg = THREE.MathUtils.lerp(outG, coreG, mixCore);
+        cb = THREE.MathUtils.lerp(outB, coreB, mixCore);
+      } else if (preset === 'LIGHTNING_ARC') {
+        // Rapid lime-yellow zigzag electric arcs with crisp stepped pulses
+        const snap = Math.floor(elapsedTime * 15.0 + (i % 5));
+        const boltIdx = i % 6;
+        const segT = Math.floor(i / 6) / Math.max(1, Math.floor(eCount / 6));
+        const baseAngle = (boltIdx / 6) * Math.PI * 2 + (snap * 0.43);
+        const zig = Math.sin(snap * 12.7 + i * 4.3) * 0.24;
+        const rad = 0.44 + Math.cos(segT * Math.PI) * 0.16 + zig * 0.48;
+        px = Math.cos(baseAngle + zig) * rad + trailX * 0.35;
+        pz = Math.sin(baseAngle + zig) * rad + trailZ * 0.35;
+        py = 0.28 + segT * 2.02 + Math.sin(snap * 7.1 + i * 3.1) * 0.08;
+        const strobe = ((snap + boltIdx * 3) % 4) === 0 ? 0.32 : 1.0;
+        glyphIdx = LIGHTNING_ARC_GLYPHS[(i + snap) % LIGHTNING_ARC_GLYPHS.length];
+        sz = 0.112 + (i % 3) * 0.030;
+        alpha = strobe * (0.86 + this.weaponIgnite * 0.14);
+        const hot = (i + snap) % 3 === 0 ? 1.0 : 0.38;
+        cr = THREE.MathUtils.lerp(midR, coreR, hot);
+        cg = THREE.MathUtils.lerp(midG, coreG, hot);
+        cb = THREE.MathUtils.lerp(midB, coreB, hot);
+      } else if (preset === 'FROST_CRYSTAL') {
+        // Softly orbiting ice-blue crystal stars in 3 tilted orbital rings
+        const ring = i % 3;
+        const speed = ring === 0 ? 0.72 : ring === 1 ? -0.58 : 0.46;
+        const orbitAng = (i / eCount) * Math.PI * 2 * 3.0 + elapsedTime * speed;
+        const rad = 0.54 + ring * 0.16 + Math.sin(elapsedTime * 1.6 + i) * 0.05;
+        const tilt = ring === 0 ? 0.22 : ring === 1 ? -0.26 : 0.14;
+        px = Math.cos(orbitAng) * rad + trailX * 0.45;
+        pz = Math.sin(orbitAng) * rad + trailZ * 0.45;
+        py = 0.62 + ring * 0.58 + Math.sin(orbitAng) * rad * tilt + Math.sin(elapsedTime * 2.1 + i * 0.9) * 0.08;
+        const twinkle = 0.55 + 0.45 * Math.sin(elapsedTime * 3.8 + i * 1.9);
+        glyphIdx = FROST_CRYSTAL_GLYPHS[i % FROST_CRYSTAL_GLYPHS.length];
+        sz = (i % 4 === 0 ? 0.128 : 0.092) * (0.88 + 0.18 * twinkle);
+        alpha = (0.72 + 0.26 * twinkle) * (0.88 + this.weaponIgnite * 0.12);
+        cr = THREE.MathUtils.lerp(outR, coreR, twinkle);
+        cg = THREE.MathUtils.lerp(outG, coreG, twinkle);
+        cb = THREE.MathUtils.lerp(outB, coreB, twinkle);
+      } else {
+        // CELESTIAL_GOLD: slender vertical golden shafts (+, |, :) rising cleanly in columns
+        const colIdx = i % 7;
+        const rank = Math.floor(i / 7) / Math.max(1, Math.ceil(eCount / 7));
+        const life = (elapsedTime * 0.52 + rank + colIdx * 0.13) % 1.0;
+        const colAng = (colIdx / 7) * Math.PI * 2 + elapsedTime * 0.14;
+        const rad = 0.48 + (colIdx % 2) * 0.15;
+        px = Math.cos(colAng) * rad + trailX * 0.35;
+        pz = Math.sin(colAng) * rad + trailZ * 0.35;
+        py = 0.18 + life * 2.58;
+        const env = Math.sin(life * Math.PI);
+        glyphIdx = CELESTIAL_GOLD_GLYPHS[(i + Math.floor(life * 3.0)) % CELESTIAL_GOLD_GLYPHS.length];
+        sz = glyphIdx === 5 ? 0.138 : 0.102;
+        alpha = env * (0.84 + this.weaponIgnite * 0.16);
+        const coreMix = 0.38 + 0.62 * Math.sin(life * Math.PI);
+        cr = THREE.MathUtils.lerp(midR, coreR, coreMix);
+        cg = THREE.MathUtils.lerp(midG, coreG, coreMix);
+        cb = THREE.MathUtils.lerp(midB, coreB, coreMix);
+      }
 
       _scratchMat.makeTranslation(px, py, pz);
       this.ambientEmbers.mesh.setMatrixAt(i, _scratchMat);
-
-      const env = Math.sin(life * Math.PI);
-      const glyphIdx = emberGlyphPool[(i + Math.floor(life * 4)) % emberGlyphPool.length];
-      const sz = 0.048 + (1.0 - life) * 0.032;
-      const alpha = env * (0.44 + this.weaponIgnite * 0.24);
       eMeta.setXYZW(i, glyphIdx, sz, alpha, 0);
-
-      // Subtle warm amber & crimson ember tint (never washes out armor)
-      if (i % 3 === 0) {
-        eCol.setXYZ(i, 1.05, 0.36, 0.14);
-      } else {
-        eCol.setXYZ(i, 1.12, 0.72, 0.22);
-      }
+      eCol.setXYZ(i, cr, cg, cb);
     }
     this.ambientEmbers.mesh.instanceMatrix.needsUpdate = true;
     eMeta.needsUpdate = true;
@@ -2081,16 +2223,16 @@ export class Player {
         this.bladeFlames.mesh.setMatrixAt(i, _scratchMat);
 
         const env = Math.sin(life * Math.PI);
-        const glyphIdx = emberGlyphPool[(i + Math.floor(elapsedTime * 8.0)) % emberGlyphPool.length];
+        const glyphIdx = BLADE_FLAME_GLYPHS[(i + Math.floor(elapsedTime * 8.0)) % BLADE_FLAME_GLYPHS.length];
         const sz = (0.072 + spineT * 0.036) * (0.82 + 0.28 * env) * slashBoost;
         bMeta.setXYZW(i, glyphIdx, sz, (0.54 + 0.38 * env) * 0.84, 0);
 
         if (life < 0.42) {
           const u = life / 0.42;
-          bCol.setXYZ(i, THREE.MathUtils.lerp(1.30, 1.22, u), THREE.MathUtils.lerp(0.92, 0.58, u), THREE.MathUtils.lerp(0.30, 0.12, u));
+          bCol.setXYZ(i, THREE.MathUtils.lerp(coreR, midR, u), THREE.MathUtils.lerp(coreG, midG, u), THREE.MathUtils.lerp(coreB, midB, u));
         } else {
           const u = (life - 0.42) / 0.58;
-          bCol.setXYZ(i, THREE.MathUtils.lerp(1.22, 0.92, u), THREE.MathUtils.lerp(0.58, 0.24, u), THREE.MathUtils.lerp(0.12, 0.05, u));
+          bCol.setXYZ(i, THREE.MathUtils.lerp(midR, outR, u), THREE.MathUtils.lerp(midG, outG, u), THREE.MathUtils.lerp(midB, outB, u));
         }
       }
       this.bladeFlames.mesh.instanceMatrix.needsUpdate = true;

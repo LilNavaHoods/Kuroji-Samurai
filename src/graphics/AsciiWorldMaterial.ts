@@ -345,7 +345,7 @@ const ASCII_WORLD_FRAG = /* glsl */ `
 
     float inkVisibility =
       smoothstep(0.015, 0.09, calibratedLuma + uEmissiveLift * 0.25) * (0.4 + 0.6 * comfortFade);
-    vec3 solidBase = materialUnderlay * mix(1.0, 0.82, (1.0 - glyphMask) * comfortFade * 0.40);
+    vec3 solidBase = materialUnderlay * mix(1.0, 0.78, (1.0 - glyphMask) * comfortFade * 0.45);
     vec3 composed = mix(solidBase, inkColor, clamp(glyphMask * inkVisibility * 0.82, 0.0, 0.90));
 
     // 6. Native FogExp2 Distance Attenuation

@@ -254,6 +254,7 @@ export class InputManager {
     win.addEventListener('mouseup', this.onMouseUpDom);
     canvasElement.addEventListener('mousedown', this.onCanvasMouseDown);
     canvasElement.addEventListener('dblclick', this.onCanvasDoubleClick);
+    canvasElement.addEventListener('mouseenter', this.onCanvasMouseEnter);
     canvasElement.addEventListener('mouseleave', this.onCanvasMouseLeave);
     canvasElement.addEventListener('wheel', this.onCanvasWheel, { passive: false });
     canvasElement.addEventListener('contextmenu', this.onCanvasContextMenu);
@@ -273,6 +274,7 @@ export class InputManager {
     if (this.boundCanvas) {
       this.boundCanvas.removeEventListener('mousedown', this.onCanvasMouseDown);
       this.boundCanvas.removeEventListener('dblclick', this.onCanvasDoubleClick);
+      this.boundCanvas.removeEventListener('mouseenter', this.onCanvasMouseEnter);
       this.boundCanvas.removeEventListener('mouseleave', this.onCanvasMouseLeave);
       this.boundCanvas.removeEventListener('wheel', this.onCanvasWheel);
       this.boundCanvas.removeEventListener('contextmenu', this.onCanvasContextMenu);
@@ -497,6 +499,13 @@ export class InputManager {
         // Fallback drag rotation already active
       }
     }
+  };
+
+  private readonly onCanvasMouseEnter = (event: MouseEvent): void => {
+    this.pointerClientX = event.clientX;
+    this.pointerClientY = event.clientY;
+    this.pointerOverUi = isInteractiveUiTarget(event.target);
+    this.pointerInsideCanvas = !this.pointerOverUi;
   };
 
   private readonly onCanvasMouseLeave = (): void => {

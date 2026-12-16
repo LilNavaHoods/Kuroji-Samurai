@@ -689,9 +689,126 @@ function createCurvedCurtainGeometry(
   return geo;
 }
 
+// ============================================================================
+// 4b. DIMENSIONAL SLASH SHADER (Vídeo 1, 00:08-00:11 — Fenda Horizontal 7.4m)
+// ============================================================================
+const DIMENSIONAL_SLASH_FRAG = /* glsl */ `
+  precision highp float;
+
+  uniform sampler2D uSpellAtlas;
+  uniform float uTime;
+  uniform float uProgress;
+  uniform float uStrength;
+
+  varying vec2 vUv;
+
+  ${SPELL_ATLAS_GLSL_HELPERS}
+
+  void main() {
+    // Centered normalized coordinates: x in [-1, 1] along 7.4m length, y in [-1, 1] across thin slit
+    float nx = (vUv.x - 0.5) * 2.0;
+    float ny = (vUv.y - 0.5) * 2.0;
+
+    // Rapid slash sweep reveal from left to right across the 7.4m rift
+    float sweepFront = mix(-1.05, 1.15, clamp(uProgress * 4.2, 0.0, 1.0));
+    float sweepMask = 1.0 - smoothstep(sweepFront - 0.22, sweepFront + 0.04, nx);
+
+    // Taper smoothly toward sharp razor tips at both ends
+    float tipTaper = clamp(1.0 - pow(abs(nx), 2.3), 0.0, 1.0);
+    float microWobble = sin(nx * 14.0 + uTime * 28.0) * 0.035 + sin(nx * 31.0 - uTime * 19.0) * 0.018;
+    float distY = abs(ny + microWobble * tipTaper);
+
+    // Razor-thin luminous blue-white core + magenta inner glow + vibrant orange outer flare
+    float coreWidth = max(0.032, 0.115 * tipTaper * (1.0 - uProgress * 0.45));
+    float auraWidth = max(0.09, 0.42 * tipTaper);
+    float coreBand = exp(-pow(distY / coreWidth, 2.0));
+    float magentaHalo = exp(-pow(distY / (auraWidth * 0.58), 2.0));
+    float orangeRim = exp(-pow(distY / auraWidth, 1.7)) * smoothstep(coreWidth * 0.6, auraWidth * 0.72, distY);
+
+    // Crisp ASCII fracture glyphs flickering along the dimensional rift
+    vec2 cellCoord = vec2(vUv.x * 46.0 - uTime * 5.2, vUv.y * 5.0);
+    vec2 cid = floor(cellCoord);
+    vec2 cuv = fract(cellCoord);
+    float r = hash21(cid + vec2(floor(uTime * 16.0) * 0.13, 3.7));
+    float gIdx = r < 0.26 ? 1.0 : (r < 0.50 ? 2.0 : (r < 0.70 ? 3.0 : (r < 0.86 ? 14.0 : 11.0)));
+    float glyphInk = sampleSpellGlyph(uSpellAtlas, gIdx, cuv);
+
+    vec3 colBlueWhite = vec3(1.68, 1.92, 2.24);
+    vec3 colMagenta = vec3(1.56, 0.16, 0.82);
+    vec3 colOrange = vec3(1.62, 0.52, 0.12);
+
+    vec3 col = colOrange * orangeRim * 0.95;
+    col = mix(col, colMagenta, clamp(magentaHalo * 1.15, 0.0, 1.0));
+    col = mix(col, colBlueWhite, clamp(coreBand * 1.12, 0.0, 1.0));
+    col += mix(colMagenta, colBlueWhite, coreBand) * glyphInk * magentaHalo * 0.78;
+
+    float combinedAlpha = max(coreBand * 1.15, max(magentaHalo * 0.82, orangeRim * 0.58 + glyphInk * magentaHalo * 0.72));
+    float alpha = combinedAlpha * tipTaper * sweepMask * uStrength;
+    if (alpha < 0.025) discard;
+
+    gl_FragColor = vec4(col, clamp(alpha, 0.0, 0.98));
+  }
+`;
+
+// ============================================================================
+// 4c. CRIMSON PORTAL SLIT SHADER (Vídeo 7, 00:09-00:12 — Fenda Rosa-Branco)
+// ============================================================================
+const CRIMSON_PORTAL_FRAG = /* glsl */ `
+  precision highp float;
+
+  uniform sampler2D uSpellAtlas;
+  uniform float uTime;
+  uniform float uProgress;
+  uniform float uStrength;
+
+  varying vec2 vUv;
+
+  ${SPELL_ATLAS_GLSL_HELPERS}
+
+  void main() {
+    float nx = (vUv.x - 0.5) * 2.0;
+    float ny = (vUv.y - 0.5) * 2.0;
+
+    // Horizontal portal slit opens rapidly from center outward, holds, then seals cleanly
+    float openFactor = smoothstep(0.0, 0.18, uProgress) * (1.0 - smoothstep(0.76, 1.0, uProgress));
+    float activeHalfWidth = max(0.08, openFactor);
+    float normSpan = abs(nx) / activeHalfWidth;
+    if (normSpan > 1.0) discard;
+
+    float slitTaper = clamp(1.0 - normSpan * normSpan, 0.0, 1.0);
+    float ripple = sin(nx * 10.0 - uTime * 11.0) * 0.025 * slitTaper;
+    float distY = abs(ny + ripple);
+
+    float slitCore = exp(-pow(distY / max(0.038, 0.13 * slitTaper), 2.0));
+    float roseGlow = exp(-pow(distY / max(0.11, 0.44 * slitTaper), 2.0));
+
+    // Ascending luminous pink-white ASCII glyphs rising from the waist-height slit
+    vec2 riseGrid = vec2(vUv.x * 24.0, vUv.y * 8.0 - uTime * 5.6);
+    vec2 cid = floor(riseGrid);
+    vec2 cuv = fract(riseGrid);
+    float h = hash21(cid + vec2(floor(uTime * 11.0) * 0.09, 5.1));
+    float gIdx = h < 0.25 ? 15.0 : (h < 0.50 ? 14.0 : (h < 0.72 ? 5.0 : (h < 0.88 ? 11.0 : 9.0)));
+    float glyphInk = sampleSpellGlyph(uSpellAtlas, gIdx, cuv);
+    float riseMask = smoothstep(-0.35, 0.05, ny) * (1.0 - smoothstep(0.15, 0.98, ny)) * slitTaper;
+
+    vec3 colWhiteCore = vec3(1.96, 1.72, 1.88);
+    vec3 colRosePink = vec3(1.58, 0.28, 0.66);
+    vec3 colDeepCrimson = vec3(1.18, 0.10, 0.28);
+
+    vec3 col = mix(colDeepCrimson, colRosePink, clamp(roseGlow * 1.1, 0.0, 1.0));
+    col = mix(col, colWhiteCore, clamp(slitCore * 1.15, 0.0, 1.0));
+    col += mix(colRosePink, colWhiteCore, 0.65) * glyphInk * riseMask * 0.95;
+
+    float alpha = max(slitCore * 1.15, max(roseGlow * 0.78, glyphInk * riseMask * 0.95)) * slitTaper * uStrength;
+    if (alpha < 0.025) discard;
+
+    gl_FragColor = vec4(col, clamp(alpha, 0.0, 0.98));
+  }
+`;
+
 const FLAME_CURTAIN_LAYERS = 5;
 const SPIRIT_PILLAR_COUNT = 6;
-const SPARK_POOL_SIZE = 44;
+const SPARK_POOL_SIZE = 72;
 
 const PILLAR_OFFSETS: ReadonlyArray<[number, number, number]> = [
   [0.0, 0.0, 0.0],
@@ -814,6 +931,31 @@ export class AsciiSpellVfx {
   private readonly sparkGlyphAttr: THREE.InstancedBufferAttribute;
   private readonly sparkAlphaAttr: THREE.InstancedBufferAttribute;
   private readonly sparkColorAttr: THREE.InstancedBufferAttribute;
+
+  // 5. Dimensional Slash Rift Pool (Vídeo 1, 00:08-00:11)
+  private readonly sliceRoot = new THREE.Group();
+  private readonly sliceMat: THREE.ShaderMaterial;
+  private readonly sliceThreeLight: THREE.PointLight;
+  private readonly sliceLightPos = new THREE.Vector3();
+  private sliceTimer = -1;
+  private readonly sliceDuration = 0.78;
+  private sliceOriginX = 0;
+  private sliceOriginY = 0;
+  private sliceOriginZ = 0;
+  private sliceYaw = 0;
+
+  // 6. Crimson Summon Portal Pool (Vídeo 7, 00:09-00:12)
+  private readonly portalRoot = new THREE.Group();
+  private readonly portalMat: THREE.ShaderMaterial;
+  private readonly portalThreeLight: THREE.PointLight;
+  private readonly portalLightPos = new THREE.Vector3();
+  private portalTimer = -1;
+  private readonly portalDuration = 1.15;
+  private portalEmitAccum = 0;
+  private portalOriginX = 0;
+  private portalOriginY = 0;
+  private portalOriginZ = 0;
+  private portalYaw = 0;
   private nextSparkSlot = 0;
   private activeSparkCount = 0;
 
@@ -1160,6 +1302,102 @@ export class AsciiSpellVfx {
     }
     this.sparkMesh.instanceMatrix.needsUpdate = true;
     this.group.add(this.sparkMesh);
+
+    // ------------------------------------------------------------------------
+    // 5. Pre-allocate Dimensional Slash Horizontal Rift Pool (7.4m, 2 crossed ribbons)
+    // ------------------------------------------------------------------------
+    this.sliceRoot.visible = false;
+    this.sliceRoot.userData.skipWaterReflection = true;
+
+    this.sliceMat = this.trackMat(
+      new THREE.ShaderMaterial({
+        vertexShader: BASIC_UV_VERT,
+        fragmentShader: DIMENSIONAL_SLASH_FRAG,
+        transparent: true,
+        depthWrite: false,
+        side: THREE.DoubleSide,
+        blending: THREE.AdditiveBlending,
+        toneMapped: false,
+        uniforms: {
+          uSpellAtlas: { value: spellTex },
+          uTime: { value: 0 },
+          uProgress: { value: 0 },
+          uStrength: { value: 0 },
+        },
+      })
+    );
+    const sliceVertGeo = this.trackGeo(new THREE.PlaneGeometry(7.4, 1.38, 1, 1));
+    const sliceVertMesh = new THREE.Mesh(sliceVertGeo, this.sliceMat);
+    sliceVertMesh.userData.skipNormalPass = true;
+    sliceVertMesh.renderOrder = 8;
+    this.sliceRoot.add(sliceVertMesh);
+
+    const sliceHorizGeo = this.trackGeo(new THREE.PlaneGeometry(7.4, 0.86, 1, 1));
+    sliceHorizGeo.rotateX(-Math.PI * 0.5);
+    const sliceHorizMesh = new THREE.Mesh(sliceHorizGeo, this.sliceMat);
+    sliceHorizMesh.userData.skipNormalPass = true;
+    sliceHorizMesh.renderOrder = 8;
+    this.sliceRoot.add(sliceHorizMesh);
+    this.group.add(this.sliceRoot);
+
+    this.sliceThreeLight = new THREE.PointLight(0xff3ea5, 0, 16.0, 1.45);
+    options.scene.add(this.sliceThreeLight);
+    this.lightRegistry.registerPointLight({
+      id: 'spellSliceLight',
+      position: this.sliceLightPos,
+      color: 0xff3ea5,
+      intensity: 0,
+      distance: 15.5,
+      decay: 1.45,
+    });
+
+    // ------------------------------------------------------------------------
+    // 6. Pre-allocate Crimson Summon Portal Slit Pool (3.6m horizontal pink-white slit)
+    // ------------------------------------------------------------------------
+    this.portalRoot.visible = false;
+    this.portalRoot.userData.skipWaterReflection = true;
+
+    this.portalMat = this.trackMat(
+      new THREE.ShaderMaterial({
+        vertexShader: BASIC_UV_VERT,
+        fragmentShader: CRIMSON_PORTAL_FRAG,
+        transparent: true,
+        depthWrite: false,
+        side: THREE.DoubleSide,
+        blending: THREE.AdditiveBlending,
+        toneMapped: false,
+        uniforms: {
+          uSpellAtlas: { value: spellTex },
+          uTime: { value: 0 },
+          uProgress: { value: 0 },
+          uStrength: { value: 0 },
+        },
+      })
+    );
+    const portalVertGeo = this.trackGeo(new THREE.PlaneGeometry(3.6, 1.42, 1, 1));
+    const portalVertMesh = new THREE.Mesh(portalVertGeo, this.portalMat);
+    portalVertMesh.userData.skipNormalPass = true;
+    portalVertMesh.renderOrder = 8;
+    this.portalRoot.add(portalVertMesh);
+
+    const portalHorizGeo = this.trackGeo(new THREE.PlaneGeometry(3.6, 0.72, 1, 1));
+    portalHorizGeo.rotateX(-Math.PI * 0.5);
+    const portalHorizMesh = new THREE.Mesh(portalHorizGeo, this.portalMat);
+    portalHorizMesh.userData.skipNormalPass = true;
+    portalHorizMesh.renderOrder = 8;
+    this.portalRoot.add(portalHorizMesh);
+    this.group.add(this.portalRoot);
+
+    this.portalThreeLight = new THREE.PointLight(0xff3b78, 0, 14.0, 1.45);
+    options.scene.add(this.portalThreeLight);
+    this.lightRegistry.registerPointLight({
+      id: 'spellPortalLight',
+      position: this.portalLightPos,
+      color: 0xff3b78,
+      intensity: 0,
+      distance: 13.5,
+      decay: 1.45,
+    });
   }
 
   private trackGeo<T extends THREE.BufferGeometry>(geo: T): T {
@@ -1352,6 +1590,91 @@ export class AsciiSpellVfx {
   }
 
   /**
+   * Dimensional Slash (Vídeo 1, 00:08-00:11) — 7.4m razor-thin horizontal rift with
+   * blue-white luminous core, magenta/orange outer glow, and pink spark burst along the line.
+   */
+  public castDimensionalSlash(
+    origin: { x: number; y: number; z: number },
+    yaw: number
+  ): void {
+    if (this.disposed) return;
+    const fx = Math.sin(yaw);
+    const fz = Math.cos(yaw);
+    const rx = Math.cos(yaw);
+    const rz = -Math.sin(yaw);
+
+    const centerX = origin.x + fx * 2.15;
+    const centerY = origin.y + 1.18;
+    const centerZ = origin.z + fz * 2.15;
+
+    this.sliceOriginX = centerX;
+    this.sliceOriginY = centerY;
+    this.sliceOriginZ = centerZ;
+    this.sliceYaw = yaw;
+    this.sliceTimer = 0;
+    this.lastActiveSpell = 'flame_curtain';
+
+    this.sliceRoot.position.set(centerX, centerY, centerZ);
+    this.sliceRoot.rotation.set(0, yaw, -0.05);
+    this.sliceRoot.scale.set(1.0, 1.0, 1.0);
+    this.sliceRoot.visible = true;
+    this.sliceMat.uniforms.uProgress.value = 0;
+    this.sliceMat.uniforms.uStrength.value = 1.0;
+
+    this.sliceLightPos.set(centerX, centerY + 0.35, centerZ);
+    this.sliceThreeLight.position.copy(this.sliceLightPos);
+    this.sliceThreeLight.intensity = this.isSoftwareGl ? 0 : 28.0;
+    this.lightRegistry.updatePointLight('spellSliceLight', this.sliceLightPos, 3.6);
+
+    // Emit pink-magenta & orange sparks along the entire 7.4m slash tear
+    const samples = 5;
+    for (let s = 0; s < samples; s++) {
+      const along = ((s / (samples - 1)) - 0.5) * 6.4;
+      this.spawnDirectionalSparks(
+        centerX + rx * along,
+        centerY + (s % 2 === 0 ? 0.08 : -0.08),
+        centerZ + rz * along,
+        yaw,
+        4,
+        'magenta'
+      );
+    }
+  }
+
+  /**
+   * Crimson Summon Portal (Vídeo 7, 00:09-00:12) — luminous pink-white horizontal waist-height slit
+   * with ascending particles from which the 2 crimson samurai allies emerge.
+   */
+  public castCrimsonPortal(
+    position: { x: number; y: number; z: number },
+    yaw: number
+  ): void {
+    if (this.disposed) return;
+    const portalY = position.y + 1.08;
+    this.portalOriginX = position.x;
+    this.portalOriginY = portalY;
+    this.portalOriginZ = position.z;
+    this.portalYaw = yaw;
+    this.portalTimer = 0;
+    this.portalEmitAccum = 0;
+    this.lastActiveSpell = 'rune_nova';
+
+    this.portalRoot.position.set(position.x, portalY, position.z);
+    this.portalRoot.rotation.set(0, yaw, 0);
+    this.portalRoot.scale.set(1.0, 1.0, 1.0);
+    this.portalRoot.visible = true;
+    this.portalMat.uniforms.uProgress.value = 0;
+    this.portalMat.uniforms.uStrength.value = 1.0;
+
+    this.portalLightPos.set(position.x, portalY + 0.25, position.z);
+    this.portalThreeLight.position.copy(this.portalLightPos);
+    this.portalThreeLight.intensity = this.isSoftwareGl ? 0 : 24.0;
+    this.lightRegistry.updatePointLight('spellPortalLight', this.portalLightPos, 3.2);
+
+    this.spawnDirectionalSparks(position.x, portalY, position.z, yaw, 14, 'magenta');
+  }
+
+  /**
    * Emits a pooled burst of razor-sharp directional ASCII sparks (`* + / \ # 0`) for katana combos or impacts.
    */
   public spawnDirectionalSparks(
@@ -1360,7 +1683,7 @@ export class AsciiSpellVfx {
     z: number,
     yaw: number,
     count = 10,
-    palette: 'flame' | 'cyan' | 'violet' = 'flame'
+    palette: 'flame' | 'cyan' | 'violet' | 'magenta' = 'flame'
   ): void {
     if (this.disposed) return;
     const fx = Math.sin(yaw);
@@ -1368,7 +1691,12 @@ export class AsciiSpellVfx {
     const rx = Math.cos(yaw);
     const rz = -Math.sin(yaw);
 
-    const sparkGlyphs = palette === 'flame' ? [14, 15, 3, 4, 11, 9] : [14, 15, 13, 9, 7, 8];
+    const sparkGlyphs =
+      palette === 'flame'
+        ? [14, 15, 3, 4, 11, 9]
+        : palette === 'magenta'
+          ? [14, 15, 11, 13, 9, 3]
+          : [14, 15, 13, 9, 7, 8];
 
     for (let i = 0; i < count; i++) {
       const slot = this.sparks[this.nextSparkSlot];
@@ -1383,10 +1711,10 @@ export class AsciiSpellVfx {
       slot.y = y + (Math.random() - 0.5) * 0.45;
       slot.z = z + (Math.random() - 0.5) * 0.55;
       slot.vx = fx * forwardSpd + rx * sideSpd;
-      slot.vy = 1.6 + Math.random() * 3.8;
+      slot.vy = palette === 'magenta' ? 2.2 + Math.random() * 3.9 : 1.6 + Math.random() * 3.8;
       slot.vz = fz * forwardSpd + rz * sideSpd;
       slot.age = 0;
-      slot.life = 0.28 + Math.random() * 0.30;
+      slot.life = 0.28 + Math.random() * 0.32;
       slot.scale = 0.55 + Math.random() * 0.55;
       slot.glyphIdx = sparkGlyphs[i % sparkGlyphs.length];
 
@@ -1399,6 +1727,12 @@ export class AsciiSpellVfx {
         slot.r = 0.72;
         slot.g = 1.38;
         slot.b = 1.54;
+      } else if (palette === 'magenta') {
+        const whiteCore = i % 4 === 0;
+        const orangeEdge = i % 4 === 3;
+        slot.r = whiteCore ? 1.68 : orangeEdge ? 1.56 : 1.58;
+        slot.g = whiteCore ? 1.52 : orangeEdge ? 0.58 : 0.28;
+        slot.b = whiteCore ? 1.72 : orangeEdge ? 0.22 : 0.88;
       } else {
         slot.r = 1.18;
         slot.g = 0.78;
@@ -1409,13 +1743,19 @@ export class AsciiSpellVfx {
   }
 
   public isAnySpellActive(): boolean {
-    return this.flameTimer >= 0 || this.pillarTimer >= 0 || this.novaTimer >= 0;
+    return (
+      this.flameTimer >= 0 ||
+      this.pillarTimer >= 0 ||
+      this.novaTimer >= 0 ||
+      this.sliceTimer >= 0 ||
+      this.portalTimer >= 0
+    );
   }
 
   public getActiveSpellType(): SpellType | null {
-    if (this.novaTimer >= 0) return 'rune_nova';
+    if (this.novaTimer >= 0 || this.portalTimer >= 0) return 'rune_nova';
     if (this.pillarTimer >= 0) return 'spirit_pillars';
-    if (this.flameTimer >= 0) return 'flame_curtain';
+    if (this.flameTimer >= 0 || this.sliceTimer >= 0) return 'flame_curtain';
     return null;
   }
 
@@ -1625,6 +1965,89 @@ export class AsciiSpellVfx {
       }
     }
 
+    // --- 3b. Update Dimensional Slash Horizontal Rift ---
+    if (this.sliceTimer >= 0) {
+      this.sliceTimer += safeDt;
+      const t = Math.min(1.0, this.sliceTimer / this.sliceDuration);
+      const envIn = Math.min(1.0, t / 0.08);
+      const envOut = Math.pow(1.0 - t, 1.35);
+      const strength = envIn * envOut;
+
+      this.sliceMat.uniforms.uTime.value = elapsedTime;
+      this.sliceMat.uniforms.uProgress.value = t;
+      this.sliceMat.uniforms.uStrength.value = strength;
+
+      // Subtle expansion along width while tightening vertical thickness as it seals
+      const lenScale = 0.88 + 0.24 * Math.sin(Math.min(1.0, t * 2.2) * Math.PI * 0.5);
+      const thickScale = Math.max(0.22, 1.15 - t * 0.85);
+      this.sliceRoot.scale.set(lenScale, thickScale, 1.0);
+
+      const pulse = 0.92 + 0.14 * Math.sin(elapsedTime * 34.0);
+      this.sliceLightPos.set(
+        this.sliceOriginX + Math.sin(this.sliceYaw) * (t * 0.65),
+        this.sliceOriginY + 0.35,
+        this.sliceOriginZ + Math.cos(this.sliceYaw) * (t * 0.65)
+      );
+      this.sliceThreeLight.position.copy(this.sliceLightPos);
+      this.sliceThreeLight.intensity = this.isSoftwareGl ? 0 : 28.0 * strength * pulse;
+      this.lightRegistry.updatePointLight('spellSliceLight', this.sliceLightPos, 3.6 * strength * pulse);
+
+      if (this.sliceTimer >= this.sliceDuration) {
+        this.sliceTimer = -1;
+        this.sliceRoot.visible = false;
+        this.sliceThreeLight.intensity = 0;
+        this.lightRegistry.updatePointLight('spellSliceLight', undefined, 0);
+      }
+    }
+
+    // --- 3c. Update Crimson Summon Portal Slit ---
+    if (this.portalTimer >= 0) {
+      this.portalTimer += safeDt;
+      const t = Math.min(1.0, this.portalTimer / this.portalDuration);
+      const envIn = Math.min(1.0, t / 0.14);
+      const envOut = Math.pow(1.0 - t, 1.18);
+      const strength = envIn * envOut;
+
+      this.portalMat.uniforms.uTime.value = elapsedTime;
+      this.portalMat.uniforms.uProgress.value = t;
+      this.portalMat.uniforms.uStrength.value = strength;
+
+      const portalScaleY = 0.55 + 0.65 * Math.sin(Math.min(1.0, t * 1.6) * Math.PI * 0.5);
+      this.portalRoot.scale.set(1.0, portalScaleY, 1.0);
+
+      // Stream ascending rose/white ASCII sparks while portal is open
+      if (t < 0.72) {
+        this.portalEmitAccum += safeDt;
+        if (this.portalEmitAccum >= 0.09) {
+          this.portalEmitAccum = 0;
+          const rx = Math.cos(this.portalYaw);
+          const rz = -Math.sin(this.portalYaw);
+          const side = (Math.random() - 0.5) * 2.6;
+          this.spawnDirectionalSparks(
+            this.portalOriginX + rx * side,
+            this.portalOriginY,
+            this.portalOriginZ + rz * side,
+            this.portalYaw,
+            2,
+            'magenta'
+          );
+        }
+      }
+
+      const pPulse = 0.90 + 0.15 * Math.sin(elapsedTime * 24.0);
+      this.portalLightPos.set(this.portalOriginX, this.portalOriginY + 0.25, this.portalOriginZ);
+      this.portalThreeLight.position.copy(this.portalLightPos);
+      this.portalThreeLight.intensity = this.isSoftwareGl ? 0 : 24.0 * strength * pPulse;
+      this.lightRegistry.updatePointLight('spellPortalLight', this.portalLightPos, 3.2 * strength * pPulse);
+
+      if (this.portalTimer >= this.portalDuration) {
+        this.portalTimer = -1;
+        this.portalRoot.visible = false;
+        this.portalThreeLight.intensity = 0;
+        this.lightRegistry.updatePointLight('spellPortalLight', undefined, 0);
+      }
+    }
+
     // --- 4. Update Pooled Directional ASCII Sparks ---
     let alive = 0;
     const glyphArr = this.sparkGlyphAttr.array as Float32Array;
@@ -1680,9 +2103,13 @@ export class AsciiSpellVfx {
     this.flameThreeLight.parent?.remove(this.flameThreeLight);
     this.pillarThreeLight.parent?.remove(this.pillarThreeLight);
     this.novaThreeLight.parent?.remove(this.novaThreeLight);
+    this.sliceThreeLight.parent?.remove(this.sliceThreeLight);
+    this.portalThreeLight.parent?.remove(this.portalThreeLight);
     this.lightRegistry.removePointLight('spellFlameLight');
     this.lightRegistry.removePointLight('spellPillarLight');
     this.lightRegistry.removePointLight('spellNovaLight');
+    this.lightRegistry.removePointLight('spellSliceLight');
+    this.lightRegistry.removePointLight('spellPortalLight');
     this.sparkMesh.dispose();
     for (let i = 0; i < this.geometries.length; i++) {
       this.geometries[i].dispose();

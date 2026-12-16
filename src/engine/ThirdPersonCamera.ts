@@ -108,7 +108,7 @@ export class ThirdPersonCamera {
     this.isSoftwareGl = isSoftwareGl;
     const isIsoLocked = this.config.isometricLocked !== false;
     this.yaw = isIsoLocked ? (this.config.fixedYaw ?? Math.PI * 0.25) : 0;
-    this.pitch = isIsoLocked ? (this.config.fixedPitch ?? Math.atan(Math.SQRT1_2)) : 0.32;
+    this.pitch = isIsoLocked ? (this.config.fixedPitch ?? 0.68) : 0.32;
     this.distance = this.config.distance;
     this.targetDistance = this.config.distance;
     this.currentSafeDistance = this.distance;
@@ -141,6 +141,18 @@ export class ThirdPersonCamera {
 
   public getFov(): number {
     return this.currentFov;
+  }
+
+  public isIsometricLocked(): boolean {
+    return this.config.isometricLocked !== false;
+  }
+
+  public setFixedPitch(pitch: number): void {
+    const clamped = Math.max(0.55, Math.min(0.85, pitch));
+    this.config.fixedPitch = clamped;
+    if (this.config.isometricLocked !== false) {
+      this.pitch = clamped;
+    }
   }
 
   public setOrientation(yaw: number, pitch: number): void {
@@ -196,7 +208,7 @@ export class ThirdPersonCamera {
   public resetBehindYaw(characterFacingYaw: number): void {
     if (this.config.isometricLocked !== false) {
       this.yaw = this.config.fixedYaw ?? Math.PI * 0.25;
-      this.pitch = this.config.fixedPitch ?? Math.atan(Math.SQRT1_2);
+      this.pitch = this.config.fixedPitch ?? 0.68;
       this.targetDistance = this.config.distance;
       this.distance = this.config.distance;
       return;
@@ -310,7 +322,12 @@ export class ThirdPersonCamera {
       anchorPos.z + this.lookAheadZ
     );
 
-    // 2. Spherical orbit vector behind & above the protagonist
+    // 2. Spherical orbit vector behind & above the protagonist (strictly locked in isometric mode)
+    const isIsoLocked = cfg.isometricLocked !== false;
+    if (isIsoLocked) {
+      this.yaw = cfg.fixedYaw ?? Math.PI * 0.25;
+      this.pitch = cfg.fixedPitch ?? 0.68;
+    }
     const cosPitch = Math.cos(this.pitch);
     const sinPitch = Math.sin(this.pitch);
     const dirX = Math.sin(this.yaw) * cosPitch;
@@ -334,7 +351,6 @@ export class ThirdPersonCamera {
       this.currentSpellZoom = 1.0;
     }
 
-    const isIsoLocked = cfg.isometricLocked !== false;
     const desiredCombatDist = Math.min(
       this.config.maxDistance * 1.15,
       this.distance * this.currentSpellZoom

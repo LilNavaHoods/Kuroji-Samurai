@@ -42,6 +42,18 @@ export class SceneLightRegistry {
   public readonly fogColor = new THREE.Color(0x060e18);
   public fogDensity = 0.022;
 
+  // Base lunar colors & warm amber targets for optional ambient temperature cycle (zero-GC)
+  private readonly baseDirLightColor = new THREE.Color(0x74b3e0);
+  private readonly baseHemiSkyColor = new THREE.Color(0x21425c);
+  private readonly baseHemiGroundColor = new THREE.Color(0x0b0d10);
+  private readonly warmDirTint = new THREE.Color(0xffcfa0);
+  private readonly warmHemiSkyTint = new THREE.Color(0xc48e62);
+  private readonly warmHemiGroundTint = new THREE.Color(0x32231a);
+  private tempCycleEnabled = true;
+  private tempCyclePeriodSec = 28.0;
+  private tempCycleStrength = 0.28;
+  private currentTempMix = 0.0;
+
   // Pre-allocated uniform arrays to avoid any heap allocations during frame updates
   private readonly packedPositions: THREE.Vector3[];
   private readonly packedColors: THREE.Color[];
@@ -76,8 +88,9 @@ export class SceneLightRegistry {
     intensity: number
   ): void {
     this.dirLightDir.copy(direction).normalize();
-    if (typeof color === 'number') this.dirLightColor.setHex(color);
-    else this.dirLightColor.copy(color);
+    if (typeof color === 'number') this.baseDirLightColor.setHex(color);
+    else this.baseDirLightColor.copy(color);
+    this.dirLightColor.copy(this.baseDirLightColor);
     this.dirLightIntensity = Math.max(0, intensity);
   }
 
@@ -86,11 +99,36 @@ export class SceneLightRegistry {
     groundColor: THREE.Color | number,
     intensity: number
   ): void {
-    if (typeof skyColor === 'number') this.hemiSkyColor.setHex(skyColor);
-    else this.hemiSkyColor.copy(skyColor);
-    if (typeof groundColor === 'number') this.hemiGroundColor.setHex(groundColor);
-    else this.hemiGroundColor.copy(groundColor);
+    if (typeof skyColor === 'number') this.baseHemiSkyColor.setHex(skyColor);
+    else this.baseHemiSkyColor.copy(skyColor);
+    if (typeof groundColor === 'number') this.baseHemiGroundColor.setHex(groundColor);
+    else this.baseHemiGroundColor.copy(groundColor);
+    this.hemiSkyColor.copy(this.baseHemiSkyColor);
+    this.hemiGroundColor.copy(this.baseHemiGroundColor);
     this.hemiIntensity = Math.max(0, intensity);
+  }
+
+  public setTemperatureCycleEnabled(enabled: boolean): void {
+    this.tempCycleEnabled = enabled;
+    if (!enabled) {
+      this.currentTempMix = 0.0;
+      this.dirLightColor.copy(this.baseDirLightColor);
+      this.hemiSkyColor.copy(this.baseHemiSkyColor);
+      this.hemiGroundColor.copy(this.baseHemiGroundColor);
+    }
+  }
+
+  public isTemperatureCycleEnabled(): boolean {
+    return this.tempCycleEnabled;
+  }
+
+  public setTemperatureCycleParams(periodSec: number, strength: number): void {
+    this.tempCyclePeriodSec = Math.max(4.0, Math.min(180.0, periodSec));
+    this.tempCycleStrength = Math.max(0.0, Math.min(0.65, strength));
+  }
+
+  public getTemperatureMix(): number {
+    return this.currentTempMix;
   }
 
   public setFog(color: THREE.Color | number, density: number): void {
@@ -217,6 +255,23 @@ export class SceneLightRegistry {
   }
 
   public update(dt: number, elapsedTime: number): void {
+    if (this.tempCycleEnabled && this.tempCycleStrength > 0.0001) {
+      const phase = (elapsedTime * Math.PI * 2.0) / this.tempCyclePeriodSec;
+      const wave = 0.5 - 0.5 * Math.cos(phase);
+      const mixAmt = wave * this.tempCycleStrength;
+      this.currentTempMix = mixAmt;
+      this.dirLightColor.copy(this.baseDirLightColor).lerp(this.warmDirTint, mixAmt);
+      this.hemiSkyColor.copy(this.baseHemiSkyColor).lerp(this.warmHemiSkyTint, mixAmt);
+      this.hemiGroundColor
+        .copy(this.baseHemiGroundColor)
+        .lerp(this.warmHemiGroundTint, mixAmt * 0.78);
+    } else if (this.currentTempMix !== 0.0) {
+      this.currentTempMix = 0.0;
+      this.dirLightColor.copy(this.baseDirLightColor);
+      this.hemiSkyColor.copy(this.baseHemiSkyColor);
+      this.hemiGroundColor.copy(this.baseHemiGroundColor);
+    }
+
     this.packLights();
     this.trackedMaterials.forEach((mat) => {
       mat.update(dt, elapsedTime);
@@ -276,6 +331,11 @@ export class SceneLightRegistry {
   public setGlobalIndigoArmorGlow(glow: number): void {
     this.indigoArmorGlow = Math.max(0.3, Math.min(2.2, glow));
     this.trackedMaterials.forEach((mat) => mat.setArmorGlow(this.crimsonArmorGlow, this.indigoArmorGlow));
+  }
+
+  public setGlobalAsciiConvert(amount: number): void {
+    const clamped = Math.max(0, Math.min(1, amount));
+    this.trackedMaterials.forEach((mat) => mat.setAsciiConvert(clamped));
   }
 
   public dispose(): void {
@@ -595,8 +655,8 @@ export const ASCII_SURFACE_PRESETS: Record<string, AsciiSurfacePresetConfig> = {
     cellJitter: 0.04,
     contrast: 1.38,
     gamma: 0.82,
-    lumScale: 0.36,
-    underlayStrength: 0.22,
+    lumScale: 0.48,
+    underlayStrength: 0.56,
     edgeBoost: 0.62,
     wetSpecularity: 0.42,
     clothSway: 0.0,
@@ -618,8 +678,8 @@ export const ASCII_SURFACE_PRESETS: Record<string, AsciiSurfacePresetConfig> = {
     cellJitter: 0.04,
     contrast: 1.38,
     gamma: 0.82,
-    lumScale: 0.36,
-    underlayStrength: 0.22,
+    lumScale: 0.48,
+    underlayStrength: 0.56,
     edgeBoost: 0.62,
     wetSpecularity: 0.42,
     clothSway: 0.0,
@@ -772,7 +832,7 @@ export const ASCII_SURFACE_PRESETS: Record<string, AsciiSurfacePresetConfig> = {
     tileScale: [10, 10],
     useTriplanar: true,
     mappingMode: 'triplanar',
-    triplanarScale: 6.2,
+    triplanarScale: 6.4,
     minGlyph: 0,
     maxGlyph: 10,
     glyphSharpness: 0.66,
@@ -1162,14 +1222,14 @@ export const ASCII_SURFACE_PRESETS: Record<string, AsciiSurfacePresetConfig> = {
     tileScale: [1.0, 1.0],
     useTriplanar: true,
     mappingMode: 'triplanar',
-    triplanarScale: 6.0,
+    triplanarScale: 8.2,
     minGlyph: 1,
     maxGlyph: 11,
     glyphSharpness: 0.90,
     cellJitter: 0.05,
     contrast: 1.46,
     gamma: 0.90,
-    lumScale: 0.46,
+    lumScale: 0.48,
     underlayStrength: 0.56,
     edgeBoost: 0.58,
     wetSpecularity: 0.94,
@@ -1336,6 +1396,7 @@ export class AsciiSurfaceMaterial extends THREE.ShaderMaterial {
         uHitFlash: { value: 0.0 },
         uHitFlashColor: { value: new THREE.Color(1.35, 1.12, 0.72) },
         uDissolve: { value: 0.0 },
+        uAsciiConvert: { value: 1.0 },
 
         uDirLightDir: { value: options.lightRegistry.dirLightDir.clone() },
         uDirLightColor: { value: options.lightRegistry.dirLightColor.clone() },
@@ -1431,6 +1492,10 @@ export class AsciiSurfaceMaterial extends THREE.ShaderMaterial {
 
   public setDissolve(amount: number): void {
     this.uniforms.uDissolve.value = Math.max(0, Math.min(1, amount));
+  }
+
+  public setAsciiConvert(amount: number): void {
+    this.uniforms.uAsciiConvert.value = Math.max(0, Math.min(1, amount));
   }
 
   public setFog(color: THREE.Color | number, density: number): void {

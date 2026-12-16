@@ -3,7 +3,128 @@ import { mergeGeometries } from 'three/addons/utils/BufferGeometryUtils.js';
 import type { SceneLightRegistry } from './AsciiSurfaceMaterial';
 import type { GlyphAtlasGenerator } from './GlyphAtlasGenerator';
 
-export type AuraPreset = 'GOLDEN_FLAME' | 'SPECTRAL_BLUE';
+export type AuraPreset =
+  | 'SPECTRAL_BLUE'
+  | 'GOLDEN_FLAME'
+  | 'LIGHTNING_ARC'
+  | 'FROST_CRYSTAL'
+  | 'CELESTIAL_GOLD';
+
+export const AURA_PRESET_ORDER: readonly AuraPreset[] = [
+  'SPECTRAL_BLUE',
+  'GOLDEN_FLAME',
+  'LIGHTNING_ARC',
+  'FROST_CRYSTAL',
+  'CELESTIAL_GOLD',
+] as const;
+
+export interface AuraPresetSpec {
+  id: AuraPreset;
+  modeIndex: number;
+  label: string;
+  primaryHex: number;
+  coreHex: number;
+  outerHex: number;
+  coreRgb: readonly [number, number, number];
+  outerRgb: readonly [number, number, number];
+  midRgb: readonly [number, number, number];
+  ringRgb: readonly [number, number, number];
+  riseSpeed: number;
+  pulseFreq: number;
+  pulseAmp: number;
+}
+
+const AURA_PRESET_SPECS: Record<AuraPreset, AuraPresetSpec> = {
+  SPECTRAL_BLUE: {
+    id: 'SPECTRAL_BLUE',
+    modeIndex: 0,
+    label: 'Azul Espectral',
+    primaryHex: 0x38bdf8,
+    coreHex: 0xe0f2fe,
+    outerHex: 0x38bdf8,
+    coreRgb: [0.96, 1.24, 1.42],
+    midRgb: [0.36, 0.92, 1.32],
+    outerRgb: [0.16, 0.58, 1.18],
+    ringRgb: [0.58, 1.08, 1.38],
+    riseSpeed: 3.6,
+    pulseFreq: 6.4,
+    pulseAmp: 0.08,
+  },
+  GOLDEN_FLAME: {
+    id: 'GOLDEN_FLAME',
+    modeIndex: 1,
+    label: 'Chama Dourada',
+    primaryHex: 0xff9e2c,
+    coreHex: 0xfff1b8,
+    outerHex: 0xff9e2c,
+    coreRgb: [1.38, 1.18, 0.68],
+    midRgb: [1.26, 0.72, 0.18],
+    outerRgb: [1.08, 0.42, 0.08],
+    ringRgb: [1.22, 0.88, 0.34],
+    riseSpeed: 3.1,
+    pulseFreq: 5.6,
+    pulseAmp: 0.075,
+  },
+  LIGHTNING_ARC: {
+    id: 'LIGHTNING_ARC',
+    modeIndex: 2,
+    label: 'Arco Relâmpago',
+    primaryHex: 0xfacc15,
+    coreHex: 0xfef08a,
+    outerHex: 0xfacc15,
+    coreRgb: [1.42, 1.38, 0.64],
+    midRgb: [1.24, 1.12, 0.16],
+    outerRgb: [0.98, 0.84, 0.08],
+    ringRgb: [1.30, 1.22, 0.32],
+    riseSpeed: 6.2,
+    pulseFreq: 18.5,
+    pulseAmp: 0.19,
+  },
+  FROST_CRYSTAL: {
+    id: 'FROST_CRYSTAL',
+    modeIndex: 3,
+    label: 'Cristal Glacial',
+    primaryHex: 0x7dd3fc,
+    coreHex: 0xffffff,
+    outerHex: 0x7dd3fc,
+    coreRgb: [1.32, 1.40, 1.48],
+    midRgb: [0.64, 1.06, 1.36],
+    outerRgb: [0.36, 0.82, 1.24],
+    ringRgb: [0.84, 1.24, 1.42],
+    riseSpeed: 1.6,
+    pulseFreq: 3.2,
+    pulseAmp: 0.05,
+  },
+  CELESTIAL_GOLD: {
+    id: 'CELESTIAL_GOLD',
+    modeIndex: 4,
+    label: 'Ouro Celestial',
+    primaryHex: 0xfde047,
+    coreHex: 0xfffbeb,
+    outerHex: 0xfde047,
+    coreRgb: [1.44, 1.38, 1.10],
+    midRgb: [1.34, 1.16, 0.38],
+    outerRgb: [1.12, 0.92, 0.22],
+    ringRgb: [1.36, 1.24, 0.56],
+    riseSpeed: 2.6,
+    pulseFreq: 4.1,
+    pulseAmp: 0.06,
+  },
+};
+
+export function getAuraPresetSpec(preset: AuraPreset): AuraPresetSpec {
+  return AURA_PRESET_SPECS[preset] ?? AURA_PRESET_SPECS.GOLDEN_FLAME;
+}
+
+export function getAuraPrimaryColorHex(preset: AuraPreset): number {
+  return getAuraPresetSpec(preset).primaryHex;
+}
+
+export function getNextAuraPreset(current: AuraPreset): AuraPreset {
+  const idx = AURA_PRESET_ORDER.indexOf(current);
+  const nextIdx = idx >= 0 ? (idx + 1) % AURA_PRESET_ORDER.length : 0;
+  return AURA_PRESET_ORDER[nextIdx];
+}
 
 export interface MergeGeometryEntry {
   geometry: THREE.BufferGeometry;
@@ -81,6 +202,8 @@ const FIRE_CROWN_FRAG = /* glsl */ `
   uniform vec3 uCoreColor;
   uniform vec3 uOuterColor;
   uniform float uIntensity;
+  uniform float uAuraMode;
+  uniform float uRiseSpeed;
 
   varying vec2 vUv;
   varying vec3 vNormalDir;
@@ -113,22 +236,57 @@ const FIRE_CROWN_FRAG = /* glsl */ `
   }
 
   void main() {
-    float n1 = fbm(vec2(vUv.x * 10.0, vUv.y * 4.8 - uTime * 3.0));
-    float n2 = fbm(vec2(vUv.x * 18.0 + 3.1, vUv.y * 6.8 - uTime * 4.5));
-    float flameNoise = n1 * 0.65 + n2 * 0.35;
-
-    float heightMask = 1.0 - smoothstep(0.02, 0.84, vUv.y);
+    float alpha = 0.0;
+    float coreMix = 0.0;
     float baseFade = smoothstep(0.0, 0.14, vUv.y);
-    float shape = heightMask + (flameNoise - 0.5) * 0.74;
-    float alpha = smoothstep(0.42, 0.76, shape) * baseFade * (1.0 - smoothstep(0.64, 1.0, vUv.y));
+    float topFade = 1.0 - smoothstep(0.64, 1.0, vUv.y);
+
+    if (uAuraMode > 1.5 && uAuraMode < 2.5) {
+      // LIGHTNING_ARC: rapid jagged zigzag electric arcs with crackling strobe
+      float snapT = floor(uTime * 15.0);
+      float arcCell = vUv.x * 14.0;
+      float zigzag = (valueNoise(vec2(floor(arcCell), vUv.y * 12.0 + snapT * 1.7)) - 0.5) * 0.65;
+      float boltDist = abs(fract(arcCell + zigzag) - 0.5);
+      float bolt = 1.0 - smoothstep(0.03, 0.14, boltDist);
+      float pulse = step(0.28, hash(vec2(floor(arcCell), snapT)));
+      float heightEnv = smoothstep(0.02, 0.16, vUv.y) * (1.0 - smoothstep(0.72, 1.0, vUv.y));
+      alpha = bolt * (0.42 + 0.58 * pulse) * heightEnv;
+      coreMix = smoothstep(0.09, 0.02, boltDist);
+    } else if (uAuraMode > 2.5 && uAuraMode < 3.5) {
+      // FROST_CRYSTAL: orbiting crystalline facets and diamond glints
+      vec2 orbitUv = vec2(vUv.x * 16.0 - uTime * 0.55, vUv.y * 4.5 + sin(vUv.x * 12.566 + uTime * 1.6) * 0.25);
+      vec2 cell = fract(orbitUv) - 0.5;
+      float diamond = 1.0 - smoothstep(0.14, 0.34, abs(cell.x) + abs(cell.y));
+      float glint = 0.55 + 0.45 * sin(uTime * 4.2 + floor(orbitUv.x) * 2.1 + floor(orbitUv.y) * 3.7);
+      float mist = fbm(vec2(vUv.x * 8.0 + uTime * 0.35, vUv.y * 3.0)) * 0.32;
+      alpha = (diamond * glint * 0.92 + mist) * baseFade * topFade;
+      coreMix = clamp(diamond * glint, 0.0, 1.0);
+    } else if (uAuraMode > 3.5) {
+      // CELESTIAL_GOLD: slender vertical rising golden light shafts
+      float beamX = vUv.x * 24.0;
+      float colId = floor(beamX);
+      float colDist = abs(fract(beamX) - 0.5);
+      float shaft = 1.0 - smoothstep(0.04, 0.19, colDist);
+      float shimmer = 0.52 + 0.48 * sin(uTime * 3.6 + colId * 1.9 + vUv.y * 5.0);
+      float riseBand = 0.65 + 0.35 * sin((vUv.y * 7.0 - uTime * uRiseSpeed) + colId * 2.7);
+      alpha = shaft * shimmer * riseBand * smoothstep(0.0, 0.12, vUv.y) * (1.0 - smoothstep(0.78, 1.0, vUv.y));
+      coreMix = clamp(shaft * (0.55 + 0.45 * riseBand), 0.0, 1.0);
+    } else {
+      // SPECTRAL_BLUE (0.0) & GOLDEN_FLAME (1.0): layered rising flame tongues
+      float n1 = fbm(vec2(vUv.x * 10.0, vUv.y * 4.8 - uTime * uRiseSpeed));
+      float n2 = fbm(vec2(vUv.x * 18.0 + 3.1, vUv.y * 6.8 - uTime * (uRiseSpeed * 1.45)));
+      float flameNoise = n1 * 0.65 + n2 * 0.35;
+      float heightMask = 1.0 - smoothstep(0.02, 0.84, vUv.y);
+      float shape = heightMask + (flameNoise - 0.5) * 0.74;
+      alpha = smoothstep(0.42, 0.76, shape) * baseFade * topFade;
+      coreMix = smoothstep(0.48, 0.88, shape * (1.0 - vUv.y * 0.75));
+    }
 
     if (alpha < 0.03) discard;
 
-    float coreMix = smoothstep(0.48, 0.88, shape * (1.0 - vUv.y * 0.75));
     vec3 hdrColor = mix(uOuterColor, uCoreColor, coreMix) * uIntensity;
-
     float edgeBoost = 0.68 + 0.32 * abs(dot(normalize(vNormalDir), normalize(vViewDir)));
-    gl_FragColor = vec4(hdrColor * edgeBoost, alpha * 0.64);
+    gl_FragColor = vec4(hdrColor * edgeBoost, clamp(alpha * 0.68, 0.0, 0.92));
   }
 `;
 
@@ -877,9 +1035,11 @@ export class EmissiveFxBuilder {
         toneMapped: false,
         uniforms: {
           uTime: { value: 0 },
-          uCoreColor: { value: new THREE.Color(1.24, 0.84, 0.26) },
-          uOuterColor: { value: new THREE.Color(1.06, 0.36, 0.07) },
-          uIntensity: { value: 0.72 },
+          uCoreColor: { value: new THREE.Color(1.38, 1.18, 0.68) },
+          uOuterColor: { value: new THREE.Color(1.08, 0.42, 0.08) },
+          uIntensity: { value: 0.78 },
+          uAuraMode: { value: 1.0 },
+          uRiseSpeed: { value: 3.1 },
         },
       })
     );
@@ -1410,36 +1570,29 @@ export class EmissiveFxBuilder {
 
   public setAuraPreset(preset: AuraPreset): void {
     this.auraPreset = preset;
-    const isGolden = preset === 'GOLDEN_FLAME';
+    const spec = getAuraPresetSpec(preset);
 
     for (let i = 0; i < this.fireCrownMaterials.length; i++) {
       const u = this.fireCrownMaterials[i].uniforms;
-      if (isGolden) {
-        (u.uCoreColor.value as THREE.Color).setRGB(1.24, 0.84, 0.26);
-        (u.uOuterColor.value as THREE.Color).setRGB(1.06, 0.36, 0.07);
-      } else {
-        (u.uCoreColor.value as THREE.Color).setRGB(0.86, 1.16, 1.32);
-        (u.uOuterColor.value as THREE.Color).setRGB(0.22, 0.64, 1.18);
-      }
+      (u.uCoreColor.value as THREE.Color).setRGB(spec.coreRgb[0], spec.coreRgb[1], spec.coreRgb[2]);
+      (u.uOuterColor.value as THREE.Color).setRGB(spec.outerRgb[0], spec.outerRgb[1], spec.outerRgb[2]);
+      u.uAuraMode.value = spec.modeIndex;
+      u.uRiseSpeed.value = spec.riseSpeed;
     }
 
     for (let i = 0; i < this.haloRingMaterials.length; i++) {
-      if (isGolden) {
-        this.haloRingMaterials[i].color.setRGB(1.12, 0.84, 0.28);
-      } else {
-        this.haloRingMaterials[i].color.setRGB(0.74, 1.10, 1.30);
-      }
+      this.haloRingMaterials[i].color.setRGB(spec.ringRgb[0], spec.ringRgb[1], spec.ringRgb[2]);
     }
 
     if (this.heroAuraThreeLight) {
-      this.heroAuraThreeLight.color.setHex(isGolden ? 0xffb347 : 0x8be2ff);
+      this.heroAuraThreeLight.color.setHex(spec.primaryHex);
     }
     if (this.heroAuraLightId) {
       this.lightRegistry.updatePointLight(
         this.heroAuraLightId,
         undefined,
         undefined,
-        isGolden ? 0xffb347 : 0x8de4ff
+        spec.primaryHex
       );
     }
   }
@@ -1457,14 +1610,15 @@ export class EmissiveFxBuilder {
   public update(_dt: number, elapsedTime: number): void {
     if (this.disposed) return;
 
-    const auraPulse =
-      1.0 +
-      Math.sin(elapsedTime * 5.6) * 0.06 +
-      Math.sin(elapsedTime * 12.3) * 0.032 +
-      Math.sin(elapsedTime * 19.1) * 0.014;
+    const spec = getAuraPresetSpec(this.auraPreset);
+    const fastCrack =
+      this.auraPreset === 'LIGHTNING_ARC'
+        ? Math.sin(elapsedTime * 31.0) * 0.11 + Math.sin(elapsedTime * 53.0) * 0.06
+        : Math.sin(elapsedTime * 12.3) * 0.032 + Math.sin(elapsedTime * 19.1) * 0.014;
+    const auraPulse = 1.0 + Math.sin(elapsedTime * spec.pulseFreq) * spec.pulseAmp + fastCrack;
     for (let i = 0; i < this.fireCrownMaterials.length; i++) {
       this.fireCrownMaterials[i].uniforms.uTime.value = elapsedTime;
-      this.fireCrownMaterials[i].uniforms.uIntensity.value = 0.84 * auraPulse;
+      this.fireCrownMaterials[i].uniforms.uIntensity.value = 0.86 * auraPulse;
     }
 
     if (this.heroAuraThreeLight) {

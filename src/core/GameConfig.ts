@@ -75,6 +75,10 @@ export interface SurvivalForestConfig {
   sanctuaryRadius: number;
 }
 
+export const ISOMETRIC_YAW_CLASSIC = Math.PI * 0.25;
+export const ISOMETRIC_PITCH_CLASSIC = Math.atan(Math.SQRT1_2);
+export const ISOMETRIC_PITCH_HIGH = 0.74;
+
 export const GAME_CONFIG = {
   defaultScene: 'test' as SceneId,
   player: {
@@ -99,26 +103,26 @@ export const GAME_CONFIG = {
     maxSlopeAlign: 0.28,
   } satisfies PlayerMovementConfig,
   camera: {
-    distance: 14.5,
+    distance: 15.0,
     minDistance: 9.5,
     maxDistance: 22.0,
     heightOffset: 1.25,
     lookAtHeightOffset: 1.15,
-    minPitch: 0.6154797,
-    maxPitch: 0.6154797,
+    minPitch: 0.68,
+    maxPitch: 0.68,
     mouseSensitivity: 0.0,
     positionDamping: 9.5,
     targetDamping: 12.0,
     collisionPadding: 0.45,
     groundClearance: 1.2,
     baseFov: 26,
-    runFovBoost: 1.8,
-    dashFovBoost: 3.0,
-    lookAheadDistance: 2.1,
+    runFovBoost: 1.6,
+    dashFovBoost: 2.8,
+    lookAheadDistance: 2.2,
     terrainRaySamples: 6,
     isometricLocked: true,
     fixedYaw: Math.PI * 0.25,
-    fixedPitch: Math.atan(Math.SQRT1_2),
+    fixedPitch: 0.68,
   } satisfies ThirdPersonCameraConfig,
   survival: {
     initialHealth: 100,
@@ -141,7 +145,7 @@ export const GAME_CONFIG = {
     seed: 202604,
     terrainSize: 64,
     terrainSegments: 64,
-    grassCount: 3400,
+    grassCount: 5200,
     treeCount: 38,
     rockCount: 44,
     fogHex: 0x060E18,

@@ -1,6 +1,7 @@
 import * as THREE from 'three';
+import type { SceneLightRegistry } from './AsciiSurfaceMaterial';
 import { GlyphAtlasGenerator } from './GlyphAtlasGenerator';
-import { AuraPreset } from './EmissiveFxBuilder';
+import { AuraPreset, getAuraPresetSpec } from './EmissiveFxBuilder';
 import { FOLIAGE_GLYPH_CHARS } from './asciiMath';
 
 export interface GlyphParticleSystemOptions {
@@ -41,6 +42,7 @@ const PARTICLE_VERT = /* glsl */ `
   attribute float aColorTier; // 0.0 = #ffe082 gold, 1.0 = #ff8f1f amber, 2.0 = #c83e0b ember
 
   uniform float uTime;
+  uniform float uAuraMode;
   uniform vec3 uAnchorOffset;
   uniform vec3 uMoveVelocity;
   uniform vec3 uGoldColor;
@@ -61,7 +63,7 @@ const PARTICLE_VERT = /* glsl */ `
     float phase = aParams.z;
     float heightSpan = aParams.w;
 
-    float cycle = fract(uTime * speed * 0.32 + phase * 0.1591549);
+    float cycle = fract(uTime * speed * (uAuraMode > 1.5 && uAuraMode < 2.5 ? 0.62 : 0.32) + phase * 0.1591549);
     float angle = phase + uTime * speed * (aGroupTag < 0.5 ? 0.95 : 1.35);
 
     float radialExpand = aGroupTag < 0.5
@@ -72,17 +74,49 @@ const PARTICLE_VERT = /* glsl */ `
     float trailWeight = (0.042 + min(0.055, speedXZ * 0.0055)) * cycle * cycle;
 
     vec3 worldCenter = aOrbitCenter + uAnchorOffset;
-    worldCenter.x += cos(angle) * radialExpand - uMoveVelocity.x * trailWeight;
-    worldCenter.z += sin(angle) * radialExpand - uMoveVelocity.z * trailWeight;
-    worldCenter.y += cycle * heightSpan * (1.0 - min(0.28, speedXZ * 0.025));
+
+    if (uAuraMode > 1.5 && uAuraMode < 2.5) {
+      // LIGHTNING_ARC: jagged quantized zigzag bursts with fast strobe
+      float snap = floor(uTime * 16.0 + phase * 3.0);
+      float jagA = fract(sin(snap * 91.7 + phase * 17.3) * 43758.5453) - 0.5;
+      float jagB = fract(sin(snap * 63.1 + phase * 29.1) * 28461.913) - 0.5;
+      float arcAngle = angle + jagA * 0.85;
+      float arcRad = radialExpand * (0.86 + jagB * 0.48);
+      worldCenter.x += cos(arcAngle) * arcRad - uMoveVelocity.x * trailWeight;
+      worldCenter.z += sin(arcAngle) * arcRad - uMoveVelocity.z * trailWeight;
+      worldCenter.y += cycle * heightSpan * 1.05 + jagA * 0.14;
+    } else if (uAuraMode > 2.5 && uAuraMode < 3.5) {
+      // FROST_CRYSTAL: calm orbiting ice stars floating in gentle rings
+      float orbitAng = phase + uTime * speed * 0.68;
+      float orbitRad = radius * (1.02 + 0.18 * sin(uTime * 1.4 + phase * 2.0));
+      worldCenter.x += cos(orbitAng) * orbitRad - uMoveVelocity.x * trailWeight * 0.6;
+      worldCenter.z += sin(orbitAng) * orbitRad - uMoveVelocity.z * trailWeight * 0.6;
+      worldCenter.y += sin(uTime * 1.6 + phase * 2.3) * 0.34 + 0.25 * heightSpan;
+    } else if (uAuraMode > 3.5) {
+      // CELESTIAL_GOLD: slender straight ascending golden columns
+      float colAngle = phase + uTime * 0.12;
+      float colRad = radius * 0.92;
+      worldCenter.x += cos(colAngle) * colRad - uMoveVelocity.x * trailWeight * 0.4;
+      worldCenter.z += sin(colAngle) * colRad - uMoveVelocity.z * trailWeight * 0.4;
+      worldCenter.y += cycle * heightSpan * 1.48;
+    } else {
+      // SPECTRAL_BLUE (0) & GOLDEN_FLAME (1): swirling elemental flame rise
+      worldCenter.x += cos(angle) * radialExpand - uMoveVelocity.x * trailWeight;
+      worldCenter.z += sin(angle) * radialExpand - uMoveVelocity.z * trailWeight;
+      worldCenter.y += cycle * heightSpan * (1.0 - min(0.28, speedXZ * 0.025));
+    }
 
     float fadeIn = smoothstep(0.0, 0.18, cycle);
     float fadeOut = 1.0 - smoothstep(0.54, 1.0, cycle);
-    float env = fadeIn * (fadeOut * fadeOut);
-    float shimmer = 0.78 + 0.22 * sin(uTime * 6.8 + phase * 3.1);
+    float env = (uAuraMode > 2.5 && uAuraMode < 3.5)
+      ? (0.58 + 0.42 * sin(uTime * 2.4 + phase * 3.0))
+      : (fadeIn * (fadeOut * fadeOut));
+    float shimmer = (uAuraMode > 1.5 && uAuraMode < 2.5)
+      ? (0.45 + 0.55 * step(0.32, fract(sin(floor(uTime * 18.0) * 41.3 + phase * 11.7) * 43758.5453)))
+      : (0.78 + 0.22 * sin(uTime * 6.8 + phase * 3.1));
     vAlpha = env * shimmer;
 
-    // Color cools smoothly from gold core (#ffe082) -> amber (#ff8f1f) -> ember (#c83e0b) over particle life
+    // Color transitions smoothly from core -> mid -> outer over particle life
     vec3 baseTier = aColorTier < 0.5
       ? uGoldColor
       : (aColorTier < 1.5 ? uAmberColor : uEmberColor);
@@ -93,9 +127,10 @@ const PARTICLE_VERT = /* glsl */ `
     vec3 camUp    = vec3(viewMatrix[0][1], viewMatrix[1][1], viewMatrix[2][1]);
 
     float dynSize = aSize * smoothstep(0.0, 0.14, cycle) * (1.05 - cycle * 0.45);
+    float stretchY = uAuraMode > 3.5 ? 1.48 : 1.0;
     vec3 billboardPos = worldCenter
       + camRight * (position.x * dynSize)
-      + camUp * (position.y * dynSize);
+      + camUp * (position.y * dynSize * stretchY);
 
     gl_Position = projectionMatrix * viewMatrix * vec4(billboardPos, 1.0);
   }
@@ -410,6 +445,7 @@ export class GlyphParticleSystem {
       toneMapped: false,
       uniforms: {
         uTime: { value: 0 },
+        uAuraMode: { value: 1.0 },
         uAnchorOffset: { value: new THREE.Vector3(0, 0, 0) },
         uMoveVelocity: { value: new THREE.Vector3(0, 0, 0) },
         uGlyphAtlas: { value: options.atlas.surfaceTexture },
@@ -417,9 +453,9 @@ export class GlyphParticleSystem {
         uSceneDepthTexture: { value: null },
         uCompositeResolution: { value: new THREE.Vector2(1, 1) },
         uUseExternalDepth: { value: 0.0 },
-        uGoldColor: { value: new THREE.Color(1.24, 0.94, 0.34) },
-        uAmberColor: { value: new THREE.Color(1.16, 0.56, 0.12) },
-        uEmberColor: { value: new THREE.Color(0.92, 0.28, 0.06) },
+        uGoldColor: { value: new THREE.Color(1.38, 1.18, 0.68) },
+        uAmberColor: { value: new THREE.Color(1.26, 0.72, 0.18) },
+        uEmberColor: { value: new THREE.Color(1.08, 0.42, 0.08) },
       },
     });
     this.material.userData.usesSceneDepthOcclusion = true;
@@ -454,18 +490,14 @@ export class GlyphParticleSystem {
   }
 
   public setAuraPreset(preset: AuraPreset): void {
+    const spec = getAuraPresetSpec(preset);
     const gold = this.material.uniforms.uGoldColor.value as THREE.Color;
     const amber = this.material.uniforms.uAmberColor.value as THREE.Color;
     const ember = this.material.uniforms.uEmberColor.value as THREE.Color;
-    if (preset === 'GOLDEN_FLAME') {
-      gold.setRGB(1.24, 0.94, 0.34);
-      amber.setRGB(1.16, 0.56, 0.12);
-      ember.setRGB(0.92, 0.28, 0.06);
-    } else {
-      gold.setRGB(0.86, 1.18, 1.32);
-      amber.setRGB(0.38, 0.92, 1.24);
-      ember.setRGB(0.18, 0.54, 1.08);
-    }
+    this.material.uniforms.uAuraMode.value = spec.modeIndex;
+    gold.setRGB(spec.coreRgb[0], spec.coreRgb[1], spec.coreRgb[2]);
+    amber.setRGB(spec.midRgb[0], spec.midRgb[1], spec.midRgb[2]);
+    ember.setRGB(spec.outerRgb[0], spec.outerRgb[1], spec.outerRgb[2]);
   }
 
   public setWireframe(wireframe: boolean): void {
@@ -663,5 +695,401 @@ export class AtmosphericParticlesSystem {
       this.foliageAtlas.dispose();
     }
     this.group.clear();
+  }
+}
+
+const WISP_GLYPH_RAMP = ' *8#+A';
+
+const WISP_VERT = /* glsl */ `
+  attribute vec4 aWispOrbit;   // x: radius, y: speed, z: phase, w: verticalAmp
+  attribute vec4 aWispMeta;    // x: glyphIdx, y: size, z: tier (0=core, 1=halo, 2=tail), w: tailLag
+
+  uniform float uTime;
+  uniform vec3 uWispCenter;
+  uniform vec3 uWispVelocity;
+  uniform vec3 uCoreColor;
+  uniform vec3 uOuterColor;
+  uniform float uPulse;
+
+  varying vec2 vUv;
+  varying float vGlyphIdx;
+  varying float vAlpha;
+  varying vec3 vColor;
+
+  void main() {
+    vUv = uv;
+    vGlyphIdx = aWispMeta.x;
+
+    float radius = aWispOrbit.x;
+    float speed = aWispOrbit.y;
+    float phase = aWispOrbit.z;
+    float vAmp = aWispOrbit.w;
+    float tier = aWispMeta.z;
+    float tailLag = aWispMeta.w;
+
+    float ang = phase + uTime * speed;
+    float bob = sin(uTime * (speed * 0.85) + phase * 1.7) * vAmp;
+
+    vec3 localOffset = vec3(
+      cos(ang) * radius,
+      bob,
+      sin(ang * 1.15 + phase * 0.5) * radius
+    );
+
+    if (tier > 1.5) {
+      // Trailing wisp tail glyphs drift slightly behind motion and rise gently
+      float cycle = fract(uTime * 0.72 + tailLag);
+      localOffset *= (0.45 + cycle * 0.85);
+      localOffset -= uWispVelocity * (0.14 + cycle * 0.34);
+      localOffset.y += cycle * 0.42;
+      float env = smoothstep(0.0, 0.2, cycle) * (1.0 - smoothstep(0.45, 1.0, cycle));
+      vAlpha = env * (0.62 + 0.38 * sin(uTime * 7.5 + phase * 3.0));
+    } else if (tier > 0.5) {
+      // Mid orbital spirit shell
+      float shimmer = 0.74 + 0.26 * sin(uTime * 5.8 + phase * 2.9);
+      vAlpha = 0.86 * shimmer;
+    } else {
+      // Luminous core cluster
+      float corePulse = 0.88 + 0.12 * sin(uTime * 8.4 + phase * 3.7);
+      vAlpha = 0.98 * corePulse;
+    }
+
+    vec3 worldCenter = uWispCenter + localOffset;
+
+    vec3 camRight = vec3(viewMatrix[0][0], viewMatrix[1][0], viewMatrix[2][0]);
+    vec3 camUp = vec3(viewMatrix[0][1], viewMatrix[1][1], viewMatrix[2][1]);
+
+    float dynSize = aWispMeta.y * (0.92 + 0.14 * uPulse);
+    vec3 worldPos = worldCenter
+      + camRight * (position.x * dynSize)
+      + camUp * (position.y * dynSize);
+
+    float coreMix = tier < 0.5 ? 0.88 : (tier < 1.5 ? 0.36 : 0.12);
+    vColor = mix(uOuterColor, uCoreColor, coreMix) * (0.94 + 0.18 * uPulse);
+
+    gl_Position = projectionMatrix * viewMatrix * vec4(worldPos, 1.0);
+  }
+`;
+
+const WISP_FRAG = /* glsl */ `
+  precision highp float;
+
+  uniform sampler2D uGlyphAtlas;
+  uniform float uGlyphCount;
+  uniform sampler2D uSceneDepthTexture;
+  uniform vec2 uCompositeResolution;
+  uniform float uUseExternalDepth;
+
+  varying vec2 vUv;
+  varying float vGlyphIdx;
+  varying float vAlpha;
+  varying vec3 vColor;
+
+  void main() {
+    if (uUseExternalDepth > 0.5) {
+      vec2 screenUv = gl_FragCoord.xy / max(uCompositeResolution, vec2(1.0));
+      float sceneDepth = texture2D(uSceneDepthTexture, screenUv).r;
+      if (gl_FragCoord.z > sceneDepth + 0.00025) discard;
+    }
+
+    vec2 safeUv = mix(vec2(0.06), vec2(0.94), vUv);
+    float idx = floor(clamp(vGlyphIdx, 1.0, max(uGlyphCount - 1.0, 1.0)));
+    vec2 atlasUv = vec2((idx + safeUv.x) / max(uGlyphCount, 1.0), safeUv.y);
+    float raw = texture2D(uGlyphAtlas, atlasUv).r;
+    float mask = smoothstep(0.24, 0.58, raw);
+    float alpha = mask * vAlpha;
+    if (alpha < 0.04) discard;
+
+    gl_FragColor = vec4(vColor, clamp(alpha, 0.0, 0.98));
+  }
+`;
+
+export interface AsciiWillOTheWispOptions {
+  lightRegistry: SceneLightRegistry;
+  scene?: THREE.Scene;
+  lightId?: string;
+  anchorPosition: THREE.Vector3;
+  glyphCount?: number;
+  orbitRadiusX?: number;
+  orbitRadiusZ?: number;
+  orbitSpeed?: number;
+  verticalAmplitude?: number;
+  colorHex?: number;
+  lightDistance?: number;
+  lightIntensity?: number;
+  followSmoothing?: number;
+  seed?: number;
+  maxAnisotropy?: number;
+  isSoftwareGl?: boolean;
+}
+
+/**
+ * Dynamic floating ASCII Will-o'-the-Wisp (Video 5):
+ * - Single InstancedMesh draw call of ~28 glowing spiritual cyan-blue glyphs ('*', '8', '#', '+', 'A').
+ * - Follows a smooth Lissajous / orbital trajectory around an anchor or tracks a moving player at distance.
+ * - Registers and continuously updates a dynamic point light in SceneLightRegistry (distance 11.0, intensity 1.95)
+ *   so nearby walls, shoji screens, roofs, flagstones, and grass blades ignite their ASCII characters in real time.
+ * - Zero per-frame GC allocations in update().
+ */
+export class AsciiWillOTheWisp {
+  public readonly mesh: THREE.InstancedMesh;
+  public readonly lightId: string;
+
+  private readonly lightRegistry: SceneLightRegistry;
+  private readonly atlas: GlyphAtlasGenerator;
+  private readonly geometry: THREE.PlaneGeometry;
+  private readonly material: THREE.ShaderMaterial;
+  private readonly threeLight: THREE.PointLight | null;
+  private readonly sceneRef: THREE.Scene | null;
+
+  private readonly anchor = new THREE.Vector3();
+  private readonly followTarget = new THREE.Vector3();
+  private readonly worldPos = new THREE.Vector3();
+  private readonly prevWorldPos = new THREE.Vector3();
+  private readonly velocity = new THREE.Vector3();
+
+  private readonly orbitRadiusX: number;
+  private readonly orbitRadiusZ: number;
+  private readonly orbitSpeed: number;
+  private readonly verticalAmplitude: number;
+  private readonly baseLightIntensity: number;
+  private readonly followSmoothing: number;
+  private readonly phaseOffset: number;
+  private hasFollowTarget = false;
+  private initializedPos = false;
+  private disposed = false;
+
+  constructor(options: AsciiWillOTheWispOptions) {
+    this.lightRegistry = options.lightRegistry;
+    this.sceneRef = options.scene ?? null;
+    this.lightId = options.lightId ?? 'wispLight';
+    this.anchor.copy(options.anchorPosition);
+    this.followTarget.copy(options.anchorPosition);
+    this.worldPos.copy(options.anchorPosition);
+    this.prevWorldPos.copy(options.anchorPosition);
+
+    this.orbitRadiusX = options.orbitRadiusX ?? 2.35;
+    this.orbitRadiusZ = options.orbitRadiusZ ?? 1.85;
+    this.orbitSpeed = options.orbitSpeed ?? 0.58;
+    this.verticalAmplitude = options.verticalAmplitude ?? 0.42;
+    this.baseLightIntensity = options.lightIntensity ?? 1.95;
+    this.followSmoothing = options.followSmoothing ?? 1.85;
+
+    const seed = options.seed ?? 3107;
+    const rng = createSeededRng(seed);
+    this.phaseOffset = rng() * Math.PI * 2;
+
+    const glyphCount = Math.max(20, Math.min(36, options.glyphCount ?? 28));
+    this.atlas = GlyphAtlasGenerator.createSurfaceStripAtlas(
+      WISP_GLYPH_RAMP,
+      options.maxAnisotropy ?? 4,
+      700,
+      0.22,
+      false
+    );
+
+    this.geometry = new THREE.PlaneGeometry(1, 1);
+
+    // WISP_GLYPH_RAMP = ' *8#+A' => 1:'*', 2:'8', 3:'#', 4:'+', 5:'A'
+    const coreGlyphs = [2, 3, 1];
+    const haloGlyphs = [1, 4, 5, 3, 2];
+    const tailGlyphs = [4, 1, 5];
+
+    const orbits = new Float32Array(glyphCount * 4);
+    const metas = new Float32Array(glyphCount * 4);
+
+    const coreCount = Math.max(6, Math.round(glyphCount * 0.28));
+    const haloCount = Math.max(8, Math.round(glyphCount * 0.44));
+
+    for (let i = 0; i < glyphCount; i++) {
+      let tier = 0.0;
+      let rad: number;
+      let spd: number;
+      let vAmp: number;
+      let sz: number;
+      let glyphIdx: number;
+      let tailLag = 0.0;
+
+      if (i < coreCount) {
+        tier = 0.0;
+        rad = 0.03 + rng() * 0.11;
+        spd = 2.6 + rng() * 1.8;
+        vAmp = 0.06 + rng() * 0.08;
+        sz = 0.18 + rng() * 0.07;
+        glyphIdx = coreGlyphs[i % coreGlyphs.length];
+      } else if (i < coreCount + haloCount) {
+        tier = 1.0;
+        rad = 0.15 + rng() * 0.24;
+        spd = 1.5 + rng() * 1.5;
+        vAmp = 0.12 + rng() * 0.16;
+        sz = 0.14 + rng() * 0.065;
+        glyphIdx = haloGlyphs[i % haloGlyphs.length];
+      } else {
+        tier = 2.0;
+        rad = 0.08 + rng() * 0.18;
+        spd = 1.1 + rng() * 1.2;
+        vAmp = 0.10 + rng() * 0.12;
+        sz = 0.11 + rng() * 0.055;
+        glyphIdx = tailGlyphs[i % tailGlyphs.length];
+        tailLag = rng();
+      }
+
+      orbits[i * 4 + 0] = rad;
+      orbits[i * 4 + 1] = spd;
+      orbits[i * 4 + 2] = rng() * Math.PI * 2;
+      orbits[i * 4 + 3] = vAmp;
+
+      metas[i * 4 + 0] = glyphIdx;
+      metas[i * 4 + 1] = sz;
+      metas[i * 4 + 2] = tier;
+      metas[i * 4 + 3] = tailLag;
+    }
+
+    this.geometry.setAttribute('aWispOrbit', new THREE.InstancedBufferAttribute(orbits, 4));
+    this.geometry.setAttribute('aWispMeta', new THREE.InstancedBufferAttribute(metas, 4));
+
+    const colorHex = options.colorHex ?? 0x52c8ff;
+    const outerColor = new THREE.Color(colorHex).multiplyScalar(1.38);
+    const coreColor = new THREE.Color(0xd8f7ff).multiplyScalar(1.48);
+
+    this.material = new THREE.ShaderMaterial({
+      vertexShader: WISP_VERT,
+      fragmentShader: WISP_FRAG,
+      transparent: true,
+      depthTest: true,
+      depthWrite: false,
+      blending: THREE.AdditiveBlending,
+      toneMapped: false,
+      uniforms: {
+        uTime: { value: 0 },
+        uWispCenter: { value: this.worldPos.clone() },
+        uWispVelocity: { value: new THREE.Vector3(0, 0, 0) },
+        uCoreColor: { value: coreColor },
+        uOuterColor: { value: outerColor },
+        uPulse: { value: 1.0 },
+        uGlyphAtlas: { value: this.atlas.surfaceTexture },
+        uGlyphCount: { value: this.atlas.glyphCount },
+        uSceneDepthTexture: { value: null },
+        uCompositeResolution: { value: new THREE.Vector2(1, 1) },
+        uUseExternalDepth: { value: 0.0 },
+      },
+    });
+    this.material.userData.usesSceneDepthOcclusion = true;
+
+    this.mesh = new THREE.InstancedMesh(this.geometry, this.material, glyphCount);
+    this.mesh.frustumCulled = false;
+    this.mesh.renderOrder = 3;
+    this.mesh.userData.isAsciiOverlayLayer = true;
+    this.mesh.userData.skipNormalPass = true;
+
+    const identity = new THREE.Matrix4();
+    for (let i = 0; i < glyphCount; i++) {
+      this.mesh.setMatrixAt(i, identity);
+    }
+    this.mesh.instanceMatrix.needsUpdate = true;
+
+    const lightDistance = options.lightDistance ?? 11.0;
+    this.lightRegistry.registerPointLight({
+      id: this.lightId,
+      position: this.worldPos,
+      color: colorHex,
+      intensity: this.baseLightIntensity,
+      distance: lightDistance,
+      decay: 1.48,
+    });
+
+    if (this.sceneRef && !options.isSoftwareGl) {
+      this.threeLight = new THREE.PointLight(colorHex, this.baseLightIntensity * 6.5, lightDistance + 1.5, 1.55);
+      this.threeLight.position.copy(this.worldPos);
+      this.sceneRef.add(this.threeLight);
+    } else {
+      this.threeLight = null;
+    }
+  }
+
+  public setAnchor(x: number, y: number, z: number): void {
+    this.anchor.set(x, y, z);
+    this.hasFollowTarget = false;
+  }
+
+  public setFollowTarget(x: number, y: number, z: number): void {
+    this.followTarget.set(x, y, z);
+    this.hasFollowTarget = true;
+  }
+
+  public getWorldPosition(out: THREE.Vector3): THREE.Vector3 {
+    return out.copy(this.worldPos);
+  }
+
+  public setWireframe(wireframe: boolean): void {
+    this.material.wireframe = wireframe;
+  }
+
+  public update(dt: number, elapsedTime: number): void {
+    if (this.disposed) return;
+
+    const safeDt = Math.max(0.001, Math.min(dt, 0.05));
+    if (this.hasFollowTarget) {
+      const alpha = 1.0 - Math.exp(-this.followSmoothing * safeDt);
+      this.anchor.x += (this.followTarget.x - this.anchor.x) * alpha;
+      this.anchor.y += (this.followTarget.y - this.anchor.y) * alpha;
+      this.anchor.z += (this.followTarget.z - this.anchor.z) * alpha;
+    }
+
+    // Smooth 3D Lissajous orbital flight path (zero allocations)
+    const t = elapsedTime * this.orbitSpeed + this.phaseOffset;
+    const targetX = this.anchor.x + Math.sin(t) * this.orbitRadiusX;
+    const targetZ = this.anchor.z + Math.sin(t * 2.0 + 0.65) * this.orbitRadiusZ * 0.72 + Math.cos(t * 0.75) * this.orbitRadiusZ * 0.45;
+    const targetY =
+      this.anchor.y +
+      Math.sin(t * 1.65 + 0.4) * this.verticalAmplitude +
+      Math.cos(t * 0.85) * (this.verticalAmplitude * 0.35);
+
+    if (!this.initializedPos) {
+      this.worldPos.set(targetX, targetY, targetZ);
+      this.prevWorldPos.copy(this.worldPos);
+      this.velocity.set(0, 0, 0);
+      this.initializedPos = true;
+    } else {
+      this.prevWorldPos.copy(this.worldPos);
+      this.worldPos.set(targetX, targetY, targetZ);
+      const invDt = 1.0 / safeDt;
+      this.velocity.set(
+        (this.worldPos.x - this.prevWorldPos.x) * invDt,
+        (this.worldPos.y - this.prevWorldPos.y) * invDt,
+        (this.worldPos.z - this.prevWorldPos.z) * invDt
+      );
+    }
+
+    // Gentle organic pulsation around baseLightIntensity (default 1.95)
+    const pulse =
+      1.0 +
+      Math.sin(elapsedTime * 3.1 + this.phaseOffset) * 0.12 +
+      Math.sin(elapsedTime * 7.4 + this.phaseOffset * 1.9) * 0.05;
+
+    this.material.uniforms.uTime.value = elapsedTime;
+    (this.material.uniforms.uWispCenter.value as THREE.Vector3).copy(this.worldPos);
+    (this.material.uniforms.uWispVelocity.value as THREE.Vector3).copy(this.velocity);
+    this.material.uniforms.uPulse.value = pulse;
+
+    const liveIntensity = this.baseLightIntensity * pulse;
+    this.lightRegistry.updatePointLight(this.lightId, this.worldPos, liveIntensity);
+
+    if (this.threeLight) {
+      this.threeLight.position.copy(this.worldPos);
+      this.threeLight.intensity = liveIntensity * 6.5;
+    }
+  }
+
+  public dispose(): void {
+    if (this.disposed) return;
+    this.disposed = true;
+    this.lightRegistry.updatePointLight(this.lightId, undefined, 0);
+    if (this.threeLight && this.sceneRef) {
+      this.sceneRef.remove(this.threeLight);
+    }
+    this.geometry.dispose();
+    this.material.dispose();
+    this.atlas.dispose();
   }
 }

@@ -27,6 +27,10 @@ const _q = new THREE.Quaternion();
 const _up = new THREE.Vector3(0, 1, 0);
 
 const DISSOLVE_PARTICLE_POOL = 96;
+const BLOOD_DECAL_POOL = 64;
+const BLOOD_DECAL_LIFETIME = 14.0;
+const BLOOD_DECAL_FADE_START = 10.0;
+const TO_ASCII_WAVE_DURATION = 0.68;
 const PROJECTILE_TRAIL_SEGMENTS = 4;
 
 function makeBoxMatrix(
@@ -67,6 +71,22 @@ interface EnemyVisualSlot {
   telegraphCircleMat: THREE.ShaderMaterial;
   telegraphLineMesh: THREE.Mesh;
   telegraphLineMat: THREE.ShaderMaterial;
+  asciiConvertProgress: number;
+  asciiConvertSpeed: number;
+  lastObservedHp: number;
+}
+
+interface BloodDecalSlot {
+  active: boolean;
+  x: number;
+  y: number;
+  z: number;
+  rotY: number;
+  scale: number;
+  age: number;
+  maxLife: number;
+  glyphIndex: number;
+  shade: number;
 }
 
 interface DissolveParticle {
@@ -103,6 +123,7 @@ interface SharedEnemyGeometries {
   projectileOrb: THREE.BufferGeometry;
   projectileRing: THREE.BufferGeometry;
   dissolveQuad: THREE.BufferGeometry;
+  bloodQuad: THREE.BufferGeometry;
 }
 
 function createDashedCircleTelegraphMaterial(): THREE.ShaderMaterial {
@@ -311,6 +332,8 @@ function buildSharedEnemyGeometries(): SharedEnemyGeometries {
   const projectileOrb = new THREE.OctahedronGeometry(0.26, 0);
   const projectileRing = new THREE.TorusGeometry(0.4, 0.035, 5, 6);
   const dissolveQuad = new THREE.PlaneGeometry(0.34, 0.34);
+  const bloodQuad = new THREE.PlaneGeometry(0.58, 0.58);
+  bloodQuad.rotateX(-Math.PI * 0.5);
 
   return {
     juggernautArmor,
@@ -329,6 +352,7 @@ function buildSharedEnemyGeometries(): SharedEnemyGeometries {
     projectileOrb,
     projectileRing,
     dissolveQuad,
+    bloodQuad,
   };
 }
 
@@ -371,6 +395,17 @@ export class EnemySystem {
   private readonly dissolveGlyphAttr: THREE.InstancedBufferAttribute;
   private readonly dissolveAlphaAttr: THREE.InstancedBufferAttribute;
   private readonly dissolveParticles: DissolveParticle[];
+
+  // Pooled ground ASCII blood splatter decals ('@' and '0' in crimson 0xd91424, zero-GC)
+  private readonly bloodAtlas: GlyphAtlasGenerator;
+  private readonly bloodMesh: THREE.InstancedMesh;
+  private readonly bloodMat: THREE.ShaderMaterial;
+  private readonly bloodGlyphAttr: THREE.InstancedBufferAttribute;
+  private readonly bloodAlphaAttr: THREE.InstancedBufferAttribute;
+  private readonly bloodDecals: BloodDecalSlot[];
+  private nextBloodSlot = 0;
+  private activeBloodCount = 0;
+  private bloodNeedsUpload = false;
 
   private lastPublishedStatsKey = '';
   private disposed = false;
@@ -538,6 +573,106 @@ export class EnemySystem {
     this.projectileTrailMesh.instanceMatrix.needsUpdate = true;
     if (this.projectileTrailMesh.instanceColor) this.projectileTrailMesh.instanceColor.needsUpdate = true;
     this.group.add(this.projectileTrailMesh);
+
+    // Pooled 64-quad ASCII ground blood decals ('@' and '0' in crimson 0xd91424, Vídeo 2 00:08-00:14)
+    this.bloodAtlas = new GlyphAtlasGenerator({
+      ramp: ' @0',
+      glyphWidth: 48,
+      glyphHeight: 64,
+      fontWeight: 800,
+    });
+    this.bloodMat = new THREE.ShaderMaterial({
+      transparent: true,
+      depthWrite: false,
+      side: THREE.DoubleSide,
+      polygonOffset: true,
+      polygonOffsetFactor: -4,
+      polygonOffsetUnits: -4,
+      toneMapped: false,
+      uniforms: {
+        uAtlas: { value: this.bloodAtlas.surfaceTexture },
+        uGlyphCount: { value: 3.0 },
+        uBloodColor: { value: new THREE.Color(0xd91424) },
+      },
+      vertexShader: /* glsl */ `
+        attribute float aGlyphIndex;
+        attribute float aAlpha;
+        varying vec2 vUv;
+        varying float vGlyph;
+        varying float vAlpha;
+        varying vec3 vColor;
+        void main() {
+          vUv = uv;
+          vGlyph = aGlyphIndex;
+          vAlpha = aAlpha;
+          #ifdef USE_INSTANCING_COLOR
+            vColor = instanceColor;
+          #else
+            vColor = vec3(1.0);
+          #endif
+          vec4 worldPos = modelMatrix * instanceMatrix * vec4(position, 1.0);
+          gl_Position = projectionMatrix * viewMatrix * worldPos;
+        }
+      `,
+      fragmentShader: /* glsl */ `
+        precision highp float;
+        uniform sampler2D uAtlas;
+        uniform float uGlyphCount;
+        uniform vec3 uBloodColor;
+        varying vec2 vUv;
+        varying float vGlyph;
+        varying float vAlpha;
+        varying vec3 vColor;
+        void main() {
+          if (vAlpha <= 0.01) discard;
+          if (vUv.x < 0.06 || vUv.x > 0.94 || vUv.y < 0.05 || vUv.y > 0.95) discard;
+          vec2 inset = (vUv - vec2(0.06, 0.05)) / vec2(0.88, 0.90);
+          vec2 uv = vec2((floor(vGlyph + 0.5) + mix(0.06, 0.94, inset.x)) / max(uGlyphCount, 1.0), mix(0.06, 0.94, inset.y));
+          float mask = smoothstep(0.24, 0.58, texture2D(uAtlas, uv).r);
+          float a = mask * vAlpha;
+          if (a < 0.03) discard;
+          vec3 col = uBloodColor * vColor * 1.28;
+          gl_FragColor = vec4(col, clamp(a, 0.0, 0.96));
+        }
+      `,
+    });
+    this.bloodMesh = new THREE.InstancedMesh(
+      this.geometries.bloodQuad,
+      this.bloodMat,
+      BLOOD_DECAL_POOL
+    );
+    this.bloodMesh.frustumCulled = false;
+    this.bloodMesh.visible = false;
+    this.bloodMesh.renderOrder = 3;
+    this.bloodMesh.userData.skipNormalPass = true;
+    this.bloodMesh.userData.skipWaterReflection = true;
+
+    this.bloodGlyphAttr = new THREE.InstancedBufferAttribute(new Float32Array(BLOOD_DECAL_POOL), 1);
+    this.bloodAlphaAttr = new THREE.InstancedBufferAttribute(new Float32Array(BLOOD_DECAL_POOL), 1);
+    this.bloodMesh.geometry.setAttribute('aGlyphIndex', this.bloodGlyphAttr);
+    this.bloodMesh.geometry.setAttribute('aAlpha', this.bloodAlphaAttr);
+    for (let i = 0; i < BLOOD_DECAL_POOL; i++) {
+      _mat4.makeScale(0, 0, 0);
+      this.bloodMesh.setMatrixAt(i, _mat4);
+      _tmpColor.setRGB(1.0, 1.0, 1.0);
+      this.bloodMesh.setColorAt(i, _tmpColor);
+    }
+    this.bloodMesh.instanceMatrix.needsUpdate = true;
+    if (this.bloodMesh.instanceColor) this.bloodMesh.instanceColor.needsUpdate = true;
+    this.group.add(this.bloodMesh);
+
+    this.bloodDecals = Array.from({ length: BLOOD_DECAL_POOL }, () => ({
+      active: false,
+      x: 0,
+      y: -100,
+      z: 0,
+      rotY: 0,
+      scale: 1,
+      age: 0,
+      maxLife: BLOOD_DECAL_LIFETIME,
+      glyphIndex: 1,
+      shade: 1,
+    }));
   }
 
   private createEnemyVisualSlot(
@@ -641,6 +776,9 @@ export class EnemySystem {
       telegraphCircleMat,
       telegraphLineMesh,
       telegraphLineMat,
+      asciiConvertProgress: 1.0,
+      asciiConvertSpeed: 1.0 / TO_ASCII_WAVE_DURATION,
+      lastObservedHp: -1,
     };
   }
 
@@ -714,8 +852,84 @@ export class EnemySystem {
 
   public spawnTestWave(centerX: number, centerZ: number, facingYaw: number): EnemyRuntimeState[] {
     const spawned = this.combat.spawnTestWave(centerX, centerZ, facingYaw, this.groundSampler);
+    for (let i = 0; i < spawned.length; i++) {
+      const slot = this.slots[spawned[i].poolIndex];
+      if (slot) {
+        slot.asciiConvertProgress = 0.0;
+        slot.asciiConvertSpeed = 1.0 / TO_ASCII_WAVE_DURATION;
+      }
+    }
     this.emitStatsIfChanged(true);
     return spawned;
+  }
+
+  /**
+   * Triggers a "To ASCII" spatial conversion wave (`uAsciiConvert: 0.0 -> 1.0`) across a specific
+   * enemy slot or all active enemies.
+   */
+  public triggerToAsciiWave(slotIndex?: number, duration = TO_ASCII_WAVE_DURATION): void {
+    const speed = 1.0 / Math.max(0.15, duration);
+    if (typeof slotIndex === 'number') {
+      const slot = this.slots[slotIndex];
+      if (slot) {
+        slot.asciiConvertProgress = 0.0;
+        slot.asciiConvertSpeed = speed;
+      }
+      return;
+    }
+    for (let i = 0; i < this.slots.length; i++) {
+      if (this.combat.enemies[i]?.active) {
+        this.slots[i].asciiConvertProgress = 0.0;
+        this.slots[i].asciiConvertSpeed = speed;
+      }
+    }
+  }
+
+  /**
+   * Emits pooled ground-lying crimson ASCII blood splatter decals (`@` and `0` in `0xd91424`)
+   * at `y = groundY + 0.03` that persist and slowly fade after ~14s (zero-GC).
+   */
+  public spawnBloodSplatter(x: number, z: number, count = 4): void {
+    if (this.disposed) return;
+    for (let i = 0; i < count; i++) {
+      const slotIdx = this.nextBloodSlot;
+      this.nextBloodSlot = (this.nextBloodSlot + 1) % BLOOD_DECAL_POOL;
+      const d = this.bloodDecals[slotIdx];
+
+      const angle = ((slotIdx * 2.39996) + i * 1.17) % (Math.PI * 2);
+      const radius = 0.22 + ((slotIdx * 37 + i * 53) % 100) * 0.0145;
+      const bx = x + Math.cos(angle) * radius;
+      const bz = z + Math.sin(angle) * radius;
+      const by = this.groundSampler(bx, bz) + 0.085;
+
+      d.active = true;
+      d.x = bx;
+      d.y = by;
+      d.z = bz;
+      d.rotY = ((slotIdx * 71 + i * 19) % 360) * (Math.PI / 180);
+      d.scale = 0.62 + ((slotIdx * 29 + i * 13) % 100) * 0.0068;
+      d.age = 0;
+      d.maxLife = BLOOD_DECAL_LIFETIME + ((slotIdx % 5) - 2) * 0.5;
+      // 1 = '@', 2 = '0' in ' @0' strip atlas
+      d.glyphIndex = (slotIdx + i) % 2 === 0 ? 1 : 2;
+      d.shade = 0.84 + ((slotIdx * 17) % 100) * 0.0028;
+
+      _dummy.position.set(d.x, d.y, d.z);
+      _dummy.rotation.set(0, d.rotY, 0);
+      _dummy.scale.setScalar(d.scale);
+      _dummy.updateMatrix();
+      this.bloodMesh.setMatrixAt(slotIdx, _dummy.matrix);
+      this.bloodGlyphAttr.setX(slotIdx, d.glyphIndex);
+      this.bloodAlphaAttr.setX(slotIdx, 0.94);
+      _tmpColor.setRGB(d.shade, d.shade * 0.92, d.shade * 0.95);
+      this.bloodMesh.setColorAt(slotIdx, _tmpColor);
+    }
+    this.bloodMesh.visible = true;
+    this.bloodNeedsUpload = true;
+  }
+
+  public getActiveBloodCount(): number {
+    return this.activeBloodCount;
   }
 
   public handlePlayerSpellCast(payload: SpellCastPayload, callbacks?: CombatCallbacks): number {
@@ -751,10 +965,20 @@ export class EnemySystem {
   private wrapCallbacks(callbacks?: CombatCallbacks): CombatCallbacks {
     return {
       onEnemyHit: (ev) => {
+        this.spawnBloodSplatter(ev.x, ev.z, ev.heavy ? 5 : 3);
+        const slot = this.slots[ev.enemy.poolIndex];
+        if (slot) {
+          slot.lastObservedHp = ev.enemy.hp;
+        }
         callbacks?.onEnemyHit?.(ev);
       },
       onEnemyKilled: (enemy, totalDefeated) => {
         const spec = ENEMY_ARCHETYPE_SPECS[enemy.archetype];
+        this.spawnBloodSplatter(enemy.x, enemy.z, 8);
+        this.triggerToAsciiWave(enemy.poolIndex, 0.45);
+        if (this.slots[enemy.poolIndex]) {
+          this.slots[enemy.poolIndex].lastObservedHp = 0;
+        }
         this.spawnDissolveBurst(enemy.x, enemy.y, enemy.z, spec.accentColorHex, 24);
         this.eventBus?.emit('combat:enemyKilled', {
           archetype: enemy.archetype,
@@ -805,8 +1029,19 @@ export class EnemySystem {
         slot.root.visible = false;
         slot.telegraphCircleMesh.visible = false;
         slot.telegraphLineMesh.visible = false;
+        slot.lastObservedHp = -1;
         continue;
       }
+
+      // Catch direct damage applied outside player callbacks (e.g. Crimson Allies)
+      if (slot.lastObservedHp >= 0 && e.hp < slot.lastObservedHp) {
+        const killed = e.hp <= 0;
+        this.spawnBloodSplatter(e.x, e.z, killed ? 8 : 4);
+        if (killed) {
+          this.triggerToAsciiWave(i, 0.45);
+        }
+      }
+      slot.lastObservedHp = e.hp;
 
       const spec = ENEMY_ARCHETYPE_SPECS[e.archetype];
       slot.root.visible = true;
@@ -856,12 +1091,16 @@ export class EnemySystem {
         }
       }
 
-      // Hit-flash (crisp glowing ASCII flash for 0.11s) + 0.5s character-cell dissolve
+      // Hit-flash (crisp glowing ASCII flash for 0.11s) + 0.5s character-cell dissolve + To-ASCII sweep
       const flashRatio = e.hitFlashTimer > 0 ? e.hitFlashTimer / ENEMY_HIT_FLASH_DURATION : 0;
       const dissolve = e.state === 'dissolving' ? e.dissolveProgress : 0;
+      if (slot.asciiConvertProgress < 1.0) {
+        slot.asciiConvertProgress = Math.min(1.0, slot.asciiConvertProgress + dt * slot.asciiConvertSpeed);
+      }
       for (let m = 0; m < slot.materials.length; m++) {
         slot.materials[m].setHitFlash(flashRatio, 0xfff1c9);
         slot.materials[m].setDissolve(dissolve);
+        slot.materials[m].setAsciiConvert(slot.asciiConvertProgress);
       }
 
       // Diegetic enemy HP bar billboarding camera
@@ -984,6 +1223,45 @@ export class EnemySystem {
       if (this.dissolveMesh.instanceColor) this.dissolveMesh.instanceColor.needsUpdate = true;
     }
 
+    // Step pooled ground ASCII blood splatter decals ('@' and '0' fading slowly after ~14s, zero-GC)
+    let aliveBlood = 0;
+    let bloodChanged = this.bloodNeedsUpload;
+    for (let i = 0; i < BLOOD_DECAL_POOL; i++) {
+      const d = this.bloodDecals[i];
+      if (!d.active) continue;
+      d.age += particleDt;
+      if (d.age >= d.maxLife) {
+        d.active = false;
+        _mat4.makeScale(0, 0, 0);
+        this.bloodMesh.setMatrixAt(i, _mat4);
+        this.bloodAlphaAttr.setX(i, 0);
+        bloodChanged = true;
+        continue;
+      }
+      aliveBlood++;
+      const fadeSpan = Math.max(0.5, d.maxLife - BLOOD_DECAL_FADE_START);
+      const alpha =
+        d.age <= BLOOD_DECAL_FADE_START
+          ? 0.94
+          : 0.94 * Math.max(0, 1.0 - (d.age - BLOOD_DECAL_FADE_START) / fadeSpan);
+      if (d.age > BLOOD_DECAL_FADE_START) {
+        this.bloodAlphaAttr.setX(i, alpha);
+        bloodChanged = true;
+      }
+    }
+    this.activeBloodCount = aliveBlood;
+    if (bloodChanged) {
+      this.bloodNeedsUpload = false;
+      this.bloodMesh.instanceMatrix.needsUpdate = true;
+      this.bloodGlyphAttr.needsUpdate = true;
+      this.bloodAlphaAttr.needsUpdate = true;
+      if (this.bloodMesh.instanceColor) this.bloodMesh.instanceColor.needsUpdate = true;
+      this.bloodMesh.visible = aliveBlood > 0;
+    }
+    if (typeof document !== 'undefined') {
+      document.body.dataset.bloodDecals = String(aliveBlood);
+    }
+
     this.emitStatsIfChanged(false);
     void _up;
     void ENEMY_DISSOLVE_DURATION;
@@ -1016,6 +1294,7 @@ export class EnemySystem {
       this.slots[i].telegraphLineMat.wireframe = wireframe;
     }
     this.projectileMat.wireframe = wireframe;
+    this.bloodMat.wireframe = wireframe;
   }
 
   public dispose(): void {
@@ -1039,6 +1318,9 @@ export class EnemySystem {
     this.projectileTrailMesh.geometry.dispose();
     this.projectileTrailMat.dispose();
     this.dissolveMat.dispose();
+    this.bloodMesh.dispose();
+    this.bloodMat.dispose();
+    this.bloodAtlas.dispose();
 
     const geoValues = Object.values(this.geometries) as THREE.BufferGeometry[];
     for (let i = 0; i < geoValues.length; i++) {

@@ -68,6 +68,21 @@ export interface RenderStats {
  * (or #000402 Matrix) dark void, smoothly compresses post-ASCII bloomed HDR highlights,
  * and applies subtle edge vignette.
  */
+const DIMENSIONAL_SLICE_EVENT = 'kuroji:dimensionalSlice';
+
+/**
+ * Fires the post-ASCII Dimensional Slash screen-slice glitch from any scene or controller
+ * without coupling directly to the Renderer instance.
+ */
+export function requestDimensionalSlice(duration = 0.42): void {
+  if (typeof window === 'undefined') return;
+  window.dispatchEvent(
+    new CustomEvent<{ duration: number }>(DIMENSIONAL_SLICE_EVENT, {
+      detail: { duration },
+    })
+  );
+}
+
 const FinalAsciiOutputShader = {
   uniforms: {
     tDiffuse: { value: null as THREE.Texture | null },
@@ -79,6 +94,8 @@ const FinalAsciiOutputShader = {
     uExposure: { value: DEFAULT_FINAL_GRADE_CONFIG.exposure },
     uTime: { value: 0.0 },
     uChromaticAberration: { value: 0.0 },
+    uSliceGlitch: { value: 0.0 },
+    uSliceSeed: { value: 0.0 },
   },
   vertexShader: /* glsl */ `
     varying vec2 vUv;
@@ -99,8 +116,16 @@ const FinalAsciiOutputShader = {
     uniform float uExposure;
     uniform float uTime;
     uniform float uChromaticAberration;
+    uniform float uSliceGlitch;
+    uniform float uSliceSeed;
 
     varying vec2 vUv;
+
+    float sliceHash21(vec2 p) {
+      p = fract(p * vec2(127.1, 311.7));
+      p += dot(p, p + 34.43);
+      return fract(p.x * p.y);
+    }
 
     vec3 softHdrShoulder(vec3 x) {
       float peak = max(x.r, max(x.g, x.b));
@@ -113,16 +138,69 @@ const FinalAsciiOutputShader = {
     }
 
     void main() {
-      vec2 centered = vUv - 0.5;
+      vec2 sampleUv = vUv;
+      float sliceEdgeGlow = 0.0;
+      float sliceChromaBoost = 0.0;
+      float sliceBlockHue = 0.0;
+
+      if (uSliceGlitch > 0.001) {
+        // Irregular rectangular fracture grid (Video 1, 00:12): 7x9 primary tiles + staggered horizontal strips
+        vec2 gridCoord = vUv * vec2(7.0, 9.0);
+        float rowIdx = floor(gridCoord.y);
+        float rowJitter = sliceHash21(vec2(rowIdx, uSliceSeed * 1.37)) * 1.45;
+        vec2 irregularCoord = vec2(gridCoord.x + rowJitter, gridCoord.y);
+        vec2 blockId = floor(irregularCoord);
+        vec2 blockLocal = fract(irregularCoord);
+
+        // Secondary wider horizontal slash strips for asymmetric fractured panels
+        float stripScale = mix(2.5, 4.5, sliceHash21(vec2(rowIdx + 11.3, uSliceSeed)));
+        vec2 wideBlockId = floor(vec2(vUv.x * stripScale + rowJitter * 0.5, rowIdx));
+
+        float hSelect = sliceHash21(blockId + vec2(uSliceSeed * 3.1, uSliceSeed * 1.7));
+        float hWide = sliceHash21(wideBlockId + vec2(uSliceSeed * 5.3, 2.9));
+        float activeTile = step(0.48, hSelect);
+        float activeWide = step(0.68, hWide);
+        float activeMask = max(activeTile, activeWide);
+
+        float dirX = sliceHash21(blockId + vec2(17.3, uSliceSeed * 2.1)) * 2.0 - 1.0;
+        float dirY = sliceHash21(blockId + vec2(uSliceSeed * 4.7, 29.1)) * 2.0 - 1.0;
+        float wideShiftX = (sliceHash21(wideBlockId + vec2(41.2, uSliceSeed)) * 2.0 - 1.0) * activeWide;
+
+        vec2 displacement = vec2(
+          (dirX * 0.072 * activeTile + wideShiftX * 0.095),
+          dirY * 0.036 * activeTile
+        ) * uSliceGlitch;
+
+        sampleUv = clamp(vUv + displacement, 0.001, 0.999);
+
+        // Razor-thin border seam & chromatic split along cut block edges
+        float borderX = min(blockLocal.x, 1.0 - blockLocal.x);
+        float borderY = min(blockLocal.y, 1.0 - blockLocal.y);
+        float borderMask = (1.0 - smoothstep(0.0, 0.016, borderX)) + (1.0 - smoothstep(0.0, 0.018, borderY));
+        sliceEdgeGlow = clamp(borderMask, 0.0, 1.0) * activeMask * uSliceGlitch;
+        sliceChromaBoost = (0.006 * activeMask + 0.012 * sliceEdgeGlow) * uSliceGlitch;
+        sliceBlockHue = hSelect;
+      }
+
+      vec2 centered = sampleUv - 0.5;
+      float totalChroma = uChromaticAberration + sliceChromaBoost;
       vec3 rawSample;
-      if (uChromaticAberration > 0.0001) {
-        vec2 offset = centered * uChromaticAberration;
-        float r = texture2D(tDiffuse, clamp(vUv + offset, 0.0, 1.0)).r;
-        float g = texture2D(tDiffuse, vUv).g;
-        float b = texture2D(tDiffuse, clamp(vUv - offset, 0.0, 1.0)).b;
+      if (totalChroma > 0.0001) {
+        vec2 chromaDir = uSliceGlitch > 0.001
+          ? normalize(centered + vec2(0.35, 0.05)) * totalChroma
+          : centered * totalChroma;
+        float r = texture2D(tDiffuse, clamp(sampleUv + chromaDir, 0.0, 1.0)).r;
+        float g = texture2D(tDiffuse, sampleUv).g;
+        float b = texture2D(tDiffuse, clamp(sampleUv - chromaDir, 0.0, 1.0)).b;
         rawSample = vec3(r, g, b);
       } else {
-        rawSample = texture2D(tDiffuse, vUv).rgb;
+        rawSample = texture2D(tDiffuse, sampleUv).rgb;
+      }
+
+      if (sliceEdgeGlow > 0.001) {
+        // Subtle dimensional magenta/cyan edge highlight along fractured slice seams
+        vec3 seamColor = mix(vec3(0.45, 1.05, 1.35), vec3(1.35, 0.24, 0.86), step(0.5, sliceBlockHue));
+        rawSample += seamColor * sliceEdgeGlow * 0.18;
       }
 
       vec3 linearHdr = max(rawSample * uExposure, vec3(0.0));
@@ -237,10 +315,14 @@ export class Renderer {
   private chromaticPulseTimer = -1;
   private chromaticPulseDuration = 0.30;
   private chromaticPulseStrength = 0.0;
+  private sliceGlitchTimer = -1;
+  private sliceGlitchDuration = 0.42;
+  private sliceGlitchSeed = 1.0;
   private lastRenderTime = 0;
 
   private readonly onContextLostHandler: (e: Event) => void;
   private readonly onContextRestoredHandler: () => void;
+  private readonly onDimensionalSliceHandler: (e: Event) => void;
 
   constructor(container: HTMLElement, backgroundHex: number = 0x030508) {
     this.backgroundHex = backgroundHex;
@@ -372,8 +454,16 @@ export class Renderer {
       this.contextLost = false;
     };
 
+    this.onDimensionalSliceHandler = (e: Event) => {
+      const detail = (e as CustomEvent<{ duration?: number }>).detail;
+      this.triggerDimensionalSlice(typeof detail?.duration === 'number' ? detail.duration : 0.42);
+    };
+
     dom.addEventListener('webglcontextlost', this.onContextLostHandler);
     dom.addEventListener('webglcontextrestored', this.onContextRestoredHandler);
+    if (typeof window !== 'undefined') {
+      window.addEventListener(DIMENSIONAL_SLICE_EVENT, this.onDimensionalSliceHandler);
+    }
   }
 
   public getRenderMode(): RenderMode {
@@ -420,6 +510,19 @@ export class Renderer {
     this.chromaticPulseTimer = 0.0;
     this.asciiFinalPass.uniforms.uChromaticAberration.value = this.chromaticPulseStrength;
     this.legacyFinalPass.uniforms.uChromaticAberration.value = this.chromaticPulseStrength;
+  }
+
+  public triggerDimensionalSlice(duration = 0.42): void {
+    this.sliceGlitchDuration = Math.max(0.12, duration);
+    this.sliceGlitchTimer = 0.0;
+    this.sliceGlitchSeed = (this.sliceGlitchSeed + 7.31) % 97.0 + 1.0;
+    this.asciiFinalPass.uniforms.uSliceGlitch.value = 1.0;
+    this.asciiFinalPass.uniforms.uSliceSeed.value = this.sliceGlitchSeed;
+    this.legacyFinalPass.uniforms.uSliceGlitch.value = 1.0;
+    this.legacyFinalPass.uniforms.uSliceSeed.value = this.sliceGlitchSeed;
+    if (typeof document !== 'undefined') {
+      document.body.dataset.sliceGlitch = '1.00';
+    }
   }
 
   public setManualGlitchIntensity(intensity: number): void {
@@ -590,6 +693,26 @@ export class Renderer {
     }
     this.asciiFinalPass.uniforms.uChromaticAberration.value = chroma;
     this.legacyFinalPass.uniforms.uChromaticAberration.value = chroma;
+
+    let sliceLevel = 0.0;
+    if (this.sliceGlitchTimer >= 0) {
+      this.sliceGlitchTimer += dt;
+      const t = Math.min(1.0, this.sliceGlitchTimer / this.sliceGlitchDuration);
+      if (t >= 1.0) {
+        this.sliceGlitchTimer = -1;
+        sliceLevel = 0.0;
+      } else {
+        // Hold crisp fracture peak on initial slash frames then smoothly decay to 0.0
+        const decay = Math.pow(1.0 - t, 1.45);
+        const stepPulse = 0.86 + 0.14 * Math.sin(t * Math.PI * 5.0);
+        sliceLevel = Math.max(0.0, Math.min(1.0, decay * stepPulse));
+      }
+      if (typeof document !== 'undefined') {
+        document.body.dataset.sliceGlitch = sliceLevel > 0.001 ? sliceLevel.toFixed(2) : '0';
+      }
+    }
+    this.asciiFinalPass.uniforms.uSliceGlitch.value = sliceLevel;
+    this.legacyFinalPass.uniforms.uSliceGlitch.value = sliceLevel;
   }
 
   public render(scene: THREE.Scene, camera: THREE.Camera, elapsedTime: number): void {
@@ -669,6 +792,9 @@ export class Renderer {
     const dom = this.webgl.domElement;
     dom.removeEventListener('webglcontextlost', this.onContextLostHandler);
     dom.removeEventListener('webglcontextrestored', this.onContextRestoredHandler);
+    if (typeof window !== 'undefined') {
+      window.removeEventListener(DIMENSIONAL_SLICE_EVENT, this.onDimensionalSliceHandler);
+    }
 
     this.asciiBloomPass.dispose();
     this.asciiFinalPass.dispose();

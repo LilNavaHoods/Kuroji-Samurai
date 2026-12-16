@@ -7,8 +7,10 @@ import {
 } from '../../core/EventBus';
 import { InputManager } from '../../engine/InputManager';
 import { CameraUpdateContext, ThirdPersonCamera } from '../../engine/ThirdPersonCamera';
+import type { AllySummonSystem } from '../../entities/AllySummonSystem';
 import type { AsciiSpellVfx } from '../../graphics/AsciiSpellVfx';
 import type { SlashTrailHandle } from '../../graphics/EmissiveFxBuilder';
+import { requestDimensionalSlice } from '../../graphics/Renderer';
 import {
   SPELL_DEFINITIONS,
   SpellCooldownMap,
@@ -44,6 +46,7 @@ export interface PlayerControllerOptions {
   groundHeightSampler?: (x: number, z: number) => number;
   slashFx?: SlashTrailHandle;
   spellVfx?: AsciiSpellVfx;
+  allySummon?: AllySummonSystem;
   locationMetadataResolver?: (
     x: number,
     y: number,
@@ -69,6 +72,7 @@ export class PlayerController {
   private readonly groundHeightSampler?: (x: number, z: number) => number;
   private readonly slashFx?: SlashTrailHandle;
   private readonly spellVfx?: AsciiSpellVfx;
+  private readonly allySummon?: AllySummonSystem;
   private readonly locationMetadataResolver?: PlayerControllerOptions['locationMetadataResolver'];
   private readonly spellCooldowns: SpellCooldownMap = createInitialSpellCooldowns();
 
@@ -99,6 +103,7 @@ export class PlayerController {
     this.groundHeightSampler = options.groundHeightSampler;
     this.slashFx = options.slashFx;
     this.spellVfx = options.spellVfx;
+    this.allySummon = options.allySummon;
     this.locationMetadataResolver = options.locationMetadataResolver;
 
     this.combatTelemetryScratch = {
@@ -106,7 +111,7 @@ export class PlayerController {
       comboStep: 0,
       dashCooldownRatio: 0,
       dashReady: true,
-      cameraFov: 48,
+      cameraFov: this.thirdPersonCamera.getFov(),
       spells: this.spellCooldowns,
       activeSpell: null,
     };
@@ -227,8 +232,9 @@ export class PlayerController {
       const fx = Math.sin(yaw);
       const fz = Math.cos(yaw);
       this.stateMachine.notifyCastAbility();
-      this.spellVfx?.castFlameCurtain(pos, yaw);
-      this.thirdPersonCamera.addShake(0.14, 0.24);
+      this.spellVfx?.castDimensionalSlash(pos, yaw);
+      requestDimensionalSlice(0.42);
+      this.thirdPersonCamera.addShake(0.16, 0.26);
       this.eventBus.emit('combat:spellCast', {
         type: 'flame_curtain',
         origin: { x: pos.x, y: pos.y, z: pos.z },
@@ -276,11 +282,20 @@ export class PlayerController {
       return true;
     }
 
-    // key === 'runeNova' ([R])
+    // key === 'runeNova' ([R]) — Crimson Summon Portal & 2 Autonomous Crimson Allies
+    const aimYaw = this.resolveCursorAimYaw();
+    if (aimYaw !== undefined) this.movement.setFacingYaw(aimYaw);
     const yaw = this.movement.yaw;
     this.stateMachine.notifyCastAbility();
-    this.spellVfx?.castRuneNova(pos);
-    this.thirdPersonCamera.addShake(0.08, 0.24);
+    if (this.allySummon) {
+      this.allySummon.summon(pos, yaw);
+    } else {
+      this.spellVfx?.castCrimsonPortal(
+        { x: pos.x + Math.sin(yaw) * 2.1, y: pos.y, z: pos.z + Math.cos(yaw) * 2.1 },
+        yaw
+      );
+    }
+    this.thirdPersonCamera.addShake(0.12, 0.24);
     this.eventBus.emit('combat:spellCast', {
       type: 'rune_nova',
       origin: { x: pos.x, y: pos.y, z: pos.z },
