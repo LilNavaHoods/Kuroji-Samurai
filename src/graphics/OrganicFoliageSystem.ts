@@ -120,12 +120,14 @@ function createOverlappingCharacterTuftGeometry(): THREE.BufferGeometry {
   const indices: number[] = [];
 
   const cards = [
-    { ox: 0.0, oz: 0.0, width: 0.082, height: 0.60, subSeed: 0.0 },
-    { ox: -0.125, oz: 0.088, width: 0.074, height: 0.52, subSeed: 1.0 },
-    { ox: 0.120, oz: -0.084, width: 0.070, height: 0.46, subSeed: 2.0 },
-    { ox: -0.058, oz: -0.118, width: 0.076, height: 0.55, subSeed: 3.0 },
-    { ox: 0.078, oz: 0.112, width: 0.068, height: 0.44, subSeed: 4.0 },
-    { ox: -0.132, oz: -0.034, width: 0.070, height: 0.40, subSeed: 5.0 },
+    { ox: 0.0, oz: 0.0, width: 0.078, height: 0.66, subSeed: 0.0 },
+    { ox: -0.14, oz: 0.095, width: 0.070, height: 0.56, subSeed: 1.0 },
+    { ox: 0.135, oz: -0.092, width: 0.068, height: 0.50, subSeed: 2.0 },
+    { ox: -0.068, oz: -0.132, width: 0.074, height: 0.60, subSeed: 3.0 },
+    { ox: 0.088, oz: 0.128, width: 0.066, height: 0.48, subSeed: 4.0 },
+    { ox: -0.155, oz: -0.038, width: 0.068, height: 0.44, subSeed: 5.0 },
+    { ox: 0.158, oz: 0.044, width: 0.072, height: 0.54, subSeed: 6.0 },
+    { ox: 0.022, oz: -0.148, width: 0.064, height: 0.42, subSeed: 7.0 },
   ];
 
   let vOffset = 0;
@@ -227,7 +229,7 @@ const CHAR_GRASS_VERT = /* glsl */ `
     float sway = (waveA + waveB + flutter) * 0.19 * uWindIntensity * bend;
 
     // Slight natural fan tilt per sub-card so overlapping dense blades visibly layer into a continuous carpet
-    float fanLean = (aCardParams.z - 2.5) * 0.036 * vHeightT;
+    float fanLean = (aCardParams.z - 3.5) * 0.034 * vHeightT;
 
     // Smooth physical radial deflection around player position
     vec2 away = worldBase.xz - uPlayerPos.xz;
@@ -337,17 +339,19 @@ const CHAR_GRASS_FRAG = /* glsl */ `
         float falloff = pow(1.0 - normDist * normDist, 2.0);
         float atten = falloff / (1.0 + pow(dist, max(uPointLightDecay[i], 1.0)) * 0.14);
         vec3 pCol = uPointLightColor[i];
-        lighting += pCol * atten * (0.55 + vHeightT * 0.85);
-        float nearLight = 1.0 - smoothstep(0.55, maxDist * 0.65, dist);
-        pointTipGlow += pCol * atten * nearLight * 0.36;
+        float pLum = dot(pCol, vec3(0.28, 0.58, 0.14));
+        vec3 grassLightCol = mix(pCol, vec3(pLum * 0.92, pLum * 1.05, pLum * 0.72), 0.55);
+        lighting += grassLightCol * atten * (0.42 + vHeightT * 0.58);
+        float nearLight = 1.0 - smoothstep(0.55, maxDist * 0.62, dist);
+        pointTipGlow += grassLightCol * atten * nearLight * 0.15;
       }
     }
 
-    float tipMask = smoothstep(0.46, 1.0, vHeightT);
-    vec3 coolRim = mix(vec3(0.16, 0.34, 0.24), uHemiSkyColor, 0.35) * tipMask * 0.09;
-    vec3 linearLit = max(albedo * lighting * rootAo * 1.15 + coolRim + pointTipGlow * tipMask, vec3(0.0));
-    // Display-space curve keeps olive-emerald tones readable under both moonlight and warm lanterns
-    vec3 lit = min(pow(linearLit, vec3(0.76)), vec3(0.84));
+    float tipMask = smoothstep(0.42, 1.0, vHeightT);
+    vec3 coolRim = vec3(0.18, 0.22, 0.11) * tipMask * 0.07;
+    vec3 linearLit = max(albedo * lighting * rootAo * 1.12 + coolRim + pointTipGlow * tipMask, vec3(0.0));
+    // Display-space curve keeps lush nocturnal olive-khaki tones velvety and natural against black stone
+    vec3 lit = min(pow(linearLit, vec3(0.80)), vec3(0.68));
 
     // Distance fade into calibrated atmospheric fog
     float distFade = 1.0 - exp(-uFogDensity * uFogDensity * vViewDist * vViewDist * 1.15);
@@ -505,8 +509,8 @@ const CHAR_CANOPY_FRAG = /* glsl */ `
       }
     }
 
-    vec3 moonRim = vec3(0.22, 0.48, 0.56) * pow(crownLight, 2.0) * 0.11;
-    vec3 lit = min(albedo * lighting * 0.76 + moonRim, vec3(0.42));
+    vec3 moonRim = vec3(0.32, 0.50, 0.46) * pow(crownLight, 1.8) * 0.14;
+    vec3 lit = min(albedo * lighting * 0.92 + moonRim, vec3(0.58));
     float distFade = 1.0 - exp(-uFogDensity * uFogDensity * vViewDist * vViewDist * 0.95);
     vec3 finalCol = mix(lit, vec3(0.0005, 0.001, 0.0018), clamp(distFade, 0.0, 0.92));
 
@@ -558,18 +562,18 @@ export class CharacterGrassField {
       uniforms: {
         uFoliageAtlas: { value: this.foliageAtlas.screenTexture },
         uAtlasCount: { value: FOLIAGE_GLYPH_CHARS.length },
-        uGlyphMode: { value: 0.0 },
+        uGlyphMode: { value: 1.0 },
         uSceneDepthTexture: { value: null },
         uCompositeResolution: { value: new THREE.Vector2(1, 1) },
         uUseExternalDepth: { value: 0.0 },
         uTime: { value: 0.0 },
         uWindIntensity: { value: 1.0 },
-        uBladeScale: { value: 1.08 },
-        uMaxDistance: { value: options.maxDrawDistance ?? 44.0 },
+        uBladeScale: { value: 1.04 },
+        uMaxDistance: { value: options.maxDrawDistance ?? 46.0 },
         uPlayerPos: { value: new THREE.Vector3(0, -100, 0) },
         uPlayerDeflectRadius: { value: 2.15 },
-        uBaseColor: { value: new THREE.Color(options.baseColorHex ?? 0x16261a) },
-        uTipColor: { value: new THREE.Color(options.tipColorHex ?? 0x5c7d4c) },
+        uBaseColor: { value: new THREE.Color(options.baseColorHex ?? 0x16200d) },
+        uTipColor: { value: new THREE.Color(options.tipColorHex ?? 0x6b7c42) },
         ...makeLightUniforms(this.lightRegistry),
       },
     });
@@ -750,8 +754,8 @@ export class CharacterCanopyCloud {
         uWindIntensity: { value: 0.85 },
         uGlyphScale: { value: options.glyphScale ?? 0.22 },
         uMaxDistance: { value: options.maxDrawDistance ?? 90.0 },
-        uBaseColor: { value: new THREE.Color(options.baseColorHex ?? 0x091a1f) },
-        uTipColor: { value: new THREE.Color(options.tipColorHex ?? 0x2a5a64) },
+        uBaseColor: { value: new THREE.Color(options.baseColorHex ?? 0x12241e) },
+        uTipColor: { value: new THREE.Color(options.tipColorHex ?? 0x5a8272) },
         uMinHeightY: { value: options.minHeightY ?? 2.6 },
         uHeightSpanY: { value: options.heightSpanY ?? 2.8 },
         ...makeLightUniforms(this.lightRegistry),

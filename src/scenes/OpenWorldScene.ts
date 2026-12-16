@@ -155,7 +155,7 @@ export class OpenWorldScene implements IGameScene {
     radius: 0.55,
   };
   private readonly combatCallbacks: CombatCallbacks;
-  private auraPreset: AuraPreset = 'GOLDEN_FLAME';
+  private auraPreset: AuraPreset = 'SPECTRAL_BLUE';
   private activeDialogue: NpcDialoguePayload | null = null;
   private lastPromptKey = '';
   private currentWindSpeed = 1.0;
@@ -176,18 +176,18 @@ export class OpenWorldScene implements IGameScene {
     this.interactionSfx = options.interactionSfx;
 
     this.scene = new THREE.Scene();
-    this.scene.background = new THREE.Color(0x050b12);
-    this.fog = new THREE.FogExp2(0x050b12, 0.0095);
+    this.scene.background = new THREE.Color(0x010203);
+    this.fog = new THREE.FogExp2(0x010203, 0.011);
     this.scene.fog = this.fog;
 
     // 1. Deterministic Heightfield
     this.heightfield = new TerrainHeightfield(this.worldSeed);
 
     // 2. Nocturnal Moonlight & Light Registry
-    this.hemiLight = new THREE.HemisphereLight(0x74a4cc, 0x1f3040, 1.08);
+    this.hemiLight = new THREE.HemisphereLight(0x324f6b, 0x0a1018, 0.68);
     this.scene.add(this.hemiLight);
 
-    this.moonLight = new THREE.DirectionalLight(0xc8e4ff, 2.05);
+    this.moonLight = new THREE.DirectionalLight(0xa8c8e6, 1.38);
     this.moonLight.position.set(-22, 34, -18);
     if (!options.isSoftwareGl) {
       this.moonLight.castShadow = true;
@@ -214,9 +214,9 @@ export class OpenWorldScene implements IGameScene {
     this.pbrTextures = new ProceduralTextureLibrary({ maxAnisotropy: maxAniso, size: 512 });
 
     this.lightRegistry = new SceneLightRegistry();
-    this.lightRegistry.setDirectionalLight(new THREE.Vector3(-22, 34, -18), 0xc8e4ff, 2.05);
-    this.lightRegistry.setHemisphereLight(0x74a4cc, 0x1f3040, 1.08);
-    this.lightRegistry.setFog(0x050b12, this.fog.density);
+    this.lightRegistry.setDirectionalLight(new THREE.Vector3(-22, 34, -18), 0xa8c8e6, 1.38);
+    this.lightRegistry.setHemisphereLight(0x324f6b, 0x0a1018, 0.68);
+    this.lightRegistry.setFog(0x010203, this.fog.density);
 
     // Dynamic warm lantern pool synced to both Three.js lights and SceneLightRegistry
     for (let i = 0; i < MAX_DYNAMIC_LANTERN_LIGHTS; i++) {

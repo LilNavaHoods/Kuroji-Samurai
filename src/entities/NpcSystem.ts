@@ -349,12 +349,12 @@ export function createSharedNpcRigResources(
         lightRegistry,
         preset: 'npcSilver',
         pbrSet: clothPbr,
-        normalScale: 1.08,
-        tileScale: [24, 26],
-        underlayStrength: 0.72,
-        lumScale: 0.96,
-        contrast: 1.54,
-        gamma: 0.78,
+        normalScale: 1.05,
+        tileScale: [18, 22],
+        underlayStrength: 0.16,
+        lumScale: 1.04,
+        contrast: 1.56,
+        gamma: 0.80,
         side: THREE.DoubleSide,
       }),
       guardian: new AsciiSurfaceMaterial({
@@ -362,12 +362,12 @@ export function createSharedNpcRigResources(
         lightRegistry,
         preset: 'npcCrimson',
         pbrSet: clothPbr,
-        normalScale: 1.08,
-        tileScale: [24, 26],
-        underlayStrength: 0.72,
-        lumScale: 0.96,
-        contrast: 1.54,
-        gamma: 0.78,
+        normalScale: 1.05,
+        tileScale: [18, 22],
+        underlayStrength: 0.16,
+        lumScale: 1.04,
+        contrast: 1.56,
+        gamma: 0.80,
         side: THREE.DoubleSide,
       }),
       merchant: new AsciiSurfaceMaterial({
@@ -375,12 +375,12 @@ export function createSharedNpcRigResources(
         lightRegistry,
         preset: 'npcEmerald',
         pbrSet: clothPbr,
-        normalScale: 1.08,
-        tileScale: [24, 26],
-        underlayStrength: 0.72,
-        lumScale: 0.96,
-        contrast: 1.54,
-        gamma: 0.78,
+        normalScale: 1.05,
+        tileScale: [18, 22],
+        underlayStrength: 0.16,
+        lumScale: 1.04,
+        contrast: 1.56,
+        gamma: 0.80,
         side: THREE.DoubleSide,
       }),
       hermit: new AsciiSurfaceMaterial({
@@ -388,12 +388,12 @@ export function createSharedNpcRigResources(
         lightRegistry,
         preset: 'npcSilver',
         pbrSet: clothPbr,
-        normalScale: 1.08,
+        normalScale: 1.05,
         accentColor: 0x4d748a,
         accentStrength: 0.82,
-        tileScale: [24, 26],
-        underlayStrength: 0.72,
-        lumScale: 0.92,
+        tileScale: [18, 22],
+        underlayStrength: 0.16,
+        lumScale: 0.98,
         side: THREE.DoubleSide,
       }),
     },
@@ -492,7 +492,7 @@ export function instantiateArticulatedNpcRig(
 
   let haloMesh: THREE.Mesh | undefined;
   let haloBaseY: number | undefined;
-  if (archetype === 'guardian' || archetype === 'monk') {
+  if (archetype === 'guardian' || archetype === 'monk' || archetype === 'merchant') {
     haloBaseY = archetype === 'guardian' ? 0.74 : 0.68;
     haloMesh = new THREE.Mesh(res.haloGeo, res.haloMat);
     haloMesh.position.set(0, haloBaseY, 0);

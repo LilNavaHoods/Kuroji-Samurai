@@ -420,32 +420,30 @@ void main() {
     odoshiMod = ((rowParity > 0.5 ? 0.13 : -0.09) + (seam - 0.5) * 0.10) * effOdoshi;
   }
 
-  // Rich PBR-shaded solid surface base (Grainrad surface-texture model: solid volume + crisp ASCII overlay)
+  // Deep velvet ink-black solid volume underlay (linear 0.008 -> true dark charcoal in sRGB so ASCII typography pops like reference videos)
   vec3 litSurface = tintedAlbedo * (totalLight * foldAO + vec3(effEmissive * zoneGlowGain)) + rimLight;
-  float solidSpec = pow(max(dot(N, Hdir), 1e-4), mix(20.0, 56.0, effMetallic)) * (0.28 + effMetallic * 0.72);
-  vec3 metallicHighlight = mix(uDirLightColor, effRimColor, 0.45) * solidSpec * (0.35 + uWetSpecularity * 0.65);
+  float solidSpec = pow(max(dot(N, Hdir), 1e-4), mix(22.0, 56.0, effMetallic)) * (0.24 + effMetallic * 0.68);
+  vec3 metallicHighlight = mix(uDirLightColor, effRimColor, 0.45) * solidSpec * (0.28 + uWetSpecularity * 0.55);
 
-  vec3 baseUnderlay = mix(effUnderlayColor, tintedAlbedo * 0.42, clamp(uUnderlayStrength, 0.0, 1.0));
-  float solidFillWeight = effZoneId > 0.5 ? 0.62 : 0.46;
+  vec3 baseUnderlay = mix(effUnderlayColor, tintedAlbedo * 0.06, clamp(uUnderlayStrength, 0.0, 1.0));
+  float solidFillWeight = effZoneId > 0.5 ? 0.045 : 0.014;
   vec3 materialUnderlay =
-    baseUnderlay * (0.52 + 0.48 * (ambientLight + directLight * 0.55 + pointLightSum * 0.60)) * mix(1.0, foldAO, 0.78) +
-    litSurface * (solidFillWeight * clamp(uUnderlayStrength + 0.25, 0.25, 1.0) * clamp(uLumScale, 0.35, 1.25)) +
-    metallicHighlight +
-    specLight * (0.28 * clamp(uLumScale, 0.35, 1.25));
+    baseUnderlay * (0.35 + 0.35 * (ambientLight + directLight * 0.25 + pointLightSum * 0.35)) * mix(1.0, foldAO, 0.88) +
+    litSurface * (solidFillWeight * clamp(uUnderlayStrength + 0.06, 0.04, 0.42) * clamp(uLumScale, 0.25, 1.15));
 
   if (effZoneId > 2.5 && effZoneId < 3.5) {
-    // Aged Gold: burnished metallic lacquer with crisp specular crest
+    // Aged Gold: burnished metallic lacquer with crisp specular crest (hat rim, obi sash)
     float metalSpec = pow(max(dot(N, Hdir), 1e-4), 32.0) * 0.92 + fresnel * 0.58;
-    vec3 deepGold = vec3(0.46, 0.28, 0.05);
-    vec3 midGold = vec3(0.86, 0.62, 0.16);
-    vec3 brightGold = vec3(1.0, 0.90, 0.44);
-    float goldShade = clamp(ndotl * 0.74 + hemiMix * 0.36 + metalSpec * 0.65 + effEmissive * 0.55, 0.0, 1.28);
+    vec3 deepGold = vec3(0.42, 0.26, 0.04);
+    vec3 midGold = vec3(0.90, 0.68, 0.16);
+    vec3 brightGold = vec3(1.0, 0.92, 0.42);
+    float goldShade = clamp(ndotl * 0.72 + hemiMix * 0.38 + metalSpec * 0.65 + effEmissive * 0.55, 0.0, 1.28);
     vec3 metalBase = mix(deepGold, midGold, clamp(goldShade, 0.0, 1.0));
-    metalBase = mix(metalBase, brightGold, smoothstep(0.56, 1.10, goldShade));
-    metalBase += effRimColor * fresnel * 0.38;
-    materialUnderlay = min(metalBase, vec3(1.02));
+    metalBase = mix(metalBase, brightGold, smoothstep(0.54, 1.08, goldShade));
+    metalBase += effRimColor * fresnel * 0.36;
+    materialUnderlay = min(metalBase, vec3(1.04));
   } else {
-    float underlayCap = effZoneId > 0.5 ? 0.76 : 0.52;
+    float underlayCap = effZoneId > 0.5 ? 0.068 : 0.008;
     materialUnderlay = min(materialUnderlay, vec3(underlayCap));
   }
 
@@ -457,15 +455,16 @@ void main() {
     terrainBreakup = (org - 0.56) * 0.44 + (micro - 0.5) * 0.18;
   }
 
-  // Calibrated luminance respects PBR albedo contrast + soft highlight knee + fold relief
-  float rawLuma = dot(litSurface, vec3(0.2126, 0.7152, 0.0722));
-  float kneeLuma = uClothFolds > 0.0001 ? rawLuma / (1.0 + rawLuma * 0.36) : rawLuma;
-  float warmBoost = clamp(warmEnergy * 0.20, 0.0, 0.24);
-  float reliefBoost = edgeRelief * 0.30 * (0.35 + 0.65 * clarity);
-  float foldLumaShift = uClothFolds > 0.0001 ? (foldCrestPos * 0.24 - foldTrough * 0.62) * uFoldContrast : 0.0;
+  // Calibrated luminance respects PBR albedo contrast + specular glint + soft highlight knee + fold relief
+  vec3 glyphLitSurface = litSurface + metallicHighlight * 0.42 + specLight * 0.32;
+  float rawLuma = dot(glyphLitSurface, vec3(0.2126, 0.7152, 0.0722));
+  float kneeLuma = uClothFolds > 0.0001 ? rawLuma / (1.0 + rawLuma * 0.30) : rawLuma;
+  float warmBoost = clamp(warmEnergy * 0.24, 0.0, 0.28);
+  float reliefBoost = edgeRelief * 0.32 * (0.38 + 0.62 * clarity);
+  float foldLumaShift = uClothFolds > 0.0001 ? (foldCrestPos * 0.24 - foldTrough * 0.52) * uFoldContrast : 0.0;
   float baseCalibrated = pow(max(kneeLuma, 1e-4), uGamma) * uContrast;
   float calibratedLuma = clamp(
-    mix(baseCalibrated * 0.82, baseCalibrated + warmBoost + reliefBoost, 0.45 + 0.55 * clarity) +
+    mix(baseCalibrated * 0.86, baseCalibrated + warmBoost + reliefBoost, 0.50 + 0.50 * clarity) +
       foldLumaShift +
       polarWeave +
       odoshiMod +
@@ -475,7 +474,7 @@ void main() {
     1.0
   );
 
-  // Grainrad-style Ordered Bayer 4x4 dithering across glyph ramp [uMinGlyph, uMaxGlyph]
+  // Ordered Bayer 4x4 dithering across glyph ramp [uMinGlyph, uMaxGlyph]
   float maxAllowedIdx = max(uGlyphCount - 1.0, 0.0);
   float minIdx = clamp(floor(uMinGlyph), 0.0, maxAllowedIdx);
   float maxIdx = clamp(floor(uMaxGlyph), minIdx, maxAllowedIdx);
@@ -484,47 +483,47 @@ void main() {
   float ditheredLuma = clamp(calibratedLuma + bayerOffset, 0.0, 0.9999);
   float glyphIndex = minIdx + floor(ditheredLuma * bandSpan);
 
-  // Safe inner UV inset prevents mipmap bleeding across neighboring glyphs + Grainrad cell separation
-  vec2 safeLocalUv = mix(vec2(0.05), vec2(0.95), localUv);
+  // Safe inner UV inset prevents mipmap bleeding across neighboring glyphs + crisp terminal cell separation
+  vec2 safeLocalUv = mix(vec2(0.055), vec2(0.945), localUv);
   vec2 atlasUv = vec2((glyphIndex + safeLocalUv.x) / max(uGlyphCount, 1.0), safeLocalUv.y);
 
   float rawMask = texture2D(uGlyphAtlas, atlasUv).r;
-  float effSharpness = uGlyphSharpness * (0.50 + 0.50 * clarity);
-  float edgeHalf = mix(0.22, 0.042, clamp(effSharpness, 0.0, 1.0));
-  vec2 cellMargin = smoothstep(vec2(0.0), vec2(0.042), localUv) * smoothstep(vec2(0.0), vec2(0.042), 1.0 - localUv);
-  float cellFrame = mix(1.0, cellMargin.x * cellMargin.y, smoothstep(0.68, 0.96, effSharpness) * 0.52);
-  float glyphMask = smoothstep(0.48 - edgeHalf, 0.48 + edgeHalf, rawMask) * cellFrame;
+  float effSharpness = clamp(uGlyphSharpness * (0.62 + 0.38 * clarity), 0.0, 1.0);
+  float edgeHalf = mix(0.20, 0.036, effSharpness);
+  vec2 cellMargin = smoothstep(vec2(0.0), vec2(0.045), localUv) * smoothstep(vec2(0.0), vec2(0.045), 1.0 - localUv);
+  float cellFrame = mix(1.0, cellMargin.x * cellMargin.y, smoothstep(0.60, 0.94, effSharpness) * 0.62);
+  float glyphMask = smoothstep(0.45 - edgeHalf, 0.45 + edgeHalf, rawMask) * cellFrame;
 
   // Temperature-tinted glyph ink scaled by value hierarchy (uLumScale)
   float warmMix = clamp(warmEnergy * 0.95, 0.0, 1.0);
-  vec3 coolInkTint = vec3(0.92, 0.97, 1.05);
-  vec3 warmInkTint = vec3(1.12, 0.95, 0.74);
-  vec3 tempTint = effZoneId > 0.5 ? mix(vec3(1.0), warmInkTint, warmMix * 0.35) : mix(coolInkTint, warmInkTint, warmMix);
+  vec3 coolInkTint = vec3(0.92, 0.97, 1.04);
+  vec3 warmInkTint = vec3(1.12, 0.94, 0.72);
+  vec3 tempTint = effZoneId > 0.5 ? mix(vec3(1.0), warmInkTint, warmMix * 0.32) : mix(coolInkTint, warmInkTint, warmMix);
 
-  vec3 edgeInkLift = mix(effRimColor, vec3(1.0, 0.86, 0.64), warmMix * 0.55) * (edgeRelief * 0.26);
-  vec3 inkRaw = ((litSurface * 1.44 + tintedAlbedo * (0.20 + effEmissive * 0.65 * zoneGlowGain) + edgeInkLift) * tempTint) * uLumScale;
+  vec3 edgeInkLift = mix(effRimColor, vec3(1.0, 0.86, 0.64), warmMix * 0.52) * (edgeRelief * 0.28);
+  vec3 inkRaw = ((litSurface * 1.62 + tintedAlbedo * (0.24 + effEmissive * 0.68 * zoneGlowGain) + edgeInkLift) * tempTint) * uLumScale;
 
   // Crimson Lacquer warm edge shift (deep scarlet core -> amber-orange highlight on plate edges)
   if (effZoneId > 0.5 && effZoneId < 1.5) {
     float plateEdge = clamp(edgeRelief * 0.85 + fresnel * 0.65, 0.0, 1.0);
-    vec3 crimsonInk = mix(vec3(0.96, 0.20, 0.14), vec3(1.0, 0.62, 0.20), plateEdge);
-    inkRaw = mix(inkRaw, crimsonInk * (0.68 + 0.44 * calibratedLuma) * zoneGlowGain, 0.62);
+    vec3 crimsonInk = mix(vec3(0.96, 0.22, 0.16), vec3(1.0, 0.62, 0.24), plateEdge);
+    inkRaw = mix(inkRaw, crimsonInk * (0.72 + 0.42 * calibratedLuma) * zoneGlowGain, 0.62);
   } else if (effZoneId > 1.5 && effZoneId < 2.5) {
     // Indigo Steel metallic cyan-blue horizontal rows
     float rowShine = clamp(edgeRelief * 0.65 + fresnel * 0.55 + ndotl * 0.35, 0.0, 1.0);
-    vec3 indigoInk = mix(vec3(0.22, 0.56, 0.92), vec3(0.46, 0.90, 1.0), rowShine);
-    inkRaw = mix(inkRaw, indigoInk * (0.64 + 0.46 * calibratedLuma) * zoneGlowGain, 0.64);
+    vec3 indigoInk = mix(vec3(0.24, 0.58, 0.94), vec3(0.50, 0.92, 1.0), rowShine);
+    inkRaw = mix(inkRaw, indigoInk * (0.68 + 0.44 * calibratedLuma) * zoneGlowGain, 0.64);
   } else if (effZoneId > 3.5) {
     // Dark Iron crisp silver-white highlights on illuminated ridges
     float ridge = clamp(ndotl * 0.7 + fresnel * 0.75 + edgeRelief * 0.7, 0.0, 1.0);
-    vec3 ironInk = mix(vec3(0.32, 0.40, 0.52), vec3(0.94, 0.97, 1.0), ridge);
-    inkRaw = mix(inkRaw, ironInk * (0.58 + 0.50 * calibratedLuma), 0.52);
+    vec3 ironInk = mix(vec3(0.34, 0.42, 0.54), vec3(0.95, 0.98, 1.0), ridge);
+    inkRaw = mix(inkRaw, ironInk * (0.62 + 0.48 * calibratedLuma), 0.52);
   }
 
-  // Allow warm point lights / flaming blade to gently lift darkened stones in close proximity
-  vec3 localWarmLift = pointLightSum * tintedAlbedo * (0.48 * warmMix);
-  float inkCap = effZoneId > 0.5 && effZoneId < 2.5 ? min(1.06, 0.92 + 0.08 * zoneGlowGain) : 0.94;
-  vec3 inkColor = min(inkRaw + localWarmLift, vec3(inkCap));
+  // Allow dynamic point lights (Will-o'-the-Wisp, warm lanterns) to lift nearby ASCII characters cleanly
+  vec3 localPointLift = pointLightSum * tintedAlbedo * (0.42 + 0.22 * warmMix);
+  float inkCap = effZoneId > 0.5 && effZoneId < 2.5 ? min(1.08, 0.96 + 0.08 * zoneGlowGain) : 1.04;
+  vec3 inkColor = min(inkRaw + localPointLift, vec3(inkCap));
 
   vec3 composed;
   if (effZoneId > 2.5 && effZoneId < 3.5) {
@@ -533,13 +532,13 @@ void main() {
     vec3 shadowGlyphInk = vec3(0.28, 0.16, 0.02);
     composed = mix(materialUnderlay, shadowGlyphInk, glyphMask * shadowMask * 0.52);
   } else {
-    float inkPresence = smoothstep(0.01, 0.075, calibratedLuma + warmBoost * 0.35 + effEmissive * 0.25) * (0.55 + 0.45 * clarity);
-    // Subtle dark recess around glyph strokes gives engraved/printed tactile depth on solid armor
-    vec3 recessedBase = materialUnderlay * mix(1.0, 0.78, (1.0 - glyphMask) * clarity * 0.45);
-    float glyphBlend = clamp(glyphMask * inkPresence * (effZoneId > 0.5 ? 0.88 : 0.78), 0.0, 0.92);
+    float inkPresence = smoothstep(0.012, 0.085, calibratedLuma + warmBoost * 0.35 + effEmissive * 0.25) * (0.62 + 0.38 * clarity);
+    // Deep ink-black recess around glyph strokes so every ASCII letter reads with crisp terminal clarity
+    vec3 recessedBase = materialUnderlay * mix(1.0, 0.42, (1.0 - glyphMask) * clarity * 0.78);
+    float glyphBlend = clamp(glyphMask * inkPresence * 0.98, 0.0, 0.98);
     composed = mix(recessedBase, inkColor, glyphBlend);
     if (puddleMask > 0.01) {
-      composed += puddleReflectSum * (0.38 + 0.42 * glyphMask);
+      composed += puddleReflectSum * (glyphMask * 0.48);
     }
   }
 

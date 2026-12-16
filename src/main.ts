@@ -57,7 +57,7 @@ const _camUp = new THREE.Vector3();
  * Grainrad-style StudioWorkbench, and clean SurvivalHUD.
  */
 export function mountAsciiEngine(container: HTMLElement): AsciiEngineHandle {
-  const renderer = new Renderer(container, 0x030508);
+  const renderer = new Renderer(container, 0x010203);
   const eventBus = new EventBus<KurojiEventMap>();
   const input = new InputManager();
   input.attach(window, renderer.webgl.domElement, document);

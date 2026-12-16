@@ -55,7 +55,7 @@ import {
 } from './asciiMath';
 
 export const CHUNK_SIZE = 32;
-export const DEFAULT_FOG_DENSITY = 0.0135;
+export const DEFAULT_FOG_DENSITY = 0.0155;
 export const DEFAULT_WIND_INTENSITY = 1.0;
 
 function createSeededRandom(seed: number): () => number {
@@ -256,8 +256,8 @@ const _bladeLightPos = new THREE.Vector3();
 const _courtyardCamCtx: CameraUpdateContext = {};
 const HERO_ORIGIN = new THREE.Vector3(0.0, 0.0, 0.2);
 const SHRINE_ORIGIN = new THREE.Vector3(4.2, 0.0, -6.2);
-const POND_ORIGIN = new THREE.Vector3(4.3, 0.025, 3.3);
-const POND_RADIUS = 4.15;
+const POND_ORIGIN = new THREE.Vector3(3.4, 0.025, 2.8);
+const POND_RADIUS = 3.85;
 const TREE_ORIGIN = new THREE.Vector3(-6.4, 0.0, -0.4);
 
 function distToSegment2D(
@@ -311,10 +311,10 @@ export function buildTestScene(
     return tex;
   };
 
-  // --- Scene & Deep Nocturnal Void Atmosphere ---
+  // --- Scene & Deep Nocturnal Ink-Black Void Atmosphere (Videos 1–7) ---
   const scene = new THREE.Scene();
-  const bgHex = 0x030508;
-  const fogHex = 0x030508;
+  const bgHex = 0x010203;
+  const fogHex = 0x010203;
   scene.background = new THREE.Color(bgHex);
   const fog = new THREE.FogExp2(fogHex, DEFAULT_FOG_DENSITY);
   scene.fog = fog;
@@ -322,7 +322,7 @@ export function buildTestScene(
   const pmremGenerator = new THREE.PMREMGenerator(webglRenderer);
   const envRenderTarget = pmremGenerator.fromScene(new RoomEnvironment(), 0.04);
   scene.environment = envRenderTarget.texture;
-  scene.environmentIntensity = 0.28;
+  scene.environmentIntensity = 0.22;
   pmremGenerator.dispose();
   trackTex(envRenderTarget.texture);
 
@@ -333,8 +333,8 @@ export function buildTestScene(
   const spellAtlas = GlyphAtlasGenerator.createSpellGlyphAtlas(maxAnisotropy);
   const pbrTextures = new ProceduralTextureLibrary({ maxAnisotropy, size: 512 });
   const lightRegistry = new SceneLightRegistry();
-  lightRegistry.setDirectionalLight(new THREE.Vector3(-14, 24, 11), 0xb8d9f5, 1.52);
-  lightRegistry.setHemisphereLight(0x4a789e, 0x18222e, 0.92);
+  lightRegistry.setDirectionalLight(new THREE.Vector3(-6, 26, 16), 0xa8c8e6, 1.28);
+  lightRegistry.setHemisphereLight(0x2c4660, 0x090e14, 0.62);
   lightRegistry.setFog(fogHex, DEFAULT_FOG_DENSITY);
 
   const materialFactory = new AsciiMaterialFactory(surfaceAtlas, lightRegistry);
@@ -354,11 +354,11 @@ export function buildTestScene(
   isoCamera.update(0.016, HERO_ORIGIN);
 
   // --- Lighting Rig ---
-  const hemiLight = new THREE.HemisphereLight(0x4a789e, 0x18222e, 0.92);
+  const hemiLight = new THREE.HemisphereLight(0x2c4660, 0x090e14, 0.62);
   scene.add(hemiLight);
 
-  const moonLight = new THREE.DirectionalLight(0xb8d9f5, 1.52);
-  moonLight.position.set(-14, 24, 11);
+  const moonLight = new THREE.DirectionalLight(0xa8c8e6, 1.28);
+  moonLight.position.set(-6, 26, 16);
   if (!isSoftwareGl) {
     moonLight.castShadow = true;
     moonLight.shadow.mapSize.set(2048, 2048);
@@ -373,8 +373,8 @@ export function buildTestScene(
   }
   scene.add(moonLight);
 
-  const shrineWarmPos = new THREE.Vector3(SHRINE_ORIGIN.x - 1.2, 2.9, SHRINE_ORIGIN.z + 2.0);
-  const shrineWarmLight = new THREE.PointLight(0xffb347, 16, 13.5, 1.65);
+  const shrineWarmPos = new THREE.Vector3(SHRINE_ORIGIN.x - 1.2, 2.7, SHRINE_ORIGIN.z + 2.0);
+  const shrineWarmLight = new THREE.PointLight(0xffb347, 6.2, 8.0, 1.65);
   shrineWarmLight.position.copy(shrineWarmPos);
   scene.add(shrineWarmLight);
 
@@ -382,9 +382,9 @@ export function buildTestScene(
     id: 'shrineWarm',
     position: shrineWarmPos,
     color: 0xffb347,
-    intensity: 1.55,
-    distance: 13.0,
-    decay: 1.6,
+    intensity: 0.82,
+    distance: 7.5,
+    decay: 1.65,
   });
 
   const moonPinePos = new THREE.Vector3(TREE_ORIGIN.x + 1.4, 5.2, TREE_ORIGIN.z - 0.8);
@@ -392,9 +392,9 @@ export function buildTestScene(
     id: 'moonPineAccent',
     position: moonPinePos,
     color: 0x8ad6ea,
-    intensity: 1.28,
-    distance: 11.5,
-    decay: 1.45,
+    intensity: 0.72,
+    distance: 8.5,
+    decay: 1.5,
   });
 
   // --- Ground Soil Plane (1 DC) with calibrated triplanar 3D Surface ASCII ---
@@ -423,11 +423,11 @@ export function buildTestScene(
       lightRegistry,
       preset: 'wetFlagstone',
       pbrSet: pbrTextures.wetFlagstone,
-      normalScale: 1.08,
-      triplanarScale: 8.2,
-      lumScale: 0.48,
-      underlayStrength: 0.56,
-      wetPuddleReflect: 1.05,
+      normalScale: 1.04,
+      triplanarScale: 4.8,
+      lumScale: 1.02,
+      underlayStrength: 0.04,
+      wetPuddleReflect: 0.58,
     }),
     false
   );
@@ -437,13 +437,13 @@ export function buildTestScene(
       lightRegistry,
       preset: 'wetFlagstone',
       pbrSet: pbrTextures.wetFlagstone,
-      normalScale: 1.08,
+      normalScale: 1.04,
       mappingMode: 'triplanar',
-      triplanarScale: 8.2,
-      lumScale: 0.48,
-      underlayStrength: 0.56,
-      wetSpecularity: 0.95,
-      wetPuddleReflect: 1.12,
+      triplanarScale: 4.8,
+      lumScale: 1.02,
+      underlayStrength: 0.04,
+      wetSpecularity: 0.88,
+      wetPuddleReflect: 0.60,
     }),
     false
   );
@@ -491,13 +491,12 @@ export function buildTestScene(
   applyBoxWorldUVs(slabGeo, 0.85);
 
   const isOnStonePath = (x: number, z: number): boolean => {
-    if (Math.hypot(x - HERO_ORIGIN.x, z - HERO_ORIGIN.z) < 3.15) return true;
-    if (Math.hypot(x + 4.8, z - 2.35) < 2.95) return true;
-    if (distToSegment2D(x, z, -5.2, 6.8, -1.6, 3.0) < 1.55) return true;
-    if (distToSegment2D(x, z, -1.6, 3.0, 0.0, 0.2) < 1.85) return true;
-    if (distToSegment2D(x, z, 0.0, 0.2, 2.2, -3.5) < 1.75) return true;
-    if (distToSegment2D(x, z, -5.8, -2.5, -1.2, -6.2) < 2.0) return true;
-    if (distToSegment2D(x, z, -3.2, -3.5, 0.0, 0.2) < 1.85) return true;
+    if (Math.hypot(x - HERO_ORIGIN.x, z - HERO_ORIGIN.z) < 2.25) return true;
+    if (distToSegment2D(x, z, -5.2, 6.4, -1.6, 2.8) < 1.25) return true;
+    if (distToSegment2D(x, z, -1.6, 2.8, 0.0, 0.2) < 1.45) return true;
+    if (distToSegment2D(x, z, 0.0, 0.2, 2.2, -3.5) < 1.45) return true;
+    if (distToSegment2D(x, z, -5.0, -2.0, -1.0, -5.2) < 1.35) return true;
+    if (distToSegment2D(x, z, -2.8, -2.5, 0.0, 0.2) < 1.35) return true;
     return false;
   };
 
@@ -1023,7 +1022,7 @@ export function buildTestScene(
   );
   const shadowDiscGeo = trackGeo(new THREE.CircleGeometry(1.18, 20));
 
-  // --- Layer 1d: Temple Attendant NPC (monochrome silver durumagi + restrained hem/cuff trim) ---
+  // --- Layer 1d: Haloed Sanctuary NPCs (Emerald & Crimson striped robes + golden halos, Videos 2 & 4) ---
   const npcSpecs: Array<{
     pos: [number, number, number];
     rotY: number;
@@ -1031,7 +1030,9 @@ export function buildTestScene(
     scale: number;
     phase: number;
   }> = [
-    { pos: [-5.5, 0, -2.5], rotY: Math.PI * 0.32, archetype: 'monk', scale: 0.96, phase: 0.4 },
+    { pos: [-2.6, 0, -2.2], rotY: Math.PI * 0.24, archetype: 'merchant', scale: 0.96, phase: 0.4 },
+    { pos: [-4.4, 0, -0.8], rotY: Math.PI * 0.34, archetype: 'guardian', scale: 0.98, phase: 1.9 },
+    { pos: [0.6, 0, -4.6], rotY: Math.PI * 0.14, archetype: 'monk', scale: 0.95, phase: 3.1 },
   ];
 
   const courtyardNpcs: Array<{ rig: ArticulatedNpcRig; phase: number; archetype: NpcArchetype }> = [];
@@ -1077,71 +1078,52 @@ export function buildTestScene(
   lanternsGroup.userData.skipWaterReflection = true;
   scene.add(lanternsGroup);
 
-  // --- Layer 3d: Cinematic Courtyard Props (5 Batched DCs: Cyan ASCII Fountain, Iron Braziers, Crimson Banners) ---
-  const FOUNTAIN_ORIGIN = new THREE.Vector3(-4.8, 0, 2.35);
+  // --- Layer 3d: Restrained Sanctuary Fire Bowl (clean nocturnal courtyard without orange flood) ---
   const cinematicProps = new CinematicPropsSystem({
     lightRegistry,
     stoneAtlas: surfaceBundle.stoneAtlas,
     flameAtlas: surfaceBundle.flameAtlas,
     waterAtlas: surfaceBundle.waterAtlas,
     stonePbr: pbrTextures.wetFlagstone,
-    maxFountains: 2,
-    maxBraziers: 6,
-    maxBanners: 6,
-    maxBrazierLights: 2,
+    maxFountains: 1,
+    maxBraziers: 2,
+    maxBanners: 1,
+    maxBrazierLights: 1,
   });
   cinematicProps.setProps(
-    [{ x: FOUNTAIN_ORIGIN.x, y: 0, z: FOUNTAIN_ORIGIN.z, scale: 0.96 }],
+    [],
     [
       {
-        id: 'brazierShrineLeft',
-        x: 1.35,
+        id: 'brazierCourtyardCampfire',
+        x: 2.35,
         y: 0,
-        z: -1.95,
-        scale: 1.0,
+        z: -2.1,
+        scale: 0.62,
         registerLight: true,
-        lightIntensity: 3.9,
-        lightDistance: 14.5,
+        lightIntensity: 0.85,
+        lightDistance: 5.8,
       },
-      {
-        id: 'brazierCourtyardPlaza',
-        x: -2.75,
-        y: 0,
-        z: 0.15,
-        scale: 0.96,
-        registerLight: true,
-        lightIntensity: 3.6,
-        lightDistance: 13.5,
-      },
-      { id: 'brazierShrineRight', x: 5.15, y: 0, z: -1.05, scale: 1.0, registerLight: false },
-      { id: 'brazierFountainRim', x: -6.45, y: 0, z: 4.15, scale: 0.92, registerLight: false },
     ],
-    [
-      { x: 2.15, y: 0, z: -3.95, yaw: -0.48, scale: 1.0 },
-      { x: 6.45, y: 0, z: -2.45, yaw: -0.48, scale: 1.0 },
-      { x: -5.55, y: 0, z: -0.55, yaw: 0.68, scale: 0.96 },
-      { x: -1.55, y: 0, z: -5.05, yaw: 0.24, scale: 0.96 },
-    ]
+    []
   );
   scene.add(cinematicProps.group);
 
   lightRegistry.packLights();
 
-  // --- Layer 2: 3D Overlapping Character Foliage (I grass + overlapping pine canopy + ASCII bark) ---
+  // --- Layer 2: 3D Overlapping Character Foliage (Lush olive-sage meadow + sage-cyan canopy) ---
   const foliage = new OrganicFoliageSystem({
     lightRegistry,
     foliageAtlas,
     barkAtlas: surfaceBundle.barkAtlas,
     barkTextures: pbrTextures.bark,
-    grassCount: isSoftwareGl ? 2400 : 5200,
+    grassCount: 5200,
     areaRadius: 15.6,
     seed: 7713,
     treePosition: TREE_ORIGIN,
     isExcluded: (x: number, z: number): boolean => {
       if (isOnStonePath(x, z)) return true;
       if (Math.hypot(x - POND_ORIGIN.x, z - POND_ORIGIN.z) < POND_RADIUS - 0.15) return true;
-      if (Math.hypot(x - FOUNTAIN_ORIGIN.x, z - FOUNTAIN_ORIGIN.z) < 2.15) return true;
-      if (Math.hypot(x - SHRINE_ORIGIN.x, z - SHRINE_ORIGIN.z) < 4.55) return true;
+      if (Math.hypot(x - SHRINE_ORIGIN.x, z - SHRINE_ORIGIN.z) < 4.45) return true;
       if (Math.hypot(x + 2.6, z - 4.4) < 0.72) return true;
       if (Math.hypot(x - 1.85, z - 2.85) < 0.72) return true;
       if (Math.hypot(x - 1.45, z + 3.55) < 0.72) return true;
@@ -1245,7 +1227,7 @@ export function buildTestScene(
     isSoftwareGl,
     maxAnisotropy,
   });
-  water.setAuraColor(getAuraPrimaryColorHex('GOLDEN_FLAME'));
+  water.setAuraColor(getAuraPrimaryColorHex('SPECTRAL_BLUE'));
   scene.add(water.mesh);
 
   // --- F1 Debug Helpers Group ---
@@ -1304,20 +1286,17 @@ export function buildTestScene(
     // Hero pine trunk
     { x: TREE_ORIGIN.x, z: TREE_ORIGIN.z, radius: 0.95 },
     // Deep center of reflective pond (allows wading cleanly onto the black mirror surface for reflections & ripples)
-    { x: POND_ORIGIN.x, z: POND_ORIGIN.z, radius: 1.65 },
+    { x: POND_ORIGIN.x, z: POND_ORIGIN.z, radius: 1.5 },
     // 3 Stone garden lanterns
     { x: -2.6, z: 4.4, radius: 0.56 },
     { x: 1.85, z: 2.85, radius: 0.56 },
     { x: 1.45, z: -3.55, radius: 0.56 },
-    // 3 Faction NPC silhouettes
-    { x: -5.5, z: -2.5, radius: 0.65 },
-    { x: -3.55, z: -4.55, radius: 0.65 },
-    { x: -1.55, z: -6.1, radius: 0.65 },
-    // Cyan ASCII Fountain & primary Iron Braziers
-    { x: FOUNTAIN_ORIGIN.x, z: FOUNTAIN_ORIGIN.z, radius: 1.85 },
-    { x: 1.35, z: -1.95, radius: 0.62 },
-    { x: -2.75, z: 0.15, radius: 0.62 },
-    { x: 5.15, z: -1.05, radius: 0.62 },
+    // 3 Haloed Sanctuary NPCs
+    { x: -2.6, z: -2.2, radius: 0.62 },
+    { x: -4.4, z: -0.8, radius: 0.62 },
+    { x: 0.6, z: -4.6, radius: 0.62 },
+    // Subtle Sanctuary Fire Bowl
+    { x: 2.35, z: -2.1, radius: 0.48 },
   ];
   isoCamera.setObstaclesProvider(() => courtyardObstacles);
 
@@ -1663,8 +1642,8 @@ export function buildTestScene(
       Math.sin(elapsedTime * 4.3) * 0.055 +
       Math.sin(elapsedTime * 10.7 + 0.8) * 0.028 +
       Math.sin(elapsedTime * 17.9 + 1.4) * 0.012;
-    shrineWarmLight.intensity = 20.0 * shrineFlicker;
-    lightRegistry.updatePointLight('shrineWarm', undefined, 2.35 * shrineFlicker);
+    shrineWarmLight.intensity = 6.2 * shrineFlicker;
+    lightRegistry.updatePointLight('shrineWarm', undefined, 0.82 * shrineFlicker);
 
     courtyardNpcRes.materials.monk.setClothMotion(0, 0, 0, elapsedTime * 1.35, 0.16, 0);
     courtyardNpcRes.materials.guardian.setClothMotion(0, 0, 0, elapsedTime * 1.5, 0.2, 0);
@@ -1932,7 +1911,15 @@ export function buildTestScene(
     }
   };
 
-  setAuraPreset('GOLDEN_FLAME');
+  setAuraPreset('SPECTRAL_BLUE');
+
+  const DIGIT_AURA_MAP: Record<string, AuraPreset> = {
+    Digit1: 'SPECTRAL_BLUE',
+    Digit2: 'GOLDEN_FLAME',
+    Digit3: 'LIGHTNING_ARC',
+    Digit4: 'FROST_CRYSTAL',
+    Digit5: 'CELESTIAL_GOLD',
+  };
 
   const onAuraCycleKeyDown = (event: KeyboardEvent): void => {
     if (event.repeat || event.ctrlKey || event.metaKey || event.altKey) return;
@@ -1941,6 +1928,16 @@ export function buildTestScene(
       target &&
       (target.tagName === 'INPUT' || target.tagName === 'TEXTAREA' || target.tagName === 'SELECT')
     ) {
+      return;
+    }
+    const directPreset = DIGIT_AURA_MAP[event.code];
+    if (directPreset) {
+      setAuraPreset(directPreset);
+      interactionSfx?.playLanternToggle(true);
+      const spec = getAuraPresetSpec(directPreset);
+      eventBus?.emit('interaction:feedback', {
+        message: `Aura Elemental: ${spec.label}`,
+      });
       return;
     }
     if (event.code === 'KeyG') {

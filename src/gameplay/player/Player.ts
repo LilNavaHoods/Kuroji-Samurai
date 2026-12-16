@@ -362,225 +362,7 @@ function createCurvedArmorPlate(
   return geo;
 }
 
-/**
- * Sculpted anatomical Samurai Dō (cuirass) with subtle V-taper and horizontal lamellar ridges.
- */
-function createSamuraiDoCuirass(): THREE.BufferGeometry {
-  const profile = [
-    new THREE.Vector2(0.188, 0.0),
-    new THREE.Vector2(0.198, 0.11),
-    new THREE.Vector2(0.208, 0.14),
-    new THREE.Vector2(0.202, 0.24),
-    new THREE.Vector2(0.218, 0.27),
-    new THREE.Vector2(0.215, 0.38),
-    new THREE.Vector2(0.236, 0.42),
-    new THREE.Vector2(0.242, 0.53),
-    new THREE.Vector2(0.264, 0.58),
-    new THREE.Vector2(0.258, 0.67),
-    new THREE.Vector2(0.195, 0.74),
-    new THREE.Vector2(0.125, 0.79),
-  ];
-  const geo = new THREE.LatheGeometry(profile, 24);
-  const pos = geo.attributes.position as THREE.BufferAttribute;
-  const uv = geo.attributes.uv as THREE.BufferAttribute;
-  for (let i = 0; i < pos.count; i++) {
-    const x = pos.getX(i);
-    const y = pos.getY(i);
-    const z = pos.getZ(i);
-    // Flatten chest slightly front-to-back & give subtle sculptural breastplate relief
-    const chestBoost = y > 0.36 && y < 0.68 && z > 0 ? 1.07 : 0.84;
-    pos.setXYZ(i, x * 1.04, y, z * chestBoost);
-    if (uv) {
-      uv.setXY(i, uv.getX(i) * 1.25, THREE.MathUtils.clamp(y / 0.79, 0, 1));
-    }
-  }
-  if (uv) uv.needsUpdate = true;
-  geo.computeVertexNormals();
-  return geo;
-}
 
-/**
- * Faceted Kabuto helmet bowl (Suji-Bachi) with brow visor (Mabizashi), fukigaeshi & radial iron ribs.
- */
-function createKabutoDomeGeometry(): THREE.BufferGeometry {
-  const entries: MergeGeometryEntry[] = [];
-
-  const domeProfile = [
-    new THREE.Vector2(0.194, 0.0),
-    new THREE.Vector2(0.204, 0.045),
-    new THREE.Vector2(0.196, 0.125),
-    new THREE.Vector2(0.172, 0.195),
-    new THREE.Vector2(0.125, 0.255),
-    new THREE.Vector2(0.062, 0.292),
-    new THREE.Vector2(0.0, 0.302),
-  ];
-  const dome = new THREE.LatheGeometry(domeProfile, 16);
-  const dPos = dome.attributes.position as THREE.BufferAttribute;
-  for (let i = 0; i < dPos.count; i++) {
-    dPos.setZ(i, dPos.getZ(i) * 1.06);
-  }
-  dome.computeVertexNormals();
-  entries.push({ geometry: dome, matrix: makeMat(0, 0.255, 0) });
-
-  // 8 sculpted radial iron ridges (suji) hugging the kabuto dome
-  for (let r = 0; r < 8; r++) {
-    const theta = (r / 8) * Math.PI * 2;
-    const rib = new THREE.TorusGeometry(0.198, 0.0085, 5, 14, Math.PI * 0.48);
-    entries.push({
-      geometry: rib,
-      matrix: makeMat(0, 0.295, 0, 0, theta, 0, 1.0, 1.28, 1.05),
-    });
-  }
-
-  // Forward-angled brow visor (mabizashi) casting fierce shadow over the eyes
-  const visor = createCurvedArmorPlate(0.33, 0.092, 0.022, 0.098, 1.08, 10, 2);
-  entries.push({
-    geometry: visor,
-    matrix: makeMat(0, 0.268, 0.208, -0.48, 0, 0),
-  });
-
-  // Curved fukigaeshi side turnbacks flanking the temples
-  const turnbackL = createCurvedArmorPlate(0.098, 0.118, 0.018, 0.025, 0.92, 4, 2);
-  const turnbackR = createCurvedArmorPlate(0.098, 0.118, 0.018, 0.025, 0.92, 4, 2);
-  entries.push({
-    geometry: turnbackL,
-    matrix: makeMat(-0.208, 0.25, 0.085, -0.1, -1.18, 0.22),
-  });
-  entries.push({
-    geometry: turnbackR,
-    matrix: makeMat(0.208, 0.25, 0.085, -0.1, 1.18, -0.22),
-  });
-
-  return mergeNormalizedGeometries(entries, true);
-}
-
-/**
- * Multi-tier sweeping curved Shikoro lamellar neck guard in indigo odoshi steel wrapping sides & rear.
- */
-function createShikoroIndigoGeometry(): THREE.BufferGeometry {
-  const entries: MergeGeometryEntry[] = [];
-  for (let tier = 0; tier < 3; tier++) {
-    const radiusTop = 0.205 + tier * 0.032;
-    const radiusBot = radiusTop + 0.042;
-    const shikoro = new THREE.CylinderGeometry(
-      radiusTop,
-      radiusBot,
-      0.072,
-      18,
-      1,
-      true,
-      Math.PI * 0.28,
-      Math.PI * 1.44
-    );
-    const sUv = shikoro.attributes.uv as THREE.BufferAttribute;
-    if (sUv) {
-      for (let k = 0; k < sUv.count; k++) {
-        sUv.setXY(k, sUv.getX(k) * 0.96, sUv.getY(k) * 0.24 + tier * 0.26);
-      }
-      sUv.needsUpdate = true;
-    }
-    entries.push({
-      geometry: shikoro,
-      matrix: makeMat(0, 0.24 - tier * 0.054, -0.015),
-    });
-  }
-  return mergeNormalizedGeometries(entries, true);
-}
-
-/**
- * Lowest crimson-laced tier of the Shikoro neck guard framing the shoulders.
- */
-function createShikoroCrimsonTrimGeometry(): THREE.BufferGeometry {
-  const radiusTop = 0.205 + 3 * 0.030;
-  const radiusBot = radiusTop + 0.046;
-  const trim = new THREE.CylinderGeometry(
-    radiusTop,
-    radiusBot,
-    0.058,
-    18,
-    1,
-    true,
-    Math.PI * 0.28,
-    Math.PI * 1.44
-  );
-  const sUv = trim.attributes.uv as THREE.BufferAttribute;
-  if (sUv) {
-    for (let k = 0; k < sUv.count; k++) {
-      sUv.setXY(k, sUv.getX(k) * 0.96, sUv.getY(k) * 0.22);
-    }
-    sUv.needsUpdate = true;
-  }
-  trim.translate(0, 0.078, -0.015);
-  trim.computeVertexNormals();
-  return trim;
-}
-
-/**
- * Sculpted Golden Crescent Kuwagata Crest + Central Maedate Boss + Fukigaeshi & Visor Trims.
- */
-function createKuwagataCrestGeometry(): THREE.BufferGeometry {
-  const entries: MergeGeometryEntry[] = [];
-
-  // Sweeping notched golden crescent moon horns (matching reference silhouette)
-  const crescent = new THREE.Shape();
-  crescent.moveTo(0.0, -0.016);
-  crescent.bezierCurveTo(0.115, -0.01, 0.26, 0.08, 0.325, 0.30);
-  crescent.lineTo(0.285, 0.312);
-  crescent.lineTo(0.265, 0.285);
-  crescent.lineTo(0.242, 0.295);
-  crescent.bezierCurveTo(0.19, 0.125, 0.095, 0.056, 0.0, 0.056);
-  crescent.bezierCurveTo(-0.095, 0.056, -0.19, 0.125, -0.242, 0.295);
-  crescent.lineTo(-0.265, 0.285);
-  crescent.lineTo(-0.285, 0.312);
-  crescent.lineTo(-0.325, 0.30);
-  crescent.bezierCurveTo(-0.26, 0.08, -0.115, -0.01, 0.0, -0.016);
-
-  const hornGeo = new THREE.ExtrudeGeometry(crescent, {
-    depth: 0.022,
-    bevelEnabled: true,
-    bevelThickness: 0.009,
-    bevelSize: 0.008,
-    bevelSegments: 2,
-    curveSegments: 16,
-  });
-  hornGeo.center();
-  entries.push({
-    geometry: hornGeo,
-    matrix: makeMat(0, 0.445, 0.215, -0.15, 0, 0),
-  });
-
-  // Central sculpted Maedate sun/mon boss medallion & mounting bracket
-  entries.push({
-    geometry: new THREE.CylinderGeometry(0.058, 0.064, 0.034, 14),
-    matrix: makeMat(0, 0.328, 0.228, Math.PI * 0.5 - 0.16, 0, 0),
-  });
-  entries.push({
-    geometry: new THREE.TorusGeometry(0.058, 0.008, 6, 14),
-    matrix: makeMat(0, 0.328, 0.242, -0.16, 0, 0),
-  });
-
-  // Top Tehen crown ring finial
-  entries.push({
-    geometry: new THREE.TorusGeometry(0.042, 0.012, 6, 14),
-    matrix: makeMat(0, 0.562, 0, Math.PI * 0.5, 0, 0),
-  });
-
-  // Gold brow visor trim & fukigaeshi temple medallions
-  entries.push({
-    geometry: new THREE.TorusGeometry(0.17, 0.008, 5, 18, Math.PI * 0.86),
-    matrix: makeMat(0, 0.264, 0.086, Math.PI * 0.5 - 0.36, 0, Math.PI * 0.07),
-  });
-  entries.push({
-    geometry: new THREE.BoxGeometry(0.016, 0.092, 0.078),
-    matrix: makeMat(-0.218, 0.255, 0.085, -0.1, 0.22, 0.2),
-  });
-  entries.push({
-    geometry: new THREE.BoxGeometry(0.016, 0.092, 0.078),
-    matrix: makeMat(0.218, 0.255, 0.085, -0.1, -0.22, -0.2),
-  });
-
-  return mergeNormalizedGeometries(entries, true);
-}
 
 /**
  * Two-strand helical twisted braided rope torus for the Samurai waist obi belt.
@@ -624,57 +406,7 @@ function createTwistedObiRopeGeometry(
   return mergeNormalizedGeometries(entries, true);
 }
 
-/**
- * U-shaped gold border frame hugging curved sode pauldrons or kusazuri tasset skirt panels.
- */
-function createPlateGoldBorderFrame(
-  width: number,
-  height: number,
-  curveDepth: number,
-  taperBottom: number,
-  barThick = 0.015
-): THREE.BufferGeometry {
-  const entries: MergeGeometryEntry[] = [];
-  const halfW = width * 0.5;
-  const sideH = height;
 
-  // Left & right vertical bars following the plate taper & curvature
-  const makeSideBar = (sideSign: -1 | 1): THREE.BufferGeometry => {
-    const bar = new THREE.BoxGeometry(barThick, sideH, barThick * 1.4, 1, 6, 1);
-    const pos = bar.attributes.position as THREE.BufferAttribute;
-    for (let i = 0; i < pos.count; i++) {
-      const x = pos.getX(i);
-      const y = pos.getY(i);
-      const z = pos.getZ(i);
-      const v = 0.5 - y / sideH;
-      const edgeX = sideSign * halfW * THREE.MathUtils.lerp(1.0, taperBottom, v);
-      const bendZ = -curveDepth + v * curveDepth * 0.35;
-      pos.setXYZ(i, x + edgeX, y, z + bendZ);
-    }
-    bar.computeVertexNormals();
-    return bar;
-  };
-
-  entries.push({ geometry: makeSideBar(-1), matrix: makeMat(0, 0, 0) });
-  entries.push({ geometry: makeSideBar(1), matrix: makeMat(0, 0, 0) });
-
-  // Curved bottom horizontal bar
-  const botBar = createCurvedArmorPlate(
-    width * taperBottom + barThick,
-    barThick * 1.15,
-    barThick * 1.5,
-    curveDepth,
-    1.0,
-    6,
-    1
-  );
-  entries.push({
-    geometry: botBar,
-    matrix: makeMat(0, -height * 0.5 + barThick * 0.35, curveDepth * 0.35),
-  });
-
-  return mergeNormalizedGeometries(entries, true);
-}
 
 /**
  * Wide pleated Samurai Hakama trouser leg with front & side box-pleat ridges + knee tie cuff.
@@ -811,6 +543,100 @@ function createBillboardGlyphSystem(
 }
 
 /**
+ * Flowing ankle-length traditional Durumagi overcoat (LatheGeometry with sculpted drapery folds)
+ * matching the monochrome silver-white ASCII protagonist silhouette across all 7 reference videos.
+ * Local space is relative to `this.torso` (`y = 0` at waist, `y = 0.78` at collar, `y = -0.84` at ankle hem).
+ */
+function createRoninDurumagiCoatGeometry(): THREE.BufferGeometry {
+  const profile = [
+    new THREE.Vector2(0.39, -0.84),
+    new THREE.Vector2(0.355, -0.60),
+    new THREE.Vector2(0.305, -0.34),
+    new THREE.Vector2(0.245, -0.10),
+    new THREE.Vector2(0.205, 0.06),
+    new THREE.Vector2(0.228, 0.24),
+    new THREE.Vector2(0.268, 0.48),
+    new THREE.Vector2(0.285, 0.66),
+    new THREE.Vector2(0.215, 0.75),
+    new THREE.Vector2(0.118, 0.78),
+  ];
+  const geo = new THREE.LatheGeometry(profile, 32);
+  const pos = geo.attributes.position;
+  for (let i = 0; i < pos.count; i++) {
+    let x = pos.getX(i);
+    const y = pos.getY(i);
+    let z = pos.getZ(i);
+    const angle = Math.atan2(x, z);
+    const hemT = Math.max(0, Math.min(1, (0.06 - y) / 0.90));
+    // Sculpt organic vertical cloth pleats & subtle torso oval flattening
+    const pleat = Math.sin(angle * 7.0 + y * 1.4) * (0.012 + hemT * 0.022);
+    const r = Math.hypot(x, z);
+    if (r > 0.001) {
+      const nextR = r + pleat;
+      x = (x / r) * nextR;
+      z = (z / r) * nextR;
+    }
+    const zSquash = 0.84 + hemT * 0.14;
+    pos.setXYZ(i, x * 1.03, y, z * zSquash);
+  }
+  geo.computeVertexNormals();
+  return geo;
+}
+
+/**
+ * Wide flowing Durumagi / kimono sleeve draping from shoulder (`y = 0`) to wrist (`y = -0.60`).
+ */
+function createRoninWideSleeveGeometry(): THREE.BufferGeometry {
+  const profile = [
+    new THREE.Vector2(0.132, -0.58),
+    new THREE.Vector2(0.148, -0.44),
+    new THREE.Vector2(0.134, -0.26),
+    new THREE.Vector2(0.122, -0.08),
+    new THREE.Vector2(0.095, 0.04),
+    new THREE.Vector2(0.02, 0.06),
+  ];
+  const geo = new THREE.LatheGeometry(profile, 18);
+  const pos = geo.attributes.position;
+  for (let i = 0; i < pos.count; i++) {
+    const x = pos.getX(i);
+    const y = pos.getY(i);
+    const z = pos.getZ(i);
+    const cuffT = Math.max(0, Math.min(1, -y / 0.58));
+    // Slight drape droop on the underside of the wide sleeve
+    pos.setXYZ(i, x * (0.94 + cuffT * 0.12), y, z * (1.02 + cuffT * 0.24) - cuffT * 0.045);
+  }
+  geo.computeVertexNormals();
+  return geo;
+}
+
+/**
+ * Traditional wide-brimmed Joseon Gat hat (polar radial weave + crisp cylindrical crown)
+ * matching the iconic black-and-silver hat with thin golden rim in Videos 1, 4, 5, 6.
+ */
+function createRoninGatHatGeometry(): THREE.BufferGeometry {
+  const brimOuterR = 0.56;
+  const crownTopY = 0.58;
+  const profile = [
+    new THREE.Vector2(0.135, 0.305),
+    new THREE.Vector2(0.29, 0.282),
+    new THREE.Vector2(0.44, 0.258),
+    new THREE.Vector2(brimOuterR, 0.236),
+    new THREE.Vector2(brimOuterR + 0.012, 0.246),
+    new THREE.Vector2(brimOuterR + 0.005, 0.256),
+    new THREE.Vector2(0.44, 0.274),
+    new THREE.Vector2(0.29, 0.298),
+    new THREE.Vector2(0.152, 0.326),
+    new THREE.Vector2(0.148, 0.355),
+    new THREE.Vector2(0.142, crownTopY - 0.07),
+    new THREE.Vector2(0.130, crownTopY),
+    new THREE.Vector2(0.0, crownTopY + 0.006),
+  ];
+  const geo = new THREE.LatheGeometry(profile, 32);
+  geo.computeVertexNormals();
+  return geo;
+}
+
+/**
  * Playable Third-Person Armored Samurai Protagonist (Module 1 — Multi-Zone ASCII + SkinnedMesh GLB):
  * - Faceted dark iron *kabuto* helmet `[H]` with sweeping beveled golden *kuwagata* crescent crest
  *   & multi-tier *shikoro* neck guard + sculpted crimson *menpō* mask with amber-gold glowing eyes
@@ -908,7 +734,7 @@ export class Player {
   private lastGhostX = Number.NaN;
   private lastGhostY = Number.NaN;
   private lastGhostZ = Number.NaN;
-  private auraPreset: AuraPreset = 'GOLDEN_FLAME';
+  private auraPreset: AuraPreset = 'SPECTRAL_BLUE';
   private disposed = false;
 
   constructor(materialFactory: AsciiMaterialFactory, options: PlayerVisualOptions = {}) {
@@ -961,43 +787,43 @@ export class Player {
       return mat;
     };
 
-    // --- 5 Multi-Zone Armored Samurai Surface ASCII Materials (with 512×512 PBR relief) ---
+    // --- Monochrome Silver-White Durumagi Robe + Dark Charcoal Inner + Gold Sash/Hat Rim + Polar Gat Hat ---
     const armorPbr = options.pbrTextures?.samuraiArmorPlates;
     const clothPbr = options.pbrTextures?.wovenHakamaCloth;
 
     this.crimsonMat = trackMat(
       new AsciiSurfaceMaterial({
-        atlas: this.armorAtlases.crimsonAtlas,
+        atlas: heroAtlas,
         lightRegistry: this.lightRegistry,
-        preset: 'samuraiCrimsonLacquer',
-        pbrSet: armorPbr,
-        normalScale: 1.15,
-        tileScale: [13, 12],
+        preset: 'heroCloak',
+        pbrSet: clothPbr,
+        normalScale: 1.05,
+        tileScale: [16, 22],
         side: THREE.DoubleSide,
       })
     );
 
     this.indigoMat = trackMat(
       new AsciiSurfaceMaterial({
-        atlas: this.armorAtlases.indigoAtlas,
+        atlas: heroAtlas,
         lightRegistry: this.lightRegistry,
-        preset: 'samuraiIndigoSteel',
-        pbrSet: armorPbr,
-        normalScale: 1.05,
-        tileScale: [13, 12],
+        preset: 'heroLegDark',
+        pbrSet: clothPbr,
+        normalScale: 0.9,
+        tileScale: [12, 14],
         side: THREE.DoubleSide,
       })
     );
 
     this.hakamaMat = trackMat(
       new AsciiSurfaceMaterial({
-        atlas: this.armorAtlases.indigoAtlas,
+        atlas: heroAtlas,
         lightRegistry: this.lightRegistry,
-        preset: 'samuraiIndigoSteel',
-        pbrSet: clothPbr ?? armorPbr,
-        normalScale: 1.1,
-        tileScale: [14, 14],
-        lumScale: 0.72,
+        preset: 'heroCloak',
+        pbrSet: clothPbr,
+        normalScale: 0.95,
+        tileScale: [14, 18],
+        lumScale: 0.92,
         side: THREE.DoubleSide,
       })
     );
@@ -1008,7 +834,7 @@ export class Player {
         lightRegistry: this.lightRegistry,
         preset: 'samuraiAgedGold',
         pbrSet: armorPbr,
-        normalScale: 0.45,
+        normalScale: 0.35,
         tileScale: [10, 10],
         side: THREE.DoubleSide,
       })
@@ -1018,10 +844,10 @@ export class Player {
       new AsciiSurfaceMaterial({
         atlas: heroAtlas,
         lightRegistry: this.lightRegistry,
-        preset: 'samuraiDarkIron',
-        pbrSet: armorPbr,
-        normalScale: 0.95,
-        tileScale: [13, 12],
+        preset: 'heroHat',
+        mappingMode: 'polar',
+        pbrSet: options.pbrTextures?.darkTimber ?? armorPbr,
+        normalScale: 0.9,
         side: THREE.DoubleSide,
       })
     );
@@ -1073,6 +899,7 @@ export class Player {
     );
     this.footprintAuraMesh = new THREE.Mesh(auraGeo, this.footprintAuraMat);
     this.footprintAuraMesh.position.y = 0.044;
+    this.footprintAuraMesh.visible = false;
     this.footprintAuraMesh.userData.skipNormalPass = true;
     this.footprintAuraMesh.userData.skipWaterReflection = true;
     this.footprintAuraMesh.renderOrder = 2;
@@ -1212,48 +1039,7 @@ export class Player {
     buildLeg(this.leftHip, this.leftLeg, this.leftKnee, -0.152);
     buildLeg(this.rightHip, this.rightLeg, this.rightKnee, 0.152);
 
-    // --- 2b. 6 Articulated Kusazuri Armor Skirt Panels (Crimson + Indigo lames + Gold U-Border Frame) ---
-    const kusazuriCrimsonGeo = trackGeo(
-      mergeNormalizedGeometries(
-        [
-          {
-            geometry: createCurvedArmorPlate(0.246, 0.118, 0.022, 0.048, 1.04, 6, 2),
-            matrix: makeMat(0, -0.065, 0.015),
-          },
-          {
-            geometry: createCurvedArmorPlate(0.262, 0.118, 0.022, 0.052, 1.05, 6, 2),
-            matrix: makeMat(0, -0.178, 0.028),
-          },
-          {
-            geometry: createCurvedArmorPlate(0.278, 0.116, 0.022, 0.056, 1.05, 6, 2),
-            matrix: makeMat(0, -0.290, 0.042),
-          },
-        ],
-        true
-      )
-    );
-
-    const kusazuriIndigoGeo = trackGeo(
-      mergeNormalizedGeometries(
-        [
-          {
-            geometry: createCurvedArmorPlate(0.294, 0.112, 0.022, 0.060, 1.05, 6, 2),
-            matrix: makeMat(0, -0.400, 0.056),
-          },
-          {
-            geometry: createCurvedArmorPlate(0.308, 0.104, 0.022, 0.064, 1.04, 6, 2),
-            matrix: makeMat(0, -0.502, 0.070),
-          },
-        ],
-        true
-      )
-    );
-
-    const kusazuriGoldGeo = trackGeo(
-      createPlateGoldBorderFrame(0.266, 0.545, 0.058, 1.16, 0.014)
-    );
-    kusazuriGoldGeo.translate(0, -0.285, 0.066);
-
+    // --- 2b. Subtle Articulated Lower Coat Panels (kept invisible under continuous Durumagi coat while preserving rig slots) ---
     const kusazuriSpecs: Array<{
       role: KusazuriPanelSlot['role'];
       angleY: number;
@@ -1268,27 +1054,9 @@ export class Player {
       { role: 'backLeft', angleY: -Math.PI + 0.44, radiusX: 0.215, radiusZ: 0.195, basePitch: -0.14 },
       { role: 'backRight', angleY: Math.PI - 0.44, radiusX: 0.215, radiusZ: 0.195, basePitch: -0.14 },
     ];
-
     for (let i = 0; i < kusazuriSpecs.length; i++) {
       const spec = kusazuriSpecs[i];
-      const mount = new THREE.Group();
-      mount.position.set(
-        Math.sin(spec.angleY) * spec.radiusX,
-        0.055,
-        Math.cos(spec.angleY) * spec.radiusZ
-      );
-      mount.rotation.y = spec.angleY;
-
       const panelPivot = new THREE.Group();
-      panelPivot.rotation.x = spec.basePitch;
-      panelPivot.add(
-        new THREE.Mesh(kusazuriCrimsonGeo, this.crimsonMat),
-        new THREE.Mesh(kusazuriIndigoGeo, this.indigoMat),
-        new THREE.Mesh(kusazuriGoldGeo, this.goldMat)
-      );
-      mount.add(panelPivot);
-      this.pelvis.add(mount);
-
       this.kusazuriPanels.push({
         pivot: panelPivot,
         basePitch: spec.basePitch,
@@ -1299,131 +1067,48 @@ export class Player {
       });
     }
 
-    // --- 3. Sculpted Crimson Lacquer Torso (Dō) + Indigo Odoshi Flanking + Twisted Rope Obi & Bow ---
+    // --- 3. Iconic Flowing Monochrome Silver-White ASCII Durumagi Coat + Golden Waist Obi Cord ---
     this.torso.position.set(0, 0.11, 0);
     this.pelvis.add(this.torso);
 
-    const cuirassCrimsonGeo = trackGeo(
+    const durumagiCoatGeo = trackGeo(createRoninDurumagiCoatGeometry());
+    const durumagiMesh = new THREE.Mesh(durumagiCoatGeo, this.crimsonMat);
+    durumagiMesh.userData.skipNormalPass = true;
+    this.torso.add(durumagiMesh);
+
+    // Dark inner collar V-lapel & neck wrap
+    const innerCollarGeo = trackGeo(
       mergeNormalizedGeometries(
         [
           {
-            geometry: createSamuraiDoCuirass(),
-            matrix: makeMat(0, 0, 0),
-          },
-          // Sculpted front chest placard (muna-ita) & back plate (oshitsuke)
-          {
-            geometry: createCurvedArmorPlate(0.32, 0.22, 0.032, 0.068, 0.92, 8, 3),
-            matrix: makeMat(0, 0.54, 0.214),
-          },
-          {
-            geometry: createCurvedArmorPlate(0.34, 0.34, 0.032, 0.065, 0.88, 8, 4),
-            matrix: makeMat(0, 0.46, -0.195, 0, Math.PI, 0),
-          },
-          // Stepped crimson lamellar abdomen bands
-          {
-            geometry: createCurvedArmorPlate(0.34, 0.11, 0.026, 0.072, 0.96, 8, 2),
-            matrix: makeMat(0, 0.34, 0.205),
-          },
-          {
-            geometry: createCurvedArmorPlate(0.32, 0.10, 0.026, 0.070, 0.96, 8, 2),
-            matrix: makeMat(0, 0.22, 0.196),
+            geometry: new THREE.TorusGeometry(0.135, 0.028, 8, 20),
+            matrix: makeMat(0, 0.76, 0.005, Math.PI * 0.5, 0, 0, 1.08, 0.94, 1.0),
           },
         ],
         true
       )
     );
-    this.torso.add(new THREE.Mesh(cuirassCrimsonGeo, this.crimsonMat));
+    this.torso.add(new THREE.Mesh(innerCollarGeo, this.indigoMat));
 
-    // Indigo odoshi chest-side woven bands & under-yoke (matches reference shoulder/side trim)
-    const torsoIndigoGeo = trackGeo(
-      mergeNormalizedGeometries(
-        [
-          {
-            geometry: createCurvedArmorPlate(0.115, 0.25, 0.028, 0.026, 0.94, 4, 2),
-            matrix: makeMat(-0.205, 0.48, 0.145, 0, -0.58, 0),
-          },
-          {
-            geometry: createCurvedArmorPlate(0.115, 0.25, 0.028, 0.026, 0.94, 4, 2),
-            matrix: makeMat(0.205, 0.48, 0.145, 0, 0.58, 0),
-          },
-          {
-            geometry: new THREE.CylinderGeometry(0.198, 0.214, 0.10, 18),
-            matrix: makeMat(0, 0.14, 0, 0, 0, 0, 1.04, 1.0, 0.86),
-          },
-        ],
-        true
-      )
-    );
-    this.torso.add(new THREE.Mesh(torsoIndigoGeo, this.indigoMat));
-
-    // Dark iron upper shoulder yoke & collar gorget
-    const torsoIronGeo = trackGeo(
-      mergeNormalizedGeometries(
-        [
-          {
-            geometry: new THREE.TorusGeometry(0.152, 0.036, 7, 18),
-            matrix: makeMat(0, 0.74, 0.005, Math.PI * 0.5, 0, 0, 1.12, 0.96, 1.0),
-          },
-          {
-            geometry: createCurvedArmorPlate(0.095, 0.22, 0.026, 0.024, 1.0, 4, 2),
-            matrix: makeMat(-0.155, 0.72, 0.0, 0.12, 0, 0.24),
-          },
-          {
-            geometry: createCurvedArmorPlate(0.095, 0.22, 0.026, 0.024, 1.0, 4, 2),
-            matrix: makeMat(0.155, 0.72, 0.0, 0.12, 0, -0.24),
-          },
-        ],
-        true
-      )
-    );
-    this.torso.add(new THREE.Mesh(torsoIronGeo, this.ironMat));
-
-    // Thick 2-Strand Helical Twisted Rope Obi Belt + 2-Loop Bow + Golden Chest Clasps
+    // Iconic Thin Bright Golden Waist Obi Cord + Front Tie Knot (Videos 4, 5, 6)
     const torsoGoldGeo = trackGeo(
       mergeNormalizedGeometries(
         [
           {
-            geometry: createTwistedObiRopeGeometry(0.242, 0.208, 0.017, 14, 72, 6),
-            matrix: makeMat(0, 0.088, 0.0),
+            geometry: createTwistedObiRopeGeometry(0.228, 0.196, 0.015, 14, 72, 6),
+            matrix: makeMat(0, 0.068, 0.0),
           },
           {
-            geometry: createTwistedObiRopeGeometry(0.238, 0.204, 0.015, 14, 72, 6),
-            matrix: makeMat(0, 0.048, 0.0),
-          },
-          // Sculpted front obi center wrap knot + left/right bow loops
-          {
-            geometry: new THREE.CylinderGeometry(0.032, 0.034, 0.056, 10),
-            matrix: makeMat(0.0, 0.072, 0.214, Math.PI * 0.5, 0, Math.PI * 0.5, 1.0, 1.1, 1.25),
+            geometry: new THREE.SphereGeometry(0.028, 8, 6),
+            matrix: makeMat(0.0, 0.068, 0.205, 0, 0, 0, 1.15, 0.92, 0.85),
           },
           {
-            geometry: new THREE.TorusGeometry(0.044, 0.015, 7, 14),
-            matrix: makeMat(-0.058, 0.082, 0.212, 0.18, -0.26, 0.28, 1.22, 0.78, 0.85),
+            geometry: new THREE.TorusGeometry(0.036, 0.011, 6, 12),
+            matrix: makeMat(-0.044, 0.072, 0.204, 0.18, -0.26, 0.28, 1.15, 0.74, 0.85),
           },
           {
-            geometry: new THREE.TorusGeometry(0.044, 0.015, 7, 14),
-            matrix: makeMat(0.058, 0.082, 0.212, 0.18, 0.26, -0.28, 1.22, 0.78, 0.85),
-          },
-          // Left & right golden chest clasp medallions (gyōyō) + gold upper chest trim strip
-          {
-            geometry: new THREE.CylinderGeometry(0.036, 0.040, 0.020, 8),
-            matrix: makeMat(-0.135, 0.625, 0.222, Math.PI * 0.5, 0, 0),
-          },
-          {
-            geometry: new THREE.CylinderGeometry(0.036, 0.040, 0.020, 8),
-            matrix: makeMat(0.135, 0.625, 0.222, Math.PI * 0.5, 0, 0),
-          },
-          {
-            geometry: createCurvedArmorPlate(0.325, 0.024, 0.022, 0.068, 1.0, 8, 1),
-            matrix: makeMat(0, 0.652, 0.218),
-          },
-          // Rear agemaki golden decorative cord knot on upper back
-          {
-            geometry: new THREE.TorusGeometry(0.048, 0.013, 6, 12),
-            matrix: makeMat(-0.046, 0.58, -0.218),
-          },
-          {
-            geometry: new THREE.TorusGeometry(0.048, 0.013, 6, 12),
-            matrix: makeMat(0.046, 0.58, -0.218),
+            geometry: new THREE.TorusGeometry(0.036, 0.011, 6, 12),
+            matrix: makeMat(0.044, 0.072, 0.204, 0.18, 0.26, -0.28, 1.15, 0.74, 0.85),
           },
         ],
         true
@@ -1469,217 +1154,63 @@ export class Player {
     this.sashRibbonsPivot.add(new THREE.Mesh(sashRibbonsGeo, this.goldMat));
     this.torso.add(this.sashRibbonsPivot);
 
-    // --- 4. Head, Sculpted Iron Menpō Face Mask, Crimson Shinobi-o Chin Tie Bow & Toggleable Kabuto `[H]` ---
-    this.headGroup.position.set(0, 0.79, 0);
+    // --- 4. Shadowed Ronin Head & Toggleable Wide Traditional Joseon Gat Hat `[H]` (Videos 1–7) ---
+    this.headGroup.position.set(0, 0.78, 0);
     this.torso.add(this.headGroup);
 
-    const headIronGeo = trackGeo(
+    const headDarkGeo = trackGeo(
       mergeNormalizedGeometries(
         [
           {
-            geometry: new THREE.CylinderGeometry(0.074, 0.092, 0.16, 12),
+            geometry: new THREE.CylinderGeometry(0.068, 0.084, 0.16, 12),
             matrix: makeMat(0, 0.08, 0),
           },
           {
-            geometry: new THREE.SphereGeometry(0.152, 14, 12),
-            matrix: makeMat(0, 0.24, 0.008, 0, 0, 0, 0.94, 1.06, 0.98),
-          },
-          // Sculpted iron Menpō cheek guards, fierce mustache ridge & chin plate
-          {
-            geometry: createCurvedArmorPlate(0.216, 0.118, 0.032, 0.068, 0.74, 8, 3),
-            matrix: makeMat(0, 0.185, 0.132, 0.12, 0, 0),
-          },
-          {
-            geometry: new THREE.BoxGeometry(0.044, 0.056, 0.050),
-            matrix: makeMat(0, 0.232, 0.154, -0.18, 0, 0),
-          },
-          {
-            geometry: new THREE.BoxGeometry(0.145, 0.022, 0.032),
-            matrix: makeMat(0, 0.182, 0.166, 0.08, 0, 0),
+            geometry: new THREE.SphereGeometry(0.142, 14, 12),
+            matrix: makeMat(0, 0.225, 0.008, 0, 0, 0, 0.94, 1.06, 0.98),
           },
         ],
         true
       )
     );
-    this.headGroup.add(new THREE.Mesh(headIronGeo, this.ironMat));
+    const headMesh = new THREE.Mesh(headDarkGeo, this.indigoMat);
+    headMesh.userData.skipNormalPass = true;
+    this.headGroup.add(headMesh);
 
-    // Crimson Menpō mouth grimace, throat guard (Nodowa) & prominent Shinobi-o chin tie knot + bow tails
-    const menpoCrimsonGeo = trackGeo(
-      mergeNormalizedGeometries(
-        [
-          // Fierce crimson grimace / jaw accent
-          {
-            geometry: new THREE.BoxGeometry(0.095, 0.026, 0.026),
-            matrix: makeMat(0, 0.162, 0.164, 0.10, 0, 0),
-          },
-          // Crimson throat guard (nodowa)
-          {
-            geometry: createCurvedArmorPlate(0.172, 0.068, 0.022, 0.048, 0.85, 6, 2),
-            matrix: makeMat(0, 0.068, 0.105, -0.22, 0, 0),
-          },
-          // Prominent crimson shinobi-o chin tie knot + 2 bow loops + 2 hanging ribbon tails
-          {
-            geometry: new THREE.SphereGeometry(0.024, 8, 6),
-            matrix: makeMat(0, 0.102, 0.152),
-          },
-          {
-            geometry: new THREE.TorusGeometry(0.032, 0.010, 6, 12),
-            matrix: makeMat(-0.036, 0.108, 0.150, 0.18, -0.28, 0.25, 1.15, 0.72, 0.85),
-          },
-          {
-            geometry: new THREE.TorusGeometry(0.032, 0.010, 6, 12),
-            matrix: makeMat(0.036, 0.108, 0.150, 0.18, 0.28, -0.25, 1.15, 0.72, 0.85),
-          },
-          {
-            geometry: new THREE.BoxGeometry(0.018, 0.115, 0.010),
-            matrix: makeMat(-0.026, 0.042, 0.156, -0.24, 0, -0.22),
-          },
-          {
-            geometry: new THREE.BoxGeometry(0.018, 0.105, 0.010),
-            matrix: makeMat(0.028, 0.046, 0.156, -0.24, 0, 0.24),
-          },
-        ],
-        true
-      )
-    );
-    this.headGroup.add(new THREE.Mesh(menpoCrimsonGeo, this.crimsonMat));
+    // Wide circular black-and-silver Joseon Gat hat with luminous halo rim (matching Videos 1–7)
+    const gatHatGeo = trackGeo(createRoninGatHatGeometry());
+    const gatHatMesh = new THREE.Mesh(gatHatGeo, this.ironMat);
+    gatHatMesh.userData.skipNormalPass = true;
 
-    // Controlled luminous amber-gold Samurai eyes gleaming under the Kabuto visor
-    const eyeSlitMat = trackMat(
+    const gatRimMat = trackMat(
       new THREE.MeshBasicMaterial({
-        color: new THREE.Color(1.22, 0.88, 0.34),
+        color: new THREE.Color(1.48, 1.54, 1.62),
         toneMapped: false,
       })
     );
-    const eyeSlitGeo = trackGeo(new THREE.PlaneGeometry(0.048, 0.018));
-    const leftEyeSlit = new THREE.Mesh(eyeSlitGeo, eyeSlitMat);
-    leftEyeSlit.position.set(-0.046, 0.248, 0.152);
-    leftEyeSlit.rotation.set(-0.04, -0.18, -0.14);
-    leftEyeSlit.userData.skipNormalPass = true;
-    const rightEyeSlit = new THREE.Mesh(eyeSlitGeo, eyeSlitMat);
-    rightEyeSlit.position.set(0.046, 0.248, 0.152);
-    rightEyeSlit.rotation.set(-0.04, 0.18, 0.14);
-    rightEyeSlit.userData.skipNormalPass = true;
-    this.headGroup.add(leftEyeSlit, rightEyeSlit);
+    const gatRimGeo = trackGeo(new THREE.TorusGeometry(0.562, 0.015, 8, 40));
+    gatRimGeo.rotateX(Math.PI * 0.5);
+    const gatRimMesh = new THREE.Mesh(gatRimGeo, gatRimMat);
+    gatRimMesh.position.set(0, 0.236, 0);
+    gatRimMesh.userData.skipNormalPass = true;
 
-    // Toggleable Kabuto Helmet (`hatGroup` toggled via `[H]`): Dark Iron Dome + Indigo Shikoro + Crimson Edge + Gold Kuwagata
-    const kabutoIronGeo = trackGeo(createKabutoDomeGeometry());
-    const shikoroIndigoGeo = trackGeo(createShikoroIndigoGeometry());
-    const shikoroCrimsonGeo = trackGeo(createShikoroCrimsonTrimGeometry());
-    const kuwagataGoldGeo = trackGeo(createKuwagataCrestGeometry());
-    this.hatGroup.add(
-      new THREE.Mesh(kabutoIronGeo, this.ironMat),
-      new THREE.Mesh(shikoroIndigoGeo, this.indigoMat),
-      new THREE.Mesh(shikoroCrimsonGeo, this.crimsonMat),
-      new THREE.Mesh(kuwagataGoldGeo, this.goldMat)
-    );
-
+    this.hatGroup.add(gatHatMesh, gatRimMesh);
     this.hatGroup.visible = options.hatVisible ?? true;
     this.hatVisible = this.hatGroup.visible;
     this.headGroup.add(this.hatGroup);
 
-    // --- 5. Gold-Trimmed 4-Tier Curved Sode Pauldrons, Indigo Sleeves, Crimson Kote & Articulated Gauntlets ---
-    const sodeCrimsonGeo = trackGeo(
+    // --- 5. Wide Flowing Monochrome Silver-White Durumagi Bell Sleeves & Dark Shadowed Hands ---
+    const wideSleeveGeo = trackGeo(createRoninWideSleeveGeometry());
+    const handDarkGeo = trackGeo(
       mergeNormalizedGeometries(
         [
           {
-            geometry: createCurvedArmorPlate(0.31, 0.098, 0.026, 0.058, 1.02, 6, 2),
-            matrix: makeMat(0.045, 0.042, 0, 0, Math.PI * 0.5, -0.22),
+            geometry: new THREE.CylinderGeometry(0.062, 0.052, 0.22, 10),
+            matrix: makeMat(0, -0.56, 0.022),
           },
           {
-            geometry: createCurvedArmorPlate(0.33, 0.098, 0.026, 0.062, 1.03, 6, 2),
-            matrix: makeMat(0.072, -0.048, 0, 0, Math.PI * 0.5, -0.26),
-          },
-          {
-            geometry: createCurvedArmorPlate(0.345, 0.096, 0.026, 0.065, 1.03, 6, 2),
-            matrix: makeMat(0.098, -0.138, 0, 0, Math.PI * 0.5, -0.30),
-          },
-          // Crimson-laced Kote forearm vambrace plates
-          {
-            geometry: createCurvedArmorPlate(0.145, 0.25, 0.026, 0.044, 0.84, 6, 3),
-            matrix: makeMat(0.064, -0.49, 0.018, 0, Math.PI * 0.5, 0),
-          },
-          {
-            geometry: createCurvedArmorPlate(0.115, 0.22, 0.022, 0.032, 0.86, 5, 2),
-            matrix: makeMat(0.0, -0.49, 0.074),
-          },
-          // Sculpted crimson gauntlet backplate (tekko)
-          {
-            geometry: createCurvedArmorPlate(0.092, 0.092, 0.022, 0.018, 0.90, 4, 2),
-            matrix: makeMat(0.042, -0.665, 0.034, 0, Math.PI * 0.5, 0),
-          },
-        ],
-        true
-      )
-    );
-
-    const sodeIndigoGeo = trackGeo(
-      mergeNormalizedGeometries(
-        [
-          {
-            geometry: createCurvedArmorPlate(0.358, 0.094, 0.026, 0.068, 1.02, 6, 2),
-            matrix: makeMat(0.122, -0.228, 0, 0, Math.PI * 0.5, -0.32),
-          },
-          // Woven indigo upper-arm sleeve underneath the sode
-          {
-            geometry: new THREE.CylinderGeometry(0.094, 0.084, 0.34, 10),
-            matrix: makeMat(0, -0.17, 0),
-          },
-        ],
-        true
-      )
-    );
-
-    const sodeGoldGeo = trackGeo(
-      mergeNormalizedGeometries(
-        [
-          // Outer U-shaped gold border frame hugging the 4-tier sode pauldron
-          {
-            geometry: createPlateGoldBorderFrame(0.345, 0.35, 0.062, 1.05, 0.013),
-            matrix: makeMat(0.096, -0.095, 0.0, 0, Math.PI * 0.5, -0.28),
-          },
-          // Gold wrist cuff ring & knuckle stud accent
-          {
-            geometry: new THREE.CylinderGeometry(0.068, 0.066, 0.024, 12),
-            matrix: makeMat(0, -0.618, 0.026),
-          },
-          {
-            geometry: new THREE.BoxGeometry(0.024, 0.024, 0.078),
-            matrix: makeMat(0.048, -0.695, 0.036),
-          },
-        ],
-        true
-      )
-    );
-
-    const forearmIronGeo = trackGeo(
-      mergeNormalizedGeometries(
-        [
-          // Inner forearm sleeve / elbow cap
-          {
-            geometry: new THREE.CylinderGeometry(0.078, 0.064, 0.34, 10),
-            matrix: makeMat(0, -0.49, 0.018),
-          },
-          {
-            geometry: new THREE.SphereGeometry(0.076, 8, 6),
-            matrix: makeMat(0, -0.34, 0.010, 0, 0, 0, 1.0, 0.88, 1.0),
-          },
-          // Articulated gauntlet palm, thumb & 4 curved armored fingers
-          {
-            geometry: new THREE.BoxGeometry(0.072, 0.086, 0.084),
-            matrix: makeMat(0, -0.665, 0.032),
-          },
-          {
-            geometry: new THREE.CylinderGeometry(0.016, 0.014, 0.068, 6),
-            matrix: makeMat(-0.028, -0.695, 0.072, 0.42, 0, 0.25),
-          },
-          {
-            geometry: new THREE.BoxGeometry(0.056, 0.064, 0.020),
-            matrix: makeMat(0.016, -0.734, 0.044, -0.22, 0, 0),
-          },
-          {
-            geometry: new THREE.BoxGeometry(0.054, 0.060, 0.020),
-            matrix: makeMat(0.014, -0.734, 0.020, -0.22, 0, 0),
+            geometry: new THREE.SphereGeometry(0.056, 8, 6),
+            matrix: makeMat(0, -0.68, 0.032, 0, 0, 0, 0.95, 1.05, 1.05),
           },
         ],
         true
@@ -1687,15 +1218,14 @@ export class Player {
     );
 
     const buildArm = (shoulder: THREE.Group, arm: THREE.Group, sideSign: -1 | 1): void => {
-      shoulder.position.set(sideSign * 0.305, 0.655, 0.005);
+      shoulder.position.set(sideSign * 0.268, 0.665, 0.008);
       const mirrorGroup = new THREE.Group();
       mirrorGroup.scale.x = sideSign;
-      mirrorGroup.add(
-        new THREE.Mesh(sodeCrimsonGeo, this.crimsonMat),
-        new THREE.Mesh(sodeIndigoGeo, this.hakamaMat),
-        new THREE.Mesh(sodeGoldGeo, this.goldMat),
-        new THREE.Mesh(forearmIronGeo, this.ironMat)
-      );
+      const sleeveMesh = new THREE.Mesh(wideSleeveGeo, this.crimsonMat);
+      sleeveMesh.userData.skipNormalPass = true;
+      const handMesh = new THREE.Mesh(handDarkGeo, this.indigoMat);
+      handMesh.userData.skipNormalPass = true;
+      mirrorGroup.add(sleeveMesh, handMesh);
       arm.add(mirrorGroup);
       shoulder.add(arm);
       this.torso.add(shoulder);
@@ -1855,29 +1385,17 @@ export class Player {
     this.visualPivot.add(this.skinnedGlb.group);
     this.group.add(this.visualPivot);
 
-    // --- 7. Zero-GC 3-Slot Typographic `Z S M N` Armored Samurai Dash Clones + `ZZZZZZ` Ring ---
+    // --- 7. Zero-GC 3-Slot Typographic `Z S M N` Ronin Dash Clones + `ZZZZZZ` Ring ---
     const ghostGeo = trackGeo(
       mergeNormalizedGeometries(
         [
           {
-            geometry: createSamuraiDoCuirass(),
+            geometry: createRoninDurumagiCoatGeometry(),
             matrix: makeMat(0, 1.07, 0),
           },
           {
-            geometry: createKabutoDomeGeometry(),
-            matrix: makeMat(0, 1.86, 0),
-          },
-          {
-            geometry: createShikoroIndigoGeometry(),
-            matrix: makeMat(0, 1.86, 0),
-          },
-          {
-            geometry: createKuwagataCrestGeometry(),
-            matrix: makeMat(0, 1.86, 0),
-          },
-          {
-            geometry: new THREE.CylinderGeometry(0.24, 0.38, 0.64, 12, 2, true),
-            matrix: makeMat(0, 0.72, 0),
+            geometry: createRoninGatHatGeometry(),
+            matrix: makeMat(0, 1.85, 0),
           },
         ],
         true
@@ -2095,18 +1613,29 @@ export class Player {
       let cb = coreB;
 
       if (preset === 'SPECTRAL_BLUE') {
-        // Electric blue rising flames (#, *, +)
-        const life = (elapsedTime * (0.64 + speedRatio * 0.35) + phaseOff) % 1.0;
-        const theta = i * 2.39996 + elapsedTime * 1.15 + life * 1.4;
-        const rad = 0.36 + (i % 4) * 0.12 + Math.sin(life * Math.PI) * 0.14;
-        py = 0.24 + life * 2.25;
-        px = Math.cos(theta) * rad + trailX * life * 0.9;
-        pz = Math.sin(theta) * rad + trailZ * life * 0.9;
+        // Electric blue rising flames (#, *, +) focused atop the Gat hat crown & cuffs (Videos 1, 2, 7)
+        const life = (elapsedTime * (0.76 + speedRatio * 0.35) + phaseOff) % 1.0;
         const env = Math.sin(life * Math.PI);
+        if (i % 5 < 3) {
+          // Focused spectral blue flame plume crowning the Gat hat apex (above y=2.26 dome top)
+          const theta = i * 2.39996 + elapsedTime * 2.15 + life * 1.9;
+          const rad = (0.04 + (i % 4) * 0.055) * (1.0 - life * 0.42);
+          py = 2.24 + life * 0.64;
+          px = Math.cos(theta) * rad + trailX * life * 0.65;
+          pz = Math.sin(theta) * rad + trailZ * life * 0.65;
+          sz = 0.118 + (1.0 - life) * 0.072;
+        } else {
+          // Rising sleeve & hem wisps
+          const theta = i * 2.39996 + elapsedTime * 1.25 + life * 1.4;
+          const rad = 0.34 + (i % 3) * 0.09 + Math.sin(life * Math.PI) * 0.10;
+          py = 0.62 + life * 1.48;
+          px = Math.cos(theta) * rad + trailX * life * 0.9;
+          pz = Math.sin(theta) * rad + trailZ * life * 0.9;
+          sz = 0.092 + (1.0 - life) * 0.052;
+        }
         glyphIdx = SPECTRAL_BLUE_GLYPHS[(i + Math.floor(elapsedTime * 5.0 + life * 3.0)) % SPECTRAL_BLUE_GLYPHS.length];
-        sz = 0.105 + (1.0 - life) * 0.068;
-        alpha = env * (0.82 + this.weaponIgnite * 0.18);
-        const mixCore = Math.max(0, 1.0 - life * 1.35);
+        alpha = env * (0.94 + this.weaponIgnite * 0.06);
+        const mixCore = Math.max(0, 1.0 - life * 1.25);
         cr = THREE.MathUtils.lerp(outR, coreR, mixCore);
         cg = THREE.MathUtils.lerp(outG, coreG, mixCore);
         cb = THREE.MathUtils.lerp(outB, coreB, mixCore);

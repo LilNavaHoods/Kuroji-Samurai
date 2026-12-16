@@ -79,7 +79,7 @@ export const DEFAULT_HYBRID_CALIBRATION: HybridCalibrationState = {
   grainIntensity: DEFAULT_ASCII_CALIBRATION.grainIntensity,
   glitchIntensity: 0.0,
   fogDensity: DEFAULT_FOG_DENSITY,
-  auraPreset: 'GOLDEN_FLAME',
+  auraPreset: 'SPECTRAL_BLUE',
   masterVolume: 0.72,
   ambientVolume: 0.68,
   sfxVolume: 0.82,
@@ -251,19 +251,19 @@ export class StudioWorkbench {
       'pointer-events-none fixed inset-0 z-30 font-mono text-[#E2E8F0] select-none';
     this.root.setAttribute('data-testid', 'studio-workbench-root');
 
-    // --- 1. Discreet Top-Left Single-Line Status Badge (No scattered bars) ---
+    // --- 1. Technical Telemetry Badge (hidden by default for clean full-bleed viewport; toggleable) ---
     this.topBadgeEl = document.createElement('div');
     this.topBadgeEl.className =
-      'pointer-events-auto fixed top-3 left-3 px-2.5 py-1 bg-[#090C10]/92 border border-[#1E293B] text-[11px] leading-none tracking-wider text-[#94A3B8] tabular-nums whitespace-nowrap';
+      'hidden pointer-events-auto fixed top-3 left-3 px-2.5 py-1 bg-[#090C10]/92 border border-[#1E293B] text-[11px] leading-none tracking-wider text-[#94A3B8] tabular-nums whitespace-nowrap';
     this.topBadgeEl.textContent = 'KUROJI · 60 FPS · 450×187 · 0 DC';
     this.topBadgeEl.setAttribute('data-testid', 'studio-status-badge');
 
     // --- 1b. Discreet Bottom-Center Keyboard Controls Hint (Shrine Courtyard only) ---
     this.controlsHintEl = document.createElement('div');
     this.controlsHintEl.className =
-      'pointer-events-none fixed bottom-3 left-1/2 -translate-x-1/2 px-2.5 py-1 bg-[#090C10]/90 border border-[#1E293B] text-[10px] leading-none tracking-wide text-[#8FA8BF] whitespace-nowrap max-w-[92vw] overflow-hidden text-ellipsis';
+      'pointer-events-none fixed bottom-3 left-1/2 -translate-x-1/2 px-2.5 py-1 bg-[#05070A]/82 border border-[#17212E] text-[10px] leading-none tracking-wide text-[#7E95AB] whitespace-nowrap max-w-[92vw] overflow-hidden text-ellipsis';
     this.controlsHintEl.textContent =
-      'WASD Mover · CTRL/RMB Dash · LMB/J Corte · Q Chamas · E Pilares · R Selo · K Onda Inimigos · H Elmo · Tab Studio';
+      'WASD Mover · Scroll Zoom · LMB Corte · Q Fenda · E Pilares · R Aliados · 1-5 Aura · K Inimigos · H Chapéu · Tab Studio';
     this.controlsHintEl.setAttribute('data-testid', 'controls-hint-bar');
 
     // --- 2. Compact Top-Right Studio [Tab] Toggle Button ---
@@ -873,7 +873,7 @@ export class StudioWorkbench {
       ? 'px-2.5 py-0.5 text-[10px] border border-[#991B1B] bg-[#280B11] text-[#FDA4AF] cursor-pointer'
       : 'px-2.5 py-0.5 text-[10px] border border-[#34D399] bg-[#08241C] text-[#6EE7B7] cursor-pointer';
 
-    this.hatToggleBtn.textContent = this.heroHatVisible ? 'Elmo Kabuto [H]: ON' : 'Elmo Kabuto [H]: OFF';
+    this.hatToggleBtn.textContent = this.heroHatVisible ? 'Chapéu Gat [H]: ON' : 'Chapéu Gat [H]: OFF';
     this.hatToggleBtn.className = this.heroHatVisible
       ? 'w-full py-1 px-2 text-[10px] tracking-wide border border-[#F59E0B] bg-[#241A08] text-[#FDE68A] cursor-pointer text-center'
       : 'w-full py-1 px-2 text-[10px] tracking-wide border border-[#1E293B] bg-[#0F172A] hover:border-[#38BDF8] text-[#94A3B8] cursor-pointer text-center';
