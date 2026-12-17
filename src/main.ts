@@ -119,6 +119,26 @@ export function mountAsciiEngine(container: HTMLElement): AsciiEngineHandle {
   const combatOverlay = new CombatNumbersOverlay(container, eventBus);
   const renderModeListeners = new Set<(mode: RenderMode) => void>();
   let lastNotifiedRenderMode: RenderMode = renderer.getRenderMode();
+  let lastSyncedSceneId: SceneId | null = null;
+  let lastSyncedRenderMode: RenderMode | null = null;
+  let viewportWidth = Math.max(1, container.clientWidth || window.innerWidth);
+  let viewportHeight = Math.max(1, container.clientHeight || window.innerHeight);
+  const testSceneWaterRef = { dist: 6, x: 0, z: 2 };
+  const ambientSoundscapeScratch: {
+    windSpeed: number;
+    rainIntensity: number;
+    altitudeY: number;
+    biome: 'shadow_forest' | 'highland_cliffs';
+    nearProperty: boolean;
+    nearestWater: { dist: number; x: number; z: number } | null;
+  } = {
+    windSpeed: 1,
+    rainIntensity: 0,
+    altitudeY: 1.0,
+    biome: 'highland_cliffs',
+    nearProperty: false,
+    nearestWater: null,
+  };
 
   const notifyRenderModeIfChanged = (): void => {
     const current = renderer.getRenderMode();
@@ -142,13 +162,17 @@ export function mountAsciiEngine(container: HTMLElement): AsciiEngineHandle {
     if (!active) return;
 
     const mode = renderer.getRenderMode();
-    active.setRenderMode?.(mode);
+    if (active.id !== lastSyncedSceneId || mode !== lastSyncedRenderMode) {
+      active.setRenderMode?.(mode);
+      lastSyncedSceneId = active.id;
+      lastSyncedRenderMode = mode;
+    }
 
     const pos = active.getFocusPosition ? active.getFocusPosition(_focusPos) : _focusPos.set(0, 0, 0);
     const activeChunkSize = active.id === 'openworld' ? OPEN_WORLD_CHUNK_SIZE : CHUNK_SIZE;
     const { chunkX, chunkZ } = worldToChunkCoords(pos.x, pos.z, activeChunkSize);
 
-    if (typeof document !== 'undefined') {
+    if (typeof document !== 'undefined' && document.body.dataset.scene !== active.id) {
       document.body.dataset.scene = active.id;
     }
 
@@ -501,7 +525,10 @@ export function mountAsciiEngine(container: HTMLElement): AsciiEngineHandle {
     }
 
     applyCalibrationToActiveScene(hybridState);
-    active.setRenderMode?.(renderer.getRenderMode());
+    const currentMode = renderer.getRenderMode();
+    active.setRenderMode?.(currentMode);
+    lastSyncedSceneId = active.id;
+    lastSyncedRenderMode = currentMode;
     active.update(0.016, 0);
     renderer.render(active.scene, active.camera, 0);
     syncDebugState();
@@ -528,12 +555,7 @@ export function mountAsciiEngine(container: HTMLElement): AsciiEngineHandle {
       }
 
       if (active) {
-        combatOverlay.update(
-          dt,
-          active.camera,
-          Math.max(1, container.clientWidth || window.innerWidth),
-          Math.max(1, container.clientHeight || window.innerHeight)
-        );
+        combatOverlay.update(dt, active.camera, viewportWidth, viewportHeight);
         if (active.getZoomCellScale) {
           renderer.setZoomCellScale(active.getZoomCellScale());
         } else {
@@ -556,14 +578,15 @@ export function mountAsciiEngine(container: HTMLElement): AsciiEngineHandle {
             _camUp.z
           );
           if (active.id !== 'openworld') {
-            ambientSoundscape.update(dt, elapsedTime, {
-              windSpeed: hybridState.windIntensity,
-              rainIntensity: hybridState.rainIntensity,
-              altitudeY: 1.0,
-              biome: active.id === 'survival' ? 'shadow_forest' : 'highland_cliffs',
-              nearProperty: active.id === 'test',
-              nearestWater: active.id === 'test' ? { dist: 6, x: 0, z: 2 } : null,
-            });
+            ambientSoundscapeScratch.windSpeed = hybridState.windIntensity;
+            ambientSoundscapeScratch.rainIntensity = hybridState.rainIntensity;
+            ambientSoundscapeScratch.altitudeY = 1.0;
+            ambientSoundscapeScratch.biome =
+              active.id === 'survival' ? 'shadow_forest' : 'highland_cliffs';
+            ambientSoundscapeScratch.nearProperty = active.id === 'test';
+            ambientSoundscapeScratch.nearestWater =
+              active.id === 'test' ? testSceneWaterRef : null;
+            ambientSoundscape.update(dt, elapsedTime, ambientSoundscapeScratch);
           }
         }
       }
@@ -581,7 +604,7 @@ export function mountAsciiEngine(container: HTMLElement): AsciiEngineHandle {
   });
   gameLoop.start();
 
-  // Keyboard shortcuts: Tab (Studio), H (Toggle Kabuto), M (Matrix), Home (Reset Camera), I (Telemetry), F1/F2/F3 (Mode/Wireframe)
+  // Keyboard shortcuts: Tab (Studio), H (Toggle Kabuto), Shift+M (Matrix), M (World Map in SurvivalHUD), Home (Reset Camera), I (Telemetry), F1/F2/F3 (Mode/Wireframe)
   // Character movement & combat (WASD/Arrows, Shift, Space, Ctrl/RMB, LMB/J, Q/E/R Spells, Z/C Camera, +/-, F) are handled by InputManager.
   const onKeyDown = (event: KeyboardEvent): void => {
     if (event.key === 'Tab') {
@@ -592,7 +615,7 @@ export function mountAsciiEngine(container: HTMLElement): AsciiEngineHandle {
 
     if (isTextInputTarget(event.target)) return;
 
-    if (event.key === 'm' || event.key === 'M') {
+    if (event.shiftKey && (event.key === 'm' || event.key === 'M')) {
       event.preventDefault();
       toggleMatrixMode();
       return;
@@ -641,10 +664,10 @@ export function mountAsciiEngine(container: HTMLElement): AsciiEngineHandle {
   };
 
   const handleResize = (): void => {
-    const w = Math.max(1, container.clientWidth || window.innerWidth);
-    const h = Math.max(1, container.clientHeight || window.innerHeight);
-    sceneManager.resize(w, h);
-    renderer.resize(w, h);
+    viewportWidth = Math.max(1, container.clientWidth || window.innerWidth);
+    viewportHeight = Math.max(1, container.clientHeight || window.innerHeight);
+    sceneManager.resize(viewportWidth, viewportHeight);
+    renderer.resize(viewportWidth, viewportHeight);
     syncDebugState();
   };
 

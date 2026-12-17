@@ -1027,6 +1027,32 @@ export class AllySummonSystem {
     return count;
   }
 
+  public collectActivePositions(
+    centerX: number,
+    centerZ: number,
+    maxDistSq: number,
+    pool: Array<{ x: number; z: number }>,
+    out: Array<{ x: number; z: number }>
+  ): void {
+    out.length = 0;
+    for (let i = 0; i < ALLY_POOL_SIZE; i++) {
+      const ally = this.allies[i];
+      if (!ally.active) continue;
+      const dx = ally.x - centerX;
+      const dz = ally.z - centerZ;
+      if (dx * dx + dz * dz > maxDistSq) continue;
+      const idx = out.length;
+      let slot = pool[idx];
+      if (!slot) {
+        slot = { x: 0, z: 0 };
+        pool.push(slot);
+      }
+      slot.x = ally.x;
+      slot.z = ally.z;
+      out.push(slot);
+    }
+  }
+
   public setWireframe(wireframe: boolean): void {
     for (let i = 0; i < ALLY_POOL_SIZE; i++) {
       const rig = this.allies[i].rig;

@@ -80,7 +80,7 @@ export const ISOMETRIC_PITCH_CLASSIC = Math.atan(Math.SQRT1_2);
 export const ISOMETRIC_PITCH_HIGH = 0.74;
 
 export const GAME_CONFIG = {
-  defaultScene: 'test' as SceneId,
+  defaultScene: 'openworld' as SceneId,
   player: {
     walkSpeed: 5.2,
     runSpeed: 8.8,
@@ -103,26 +103,26 @@ export const GAME_CONFIG = {
     maxSlopeAlign: 0.28,
   } satisfies PlayerMovementConfig,
   camera: {
-    distance: 14.5,
-    minDistance: 8.2,
-    maxDistance: 22.0,
-    heightOffset: 1.25,
-    lookAtHeightOffset: 1.15,
-    minPitch: 0.68,
-    maxPitch: 0.68,
+    distance: 28.0,        // Enquadramento amplo (~14m vertical x 25m horizontal)
+    minDistance: 16.0,     // Close-up dramático (igual aos vídeos de combate/reflexo)
+    maxDistance: 44.0,     // Visão tática do mapa ao redor (Diablo 4 / PoE 2 / BG3)
+    heightOffset: 1.15,
+    lookAtHeightOffset: 1.05,
+    minPitch: 0.64,
+    maxPitch: 0.86,
     mouseSensitivity: 0.0,
-    positionDamping: 9.5,
-    targetDamping: 12.0,
+    positionDamping: 7.5,  // Seguir sedoso com leve inércia cinematográfica
+    targetDamping: 10.5,
     collisionPadding: 0.45,
-    groundClearance: 1.2,
-    baseFov: 25,
-    runFovBoost: 1.6,
-    dashFovBoost: 2.8,
-    lookAheadDistance: 2.2,
+    groundClearance: 1.6,
+    baseFov: 27,           // Telefoto baixo: elimina distorção de perspectiva (efeito 2D->3D)
+    runFovBoost: 1.2,
+    dashFovBoost: 2.0,
+    lookAheadDistance: 3.4, // Antecipa o terreno na direção do caminhar
     terrainRaySamples: 6,
     isometricLocked: true,
     fixedYaw: Math.PI * 0.25,
-    fixedPitch: 0.68,
+    fixedPitch: 0.78,      // ~44.7° (ângulo isométrico clássico ARPG)
   } satisfies ThirdPersonCameraConfig,
   survival: {
     initialHealth: 100,
@@ -156,7 +156,8 @@ export const GAME_CONFIG = {
 
 /**
  * Resolves the requested experience from a URL query string without relying on window globals.
- * `/` -> 'test' (original diorama preserved by default)
+ * `/` -> 'openworld' (Procedural OpenWorldScene by default)
+ * `/?scene=test` -> 'test' (original shrine courtyard diorama)
  * `/?scene=survival` -> 'survival' (SurvivalForestScene)
  * `/?scene=openworld` -> 'openworld' (Procedural OpenWorldScene)
  */
@@ -164,9 +165,10 @@ export function resolveSceneIdFromSearch(search: string): SceneId {
   if (!search) return GAME_CONFIG.defaultScene;
   const params = new URLSearchParams(search);
   const raw = params.get('scene')?.trim().toLowerCase();
+  if (raw === 'test') return 'test';
   if (raw === 'survival') return 'survival';
   if (raw === 'openworld' || raw === 'open-world') return 'openworld';
-  return 'test';
+  return GAME_CONFIG.defaultScene;
 }
 
 export function resolveWorldSeedFromSearch(search: string, fallback = 'KUROJI-7713'): string {

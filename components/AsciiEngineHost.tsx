@@ -1,7 +1,6 @@
 'use client';
 
 import { useCallback, useEffect, useRef, useState } from 'react';
-import { Sparkles } from 'lucide-react';
 import { mountAsciiEngine, type AsciiEngineHandle } from '@/src/main';
 import type { RenderMode } from '@/src/graphics/Renderer';
 import {
@@ -11,6 +10,7 @@ import {
   type GrainradSettings,
 } from '@/src/graphics/grainradPresets';
 import GrainradStudioDrawer from './GrainradStudioDrawer';
+import GoogleDriveDrawer from './GoogleDriveDrawer';
 
 const GRAINRAD_STORAGE_KEY = 'kuroji_grainrad_settings_v1';
 
@@ -47,8 +47,9 @@ function isEditableElement(target: EventTarget | null): boolean {
 
 /**
  * Isolated WebGL host component mounting the Three.js + ASCII engine once without
- * React reconciliation overhead inside the render loop, paired with the live
- * Grainrad Studio Drawer toggled via [G] or the top-right action button.
+ * React reconciliation overhead inside the render loop, paired with the keyboard-driven
+ * Grainrad Studio Drawer ([G]) and Google Drive integration panel ([Shift+G]).
+ * Zero technical buttons are rendered on the game viewport ("Menos é Mais").
  */
 export default function AsciiEngineHost() {
   const containerRef = useRef<HTMLDivElement | null>(null);
@@ -59,6 +60,7 @@ export default function AsciiEngineHost() {
   );
   const [renderMode, setRenderMode] = useState<RenderMode>('SURFACE_ASCII_3D');
   const [studioOpen, setStudioOpen] = useState(false);
+  const [driveOpen, setDriveOpen] = useState(false);
 
   useEffect(() => {
     const container = containerRef.current;
@@ -88,17 +90,23 @@ export default function AsciiEngineHost() {
 
   useEffect(() => {
     const onKeyDown = (event: KeyboardEvent): void => {
-      if (event.ctrlKey || event.metaKey || event.altKey) return;
+      if (event.repeat || event.ctrlKey || event.metaKey || event.altKey) return;
       if (isEditableElement(event.target)) return;
       if (event.code !== 'KeyG') return;
 
       event.preventDefault();
-      setStudioOpen((prev) => !prev);
+      if (event.shiftKey) {
+        setStudioOpen(false);
+        setDriveOpen((prev) => !prev);
+      } else {
+        setDriveOpen(false);
+        setStudioOpen((prev) => !prev);
+      }
     };
 
-    window.addEventListener('keydown', onKeyDown);
+    window.addEventListener('keydown', onKeyDown, true);
     return () => {
-      window.removeEventListener('keydown', onKeyDown);
+      window.removeEventListener('keydown', onKeyDown, true);
     };
   }, []);
 
@@ -126,6 +134,25 @@ export default function AsciiEngineHost() {
     });
   }, []);
 
+  const handleApplyDrivePreset = useCallback(
+    (nextSettings: GrainradSettings, nextRenderMode?: RenderMode) => {
+      const sanitized = sanitizeGrainradSettings(nextSettings);
+      setGrainradSettings(sanitized);
+      writeStoredGrainradSettings(sanitized);
+      if (nextRenderMode) {
+        engineRef.current?.updateGrainradSettings(sanitized, false);
+        engineRef.current?.setRenderMode(nextRenderMode);
+        setRenderMode(nextRenderMode);
+      } else {
+        engineRef.current?.updateGrainradSettings(sanitized, true);
+        if (engineRef.current) {
+          setRenderMode(engineRef.current.getRenderMode());
+        }
+      }
+    },
+    []
+  );
+
   const handleResetDefault = useCallback(() => {
     const defaults = getGrainradPresetSettings('dark_fantasy');
     setGrainradSettings(defaults);
@@ -141,22 +168,6 @@ export default function AsciiEngineHost() {
         aria-label="Kuroji 3D ASCII Viewport"
       />
 
-      {!studioOpen ? (
-        <button
-          type="button"
-          data-studio-ui="true"
-          data-testid="grainrad-studio-toggle"
-          onClick={() => setStudioOpen(true)}
-          onMouseDown={(event) => event.stopPropagation()}
-          onPointerDown={(event) => event.stopPropagation()}
-          onWheel={(event) => event.stopPropagation()}
-          className="fixed top-3 right-[122px] z-40 px-2.5 py-1 bg-[rgba(9,11,14,0.92)] border border-[#e7e2d7]/20 hover:border-[#e7e2d7]/55 text-[11px] leading-none tracking-wider text-[#e7e2d7] transition-colors cursor-pointer whitespace-nowrap flex items-center gap-1.5"
-        >
-          <Sparkles className="w-3 h-3 text-[#e7e2d7]/80" />
-          <span>Estúdio Grainrad [G]</span>
-        </button>
-      ) : null}
-
       <GrainradStudioDrawer
         open={studioOpen}
         settings={grainradSettings}
@@ -166,6 +177,14 @@ export default function AsciiEngineHost() {
         onUpdateSettings={handleUpdateSettings}
         onResetDefault={handleResetDefault}
         onClose={() => setStudioOpen(false)}
+      />
+
+      <GoogleDriveDrawer
+        open={driveOpen}
+        grainradSettings={grainradSettings}
+        renderMode={renderMode}
+        onApplyPreset={handleApplyDrivePreset}
+        onClose={() => setDriveOpen(false)}
       />
     </div>
   );

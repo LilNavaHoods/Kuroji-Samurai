@@ -17,7 +17,10 @@ export class GameLoop {
   private readonly webglRenderer: THREE.WebGLRenderer;
 
   private running = false;
-  private frameId = 0;
+  private rafId: number | null = null;
+  private timeoutId: number | null = null;
+  private pendingSync: WebGLSync | null = null;
+  private pendingSyncGl: WebGL2RenderingContext | null = null;
   private lastTimestamp = 0;
   private elapsedTime = 0;
 
@@ -55,48 +58,84 @@ export class GameLoop {
   public stop(): void {
     if (!this.running) return;
     this.running = false;
-    cancelAnimationFrame(this.frameId);
-    window.clearTimeout(this.frameId);
+    if (this.rafId !== null) {
+      cancelAnimationFrame(this.rafId);
+      this.rafId = null;
+    }
+    if (this.timeoutId !== null) {
+      window.clearTimeout(this.timeoutId);
+      this.timeoutId = null;
+    }
+    this.releasePendingSync();
   }
+
+  private releasePendingSync(): void {
+    if (this.pendingSync !== null && this.pendingSyncGl !== null) {
+      this.pendingSyncGl.deleteSync(this.pendingSync);
+    }
+    this.pendingSync = null;
+    this.pendingSyncGl = null;
+  }
+
+  private readonly tickFromTimeout = (): void => {
+    this.timeoutId = null;
+    this.tick(performance.now());
+  };
+
+  private readonly pollSoftwareSync = (): void => {
+    this.timeoutId = null;
+    if (!this.running) {
+      this.releasePendingSync();
+      return;
+    }
+    const gl = this.pendingSyncGl;
+    const sync = this.pendingSync;
+    if (!gl || !sync) {
+      this.timeoutId = window.setTimeout(this.tickFromTimeout, 80);
+      return;
+    }
+    const status = gl.getSyncParameter(sync, gl.SYNC_STATUS);
+    if (status === gl.UNSIGNALED) {
+      this.timeoutId = window.setTimeout(this.pollSoftwareSync, 5);
+    } else {
+      this.releasePendingSync();
+      this.timeoutId = window.setTimeout(this.tickFromTimeout, 80);
+    }
+  };
 
   private scheduleNext(immediate: boolean): void {
     if (!this.running) return;
 
     if (!this.isSoftwareGl || immediate) {
-      this.frameId = requestAnimationFrame(this.tick);
+      this.rafId = requestAnimationFrame(this.tick);
       return;
     }
 
     // Software WebGL path: wait for WebGL2 fence completion, then yield 80ms
     const gl = this.webglRenderer.getContext() as WebGL2RenderingContext;
-    if (typeof gl.fenceSync === 'function') {
+    if (gl && typeof gl.fenceSync === 'function') {
+      this.releasePendingSync();
       const sync = gl.fenceSync(gl.SYNC_GPU_COMMANDS_COMPLETE, 0);
       gl.flush();
-      const poll = () => {
-        if (!this.running) {
-          if (sync) gl.deleteSync(sync);
-          return;
-        }
-        const status = sync ? gl.getSyncParameter(sync, gl.SYNC_STATUS) : gl.SIGNALED;
-        if (status === gl.UNSIGNALED) {
-          this.frameId = window.setTimeout(poll, 5);
-        } else {
-          if (sync) gl.deleteSync(sync);
-          this.frameId = window.setTimeout(() => this.tick(performance.now()), 80);
-        }
-      };
-      this.frameId = window.setTimeout(poll, 5);
-    } else {
-      this.frameId = window.setTimeout(() => this.tick(performance.now()), 90);
+      if (sync) {
+        this.pendingSync = sync;
+        this.pendingSyncGl = gl;
+        this.timeoutId = window.setTimeout(this.pollSoftwareSync, 5);
+        return;
+      }
     }
+    this.timeoutId = window.setTimeout(this.tickFromTimeout, 90);
   }
 
   private readonly tick = (now: number): void => {
+    this.rafId = null;
     if (!this.running) return;
 
-    const rawDt = Math.max(0.0001, (now - this.lastTimestamp) * 0.001);
-    this.lastTimestamp = now;
+    const safeNow = Number.isFinite(now) ? now : performance.now();
+    const rawDt = Math.max(0.0001, (safeNow - this.lastTimestamp) * 0.001);
+    this.lastTimestamp = safeNow;
     const clampedDt = Math.min(rawDt, 0.05);
+    const fpsDt = Math.min(rawDt, 0.25);
     this.elapsedTime += clampedDt;
 
     const frameStart = performance.now();
@@ -105,7 +144,7 @@ export class GameLoop {
     const frameWorkMs = Math.max(0.1, performance.now() - frameStart);
 
     this.fpsFrameCount++;
-    this.fpsAccumSeconds += rawDt;
+    this.fpsAccumSeconds += fpsDt;
     this.frameWorkAccumMs += frameWorkMs;
 
     if (this.fpsAccumSeconds >= 0.4) {

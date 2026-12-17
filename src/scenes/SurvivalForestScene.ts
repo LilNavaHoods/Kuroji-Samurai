@@ -118,6 +118,10 @@ export class SurvivalForestScene implements IGameScene {
   private readonly interactUnsub: () => void;
 
   private auraPreset: AuraPreset = 'GOLDEN_FLAME';
+  private lastActiveSpellDataset = '';
+  private lastSpellQReadyDataset = '';
+  private lastSpellEReadyDataset = '';
+  private lastSpellRReadyDataset = '';
   private disposed = false;
 
   constructor(options: SurvivalForestSceneOptions) {
@@ -551,6 +555,7 @@ export class SurvivalForestScene implements IGameScene {
     this.playerMovement.yaw = Math.PI;
     this.grassField.setPlayerPosition(0, spawnY, 0);
     this.grassCarpet.setPlayerPosition(0, spawnY, 0);
+    this.lightRegistry.setPlayerWorldPosition(0, spawnY, 0);
 
     const stateMachine = new PlayerStateMachine(options.eventBus);
     this.thirdPersonCamera = new ThirdPersonCamera(
@@ -643,6 +648,7 @@ export class SurvivalForestScene implements IGameScene {
     const pPos = this.playerMovement.position;
     this.grassField.setPlayerPosition(pPos.x, pPos.y, pPos.z);
     this.grassCarpet.setPlayerPosition(pPos.x, pPos.y, pPos.z);
+    this.lightRegistry.setPlayerWorldPosition(pPos.x, pPos.y, pPos.z);
 
     const charmPos = this.player.getLanternLightPosition();
     const charmFlicker =
@@ -688,11 +694,28 @@ export class SurvivalForestScene implements IGameScene {
     this.atmosphere.update(dt, elapsedTime);
 
     if (typeof document !== 'undefined') {
-      document.body.dataset.activeSpell = this.spellVfx.getActiveSpellType() ?? 'none';
+      const ds = document.body.dataset;
+      const activeSpell = this.spellVfx.getActiveSpellType() ?? 'none';
+      if (activeSpell !== this.lastActiveSpellDataset) {
+        this.lastActiveSpellDataset = activeSpell;
+        ds.activeSpell = activeSpell;
+      }
       const cds = this.playerController.getSpellCooldowns();
-      document.body.dataset.spellQReady = cds.flameCurtain.ready ? 'true' : 'false';
-      document.body.dataset.spellEReady = cds.spiritPillars.ready ? 'true' : 'false';
-      document.body.dataset.spellRReady = cds.runeNova.ready ? 'true' : 'false';
+      const qReady = cds.flameCurtain.ready ? 'true' : 'false';
+      if (qReady !== this.lastSpellQReadyDataset) {
+        this.lastSpellQReadyDataset = qReady;
+        ds.spellQReady = qReady;
+      }
+      const eReady = cds.spiritPillars.ready ? 'true' : 'false';
+      if (eReady !== this.lastSpellEReadyDataset) {
+        this.lastSpellEReadyDataset = eReady;
+        ds.spellEReady = eReady;
+      }
+      const rReady = cds.runeNova.ready ? 'true' : 'false';
+      if (rReady !== this.lastSpellRReadyDataset) {
+        this.lastSpellRReadyDataset = rReady;
+        ds.spellRReady = rReady;
+      }
     }
   }
 

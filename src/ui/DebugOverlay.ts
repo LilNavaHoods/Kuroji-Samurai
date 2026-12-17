@@ -202,16 +202,14 @@ interface SliderHandle {
 
 /**
  * Grainrad-Style Minimalist Studio Workbench UI:
- * - Collapsed default: 100% full-bleed viewport with ONLY a discreet top-left single-line badge
- *   (`KUROJI · 60 FPS · 320×150 · <100 DC`) and a compact top-right `Studio [Tab]` button.
- * - Expanded (`Tab` or click): Fixed `296px` right-hand retractable drawer (`#090C10/94`,
- *   `1px` border, zero CSS `backdrop-filter`, 6 collapsible sections, Copy Preset JSON).
+ * - Collapsed default: 100% full-bleed viewport with zero floating technical buttons
+ *   (opens strictly via the `Tab` keyboard shortcut).
+ * - Expanded (`Tab`): Fixed `296px` right-hand retractable drawer (`#090C10/95`,
+ *   `1px` border, zero CSS `backdrop-filter`, collapsible sections, Copy Preset JSON).
  */
 export class StudioWorkbench {
   private readonly root: HTMLDivElement;
   private readonly topBadgeEl: HTMLDivElement;
-  private readonly controlsHintEl: HTMLDivElement;
-  private readonly studioToggleBtn: HTMLButtonElement;
   private readonly drawer: HTMLElement;
   private readonly drawerModeTag: HTMLSpanElement;
   private readonly copyBtn: HTMLButtonElement;
@@ -258,28 +256,7 @@ export class StudioWorkbench {
     this.topBadgeEl.textContent = 'KUROJI · 60 FPS · 450×187 · 0 DC';
     this.topBadgeEl.setAttribute('data-testid', 'studio-status-badge');
 
-    // --- 1b. Discreet Bottom-Center Keyboard Controls Hint (Shrine Courtyard only) ---
-    this.controlsHintEl = document.createElement('div');
-    this.controlsHintEl.className =
-      'pointer-events-none fixed bottom-3 left-1/2 -translate-x-1/2 px-2.5 py-1 bg-[#05070A]/82 border border-[#17212E] text-[10px] leading-none tracking-wide text-[#7E95AB] whitespace-nowrap max-w-[92vw] overflow-hidden text-ellipsis';
-    this.controlsHintEl.textContent =
-      'WASD Mover · Scroll Zoom · LMB Corte · Q Fenda · E Pilares · R Aliados · 1-5 Aura · K Inimigos · H Chapéu · Tab Studio';
-    this.controlsHintEl.setAttribute('data-testid', 'controls-hint-bar');
-
-    // --- 2. Compact Top-Right Studio [Tab] Toggle Button ---
-    this.studioToggleBtn = document.createElement('button');
-    this.studioToggleBtn.type = 'button';
-    this.studioToggleBtn.className =
-      'pointer-events-auto fixed top-3 right-3 z-40 px-2.5 py-1 bg-[#090C10]/92 border border-[#1E293B] hover:border-[#38BDF8] text-[11px] leading-none tracking-wider text-[#E2E8F0] transition-colors cursor-pointer whitespace-nowrap';
-    this.studioToggleBtn.textContent = 'Studio [Tab]';
-    this.studioToggleBtn.setAttribute('data-testid', 'studio-toggle-btn');
-    this.studioToggleBtn.setAttribute('aria-expanded', 'false');
-    this.studioToggleBtn.addEventListener('click', () => {
-      this.studioToggleBtn.blur();
-      this.toggleDrawer();
-    });
-
-    // --- 3. Retractable Fixed 296px Right-Hand Drawer (Zero backdrop-filter) ---
+    // --- 2. Retractable Fixed 296px Right-Hand Drawer (Opens strictly via Tab) ---
     this.drawer = document.createElement('aside');
     this.drawer.className =
       'pointer-events-auto fixed top-0 right-0 bottom-0 z-35 w-[296px] bg-[#090C10]/95 border-l border-[#1E293B] flex flex-col translate-x-full transition-transform duration-150 ease-out';
@@ -777,7 +754,7 @@ export class StudioWorkbench {
     secWorld.append(utilGrid);
 
     this.drawer.append(drawerHead, scrollBody);
-    this.root.append(this.topBadgeEl, this.controlsHintEl, this.studioToggleBtn, this.drawer);
+    this.root.append(this.topBadgeEl, this.drawer);
     container.appendChild(this.root);
 
     this.syncAllControls();
@@ -792,8 +769,6 @@ export class StudioWorkbench {
     this.drawerOpen = open;
     this.drawer.classList.toggle('translate-x-full', !open);
     this.drawer.classList.toggle('translate-x-0', open);
-    this.studioToggleBtn.classList.toggle('hidden', open);
-    this.studioToggleBtn.setAttribute('aria-expanded', String(open));
     this.actions.onDrawerToggle?.(open);
   }
 
@@ -900,7 +875,6 @@ export class StudioWorkbench {
     this.activeRenderMode = metrics.renderMode;
     if (metrics.sceneId && metrics.sceneId !== this.activeSceneId) {
       this.activeSceneId = metrics.sceneId;
-      this.controlsHintEl.classList.toggle('hidden', this.activeSceneId !== 'test');
       this.syncAllControls();
     }
 

@@ -1498,34 +1498,34 @@ export class EmissiveFxBuilder {
     if (step === 1) {
       // Diagonal descending right-to-left golden-crimson ASCII cut
       this.slashMesh.rotation.set(0.22, 0.14, -0.46);
-      this.slashMesh.scale.set(1.08, 1.0, 1.14);
+      this.slashMesh.scale.set(1.18, 1.0, 1.24);
       u.uDirection.value = 1.0;
-      (u.uCoreColor.value as THREE.Color).setRGB(1.48, 1.24, 0.58);
-      (u.uOuterColor.value as THREE.Color).setRGB(1.38, 0.30, 0.10);
-      this.slashDuration = 0.28;
+      (u.uCoreColor.value as THREE.Color).setRGB(1.54, 1.28, 0.60);
+      (u.uOuterColor.value as THREE.Color).setRGB(1.42, 0.32, 0.10);
+      this.slashDuration = 0.30;
       this.slashSpinRate = -1.6;
     } else if (step === 2) {
       // Ascending reverse left-to-right counter flame slash
       this.slashMesh.rotation.set(-0.18, -0.12, 0.52);
-      this.slashMesh.scale.set(1.16, 1.0, 1.22);
+      this.slashMesh.scale.set(1.26, 1.0, 1.32);
       u.uDirection.value = -1.0;
-      (u.uCoreColor.value as THREE.Color).setRGB(1.52, 1.28, 0.62);
-      (u.uOuterColor.value as THREE.Color).setRGB(1.42, 0.24, 0.10);
-      this.slashDuration = 0.3;
+      (u.uCoreColor.value as THREE.Color).setRGB(1.56, 1.30, 0.64);
+      (u.uOuterColor.value as THREE.Color).setRGB(1.46, 0.26, 0.10);
+      this.slashDuration = 0.32;
       this.slashSpinRate = 1.9;
     } else {
       // Wide spinning horizontal finisher (blazing gold-crimson glyph arc)
       this.slashMesh.rotation.set(0.06, 0.0, 0.08);
-      this.slashMesh.scale.set(1.45, 1.0, 1.45);
+      this.slashMesh.scale.set(1.52, 1.0, 1.52);
       u.uDirection.value = 1.0;
-      (u.uCoreColor.value as THREE.Color).setRGB(1.56, 1.32, 0.66);
-      (u.uOuterColor.value as THREE.Color).setRGB(1.45, 0.20, 0.10);
-      this.slashDuration = 0.4;
+      (u.uCoreColor.value as THREE.Color).setRGB(1.62, 1.36, 0.68);
+      (u.uOuterColor.value as THREE.Color).setRGB(1.50, 0.22, 0.10);
+      this.slashDuration = 0.42;
       this.slashSpinRate = -4.2;
     }
 
     u.uProgress.value = 0;
-    u.uStrength.value = 1.0;
+    u.uStrength.value = 1.15;
     this.slashTimer = 0;
 
     const fx = Math.sin(yaw) * 1.15;
@@ -1551,20 +1551,21 @@ export class EmissiveFxBuilder {
   ): void {
     if (!this.groundBurstMesh || !this.groundBurstMat) return;
     this.groundBurstMesh.position.set(worldPos.x, worldPos.y + 0.06, worldPos.z);
-    const scale = tint === 'dash' ? 1.1 : 0.72 + strength * 0.5;
+    const scale = tint === 'dash' ? 1.42 : 0.78 + strength * 0.52;
     this.groundBurstMesh.scale.set(scale, 1, scale);
     this.groundBurstMesh.visible = true;
 
     const col = this.groundBurstMat.uniforms.uColor.value as THREE.Color;
     if (tint === 'dash') {
-      col.setRGB(0.45, 0.88, 1.12);
+      col.setRGB(0.48, 0.92, 1.18);
     } else {
       col.setRGB(0.68, 0.78, 0.88);
     }
+    const peak = tint === 'dash' ? Math.max(0.55, Math.min(0.92, strength * 0.9)) : Math.max(0.25, Math.min(0.75, strength * 0.65));
     this.groundBurstMat.uniforms.uProgress.value = 0;
-    this.groundBurstMat.uniforms.uStrength.value = strength * 0.65;
-    this.groundBurstPeakStrength = Math.max(0.25, Math.min(0.75, strength * 0.65));
-    this.groundBurstDuration = tint === 'dash' ? 0.26 : 0.32;
+    this.groundBurstMat.uniforms.uStrength.value = peak;
+    this.groundBurstPeakStrength = peak;
+    this.groundBurstDuration = tint === 'dash' ? 0.34 : 0.32;
     this.groundBurstTimer = 0;
   }
 

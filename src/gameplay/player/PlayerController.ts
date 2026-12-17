@@ -82,13 +82,48 @@ export class PlayerController {
   private readonly syncExtrasScratch: PlayerSyncExtras;
   private readonly cameraCtxScratch: CameraUpdateContext = {};
   private readonly combatTelemetryScratch: CombatTelemetrySnapshot;
+  private readonly moveInputScratch: Parameters<PlayerMovement['step']>[1] = {
+    forwardAxis: 0,
+    rightAxis: 0,
+    cameraYaw: 0,
+    wantsSprint: false,
+    canSprint: true,
+    wantsJump: false,
+    wantsDash: false,
+    canDash: true,
+    lungeImpulse: 0,
+    aimYaw: undefined,
+    speedMultiplier: 1.0,
+  };
+  private readonly fsmInputScratch: Parameters<PlayerStateMachine['update']>[0] = {
+    grounded: true,
+    verticalVelocity: 0,
+    horizontalSpeed: 0,
+    isSprinting: false,
+    isDashing: false,
+  };
+  private readonly survivalInputScratch: Parameters<SurvivalManager['update']>[1] = {
+    isSprinting: false,
+    jumpedThisStep: false,
+    dashedThisStep: false,
+    playerX: 0,
+    playerZ: 0,
+  };
 
   private lastEmitX = Number.NaN;
   private lastEmitY = Number.NaN;
   private lastEmitZ = Number.NaN;
   private lastEmitYaw = Number.NaN;
   private lastZone = '';
-  private lastTelemetryKey = '';
+  private lastTeleState: PlayerMovementState | '' = '';
+  private lastTeleCombo = -1;
+  private lastTeleRatioBucket = -1;
+  private lastTeleDashReady = false;
+  private lastTeleFovBucket = -1;
+  private lastTeleQBucket = -1;
+  private lastTeleEBucket = -1;
+  private lastTeleRBucket = -1;
+  private lastTeleActiveSpell: CombatTelemetrySnapshot['activeSpell'] | undefined = undefined;
   private disposed = false;
 
   constructor(options: PlayerControllerOptions) {
@@ -387,19 +422,19 @@ export class PlayerController {
     const wantsJump = this.input.wasActionJustPressed('jump') && this.survival.canJump();
     const wantsDash = this.input.wasActionJustPressed('dash') && this.survival.canDash();
 
-    const stepResult = this.movement.step(dt, {
-      forwardAxis: axes.forward,
-      rightAxis: axes.right,
-      cameraYaw: this.thirdPersonCamera.getYaw(),
-      wantsSprint,
-      canSprint: this.survival.canSprint(),
-      wantsJump,
-      wantsDash,
-      canDash: this.survival.canDash(),
-      lungeImpulse,
-      aimYaw,
-      speedMultiplier: this.stateMachine.isAttacking() ? 0.34 : 1.0,
-    });
+    this.moveInputScratch.forwardAxis = axes.forward;
+    this.moveInputScratch.rightAxis = axes.right;
+    this.moveInputScratch.cameraYaw = this.thirdPersonCamera.getYaw();
+    this.moveInputScratch.wantsSprint = wantsSprint;
+    this.moveInputScratch.canSprint = this.survival.canSprint();
+    this.moveInputScratch.wantsJump = wantsJump;
+    this.moveInputScratch.wantsDash = wantsDash;
+    this.moveInputScratch.canDash = this.survival.canDash();
+    this.moveInputScratch.lungeImpulse = lungeImpulse;
+    this.moveInputScratch.aimYaw = aimYaw;
+    this.moveInputScratch.speedMultiplier = this.stateMachine.isAttacking() ? 0.34 : 1.0;
+
+    const stepResult = this.movement.step(dt, this.moveInputScratch);
 
     if (stepResult.dashedThisStep) {
       this.stateMachine.notifyDashStarted();
@@ -464,21 +499,19 @@ export class PlayerController {
       });
     }
 
-    const state = this.stateMachine.update({
-      grounded: stepResult.grounded,
-      verticalVelocity: stepResult.verticalVelocity,
-      horizontalSpeed: stepResult.horizontalSpeed,
-      isSprinting: stepResult.isSprinting,
-      isDashing: stepResult.isDashing,
-    });
+    this.fsmInputScratch.grounded = stepResult.grounded;
+    this.fsmInputScratch.verticalVelocity = stepResult.verticalVelocity;
+    this.fsmInputScratch.horizontalSpeed = stepResult.horizontalSpeed;
+    this.fsmInputScratch.isSprinting = stepResult.isSprinting;
+    this.fsmInputScratch.isDashing = stepResult.isDashing;
+    const state = this.stateMachine.update(this.fsmInputScratch);
 
-    this.survival.update(dt, {
-      isSprinting: stepResult.isSprinting,
-      jumpedThisStep: stepResult.jumpedThisStep,
-      dashedThisStep: stepResult.dashedThisStep,
-      playerX: this.movement.position.x,
-      playerZ: this.movement.position.z,
-    });
+    this.survivalInputScratch.isSprinting = stepResult.isSprinting;
+    this.survivalInputScratch.jumpedThisStep = stepResult.jumpedThisStep;
+    this.survivalInputScratch.dashedThisStep = stepResult.dashedThisStep;
+    this.survivalInputScratch.playerX = this.movement.position.x;
+    this.survivalInputScratch.playerZ = this.movement.position.z;
+    this.survival.update(dt, this.survivalInputScratch);
 
     const groundY = this.groundHeightSampler
       ? this.groundHeightSampler(this.movement.position.x, this.movement.position.z)
@@ -526,9 +559,31 @@ export class PlayerController {
     const qBucket = Math.ceil(this.spellCooldowns.flameCurtain.remaining * 10);
     const eBucket = Math.ceil(this.spellCooldowns.spiritPillars.remaining * 10);
     const rBucket = Math.ceil(this.spellCooldowns.runeNova.remaining * 10);
-    const key = `${state}:${comboStep}:${ratioBucket}:${dashReady ? 1 : 0}:${fovBucket}:${qBucket}:${eBucket}:${rBucket}:${activeSpell ?? ''}`;
-    if (!force && key === this.lastTelemetryKey) return;
-    this.lastTelemetryKey = key;
+
+    if (
+      !force &&
+      state === this.lastTeleState &&
+      comboStep === this.lastTeleCombo &&
+      ratioBucket === this.lastTeleRatioBucket &&
+      dashReady === this.lastTeleDashReady &&
+      fovBucket === this.lastTeleFovBucket &&
+      qBucket === this.lastTeleQBucket &&
+      eBucket === this.lastTeleEBucket &&
+      rBucket === this.lastTeleRBucket &&
+      activeSpell === this.lastTeleActiveSpell
+    ) {
+      return;
+    }
+
+    this.lastTeleState = state;
+    this.lastTeleCombo = comboStep;
+    this.lastTeleRatioBucket = ratioBucket;
+    this.lastTeleDashReady = dashReady;
+    this.lastTeleFovBucket = fovBucket;
+    this.lastTeleQBucket = qBucket;
+    this.lastTeleEBucket = eBucket;
+    this.lastTeleRBucket = rBucket;
+    this.lastTeleActiveSpell = activeSpell;
 
     this.combatTelemetryScratch.state = state;
     this.combatTelemetryScratch.comboStep = comboStep;

@@ -108,13 +108,13 @@ export class ThirdPersonCamera {
     this.isSoftwareGl = isSoftwareGl;
     const isIsoLocked = this.config.isometricLocked !== false;
     this.yaw = isIsoLocked ? (this.config.fixedYaw ?? Math.PI * 0.25) : 0;
-    this.pitch = isIsoLocked ? (this.config.fixedPitch ?? 0.68) : 0.32;
+    this.pitch = isIsoLocked ? (this.config.fixedPitch ?? 0.78) : 0.32;
     this.distance = this.config.distance;
     this.targetDistance = this.config.distance;
     this.currentSafeDistance = this.distance;
-    this.currentFov = this.config.baseFov ?? 26;
+    this.currentFov = this.config.baseFov ?? 27;
     this.lastAppliedFov = this.currentFov;
-    this.camera = new THREE.PerspectiveCamera(this.currentFov, Math.max(0.1, aspect), 0.2, 180);
+    this.camera = new THREE.PerspectiveCamera(this.currentFov, Math.max(0.1, aspect), 0.2, 260);
   }
 
   public setObstaclesProvider(
@@ -148,7 +148,7 @@ export class ThirdPersonCamera {
   }
 
   public setFixedPitch(pitch: number): void {
-    const clamped = Math.max(0.55, Math.min(0.85, pitch));
+    const clamped = Math.max(0.55, Math.min(0.88, pitch));
     this.config.fixedPitch = clamped;
     if (this.config.isometricLocked !== false) {
       this.pitch = clamped;
@@ -175,8 +175,16 @@ export class ThirdPersonCamera {
     if (wheelDeltaY === 0) return;
     this.targetDistance = Math.max(
       this.config.minDistance,
-      Math.min(this.config.maxDistance, this.targetDistance + wheelDeltaY * 0.004)
+      Math.min(this.config.maxDistance, this.targetDistance + wheelDeltaY * 0.012)
     );
+  }
+
+  /**
+   * Copies the active camera -> target occlusion ray segment into caller-owned scratch vectors (zero GC).
+   */
+  public getOcclusionRaySegment(outCamPos: THREE.Vector3, outPlayerPos: THREE.Vector3): void {
+    outCamPos.copy(this.currentPosition);
+    outPlayerPos.copy(this.currentTarget);
   }
 
   /**
@@ -208,7 +216,7 @@ export class ThirdPersonCamera {
   public resetBehindYaw(characterFacingYaw: number): void {
     if (this.config.isometricLocked !== false) {
       this.yaw = this.config.fixedYaw ?? Math.PI * 0.25;
-      this.pitch = this.config.fixedPitch ?? 0.68;
+      this.pitch = this.config.fixedPitch ?? 0.78;
       this.targetDistance = this.config.distance;
       this.distance = this.config.distance;
       return;
@@ -227,6 +235,8 @@ export class ThirdPersonCamera {
   /**
    * Computes safe unobstructed pullback distance against both cylindrical structures/trees
    * AND rolling open-world terrain ridges along the pivot -> desired camera ray.
+   * In ARPG isometric locked mode, returns maxDist directly (no destructive obstacle pullback;
+   * occluding roofs/timber/canopies use Bayer 4x4 shader cutout instead, while groundClearance is enforced).
    */
   private computeSafeDistance(
     pivotX: number,
@@ -237,6 +247,9 @@ export class ThirdPersonCamera {
     dirZ: number,
     maxDist: number
   ): number {
+    if (this.config.isometricLocked !== false) {
+      return maxDist;
+    }
     let safeDist = maxDist;
     const pad = this.config.collisionPadding;
     const minPullback = Math.max(1.85, this.config.minDistance * 0.62);
@@ -322,11 +335,21 @@ export class ThirdPersonCamera {
       anchorPos.z + this.lookAheadZ
     );
 
-    // 2. Spherical orbit vector behind & above the protagonist (strictly locked in isometric mode)
+    // Smoothly damp scroll-wheel target distance & combat spell +12% zoom-out
+    this.distance += (this.targetDistance - this.distance) * (1 - Math.exp(-10.5 * safeDt));
+
+    // 2. Spherical orbit vector behind & above the protagonist (strictly locked yaw + zoom-coupled pitch in ARPG isometric mode)
     const isIsoLocked = cfg.isometricLocked !== false;
     if (isIsoLocked) {
       this.yaw = cfg.fixedYaw ?? Math.PI * 0.25;
-      this.pitch = cfg.fixedPitch ?? 0.68;
+      const zoomT = THREE.MathUtils.clamp(
+        (this.distance - this.config.minDistance) /
+          Math.max(0.01, this.config.maxDistance - this.config.minDistance),
+        0,
+        1
+      );
+      const dynamicIsoPitch = THREE.MathUtils.lerp(0.64, 0.86, zoomT);
+      this.pitch = THREE.MathUtils.lerp(this.pitch, dynamicIsoPitch, 1 - Math.exp(-8.0 * safeDt));
     }
     const cosPitch = Math.cos(this.pitch);
     const sinPitch = Math.sin(this.pitch);
@@ -334,8 +357,6 @@ export class ThirdPersonCamera {
     const dirY = sinPitch;
     const dirZ = Math.cos(this.yaw) * cosPitch;
 
-    // Smoothly damp scroll-wheel target distance & combat spell +12% zoom-out
-    this.distance += (this.targetDistance - this.distance) * (1 - Math.exp(-10.5 * safeDt));
     if (this.spellZoomDuration > 0) {
       this.spellZoomElapsed += safeDt;
       this.currentSpellZoom = computeSpellZoomMultiplier(
@@ -356,17 +377,15 @@ export class ThirdPersonCamera {
       this.distance * this.currentSpellZoom
     );
     const pivotY = anchorPos.y + cfg.heightOffset;
-    const targetSafeDist = isIsoLocked
-      ? desiredCombatDist
-      : this.computeSafeDistance(
-          anchorPos.x,
-          pivotY,
-          anchorPos.z,
-          dirX,
-          dirY,
-          dirZ,
-          desiredCombatDist
-        );
+    const targetSafeDist = this.computeSafeDistance(
+      anchorPos.x,
+      pivotY,
+      anchorPos.z,
+      dirX,
+      dirY,
+      dirZ,
+      desiredCombatDist
+    );
 
     // Pull in rapidly when hitting terrain/walls, ease back out smoothly when clear
     const distRate = targetSafeDist < this.currentSafeDistance ? 22.0 : 7.5;

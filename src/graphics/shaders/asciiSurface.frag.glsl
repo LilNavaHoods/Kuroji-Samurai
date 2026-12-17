@@ -72,6 +72,10 @@ uniform float uPointLightDecay[MAX_POINT_LIGHTS];
 uniform vec3 uFogColor;
 uniform float uFogDensity;
 
+uniform float uCameraFadeEnabled;
+uniform vec3 uPlayerWorldPos;
+uniform float uFadeRadius;
+
 varying vec2 vUv;
 varying vec3 vWorldPos;
 varying vec3 vWorldNormal;
@@ -189,6 +193,27 @@ vec2 computeSurfaceCoords(
 }
 
 void main() {
+  // ARPG Isometric Camera Occlusion Cutout (Bayer 4x4 ordered dither window around samurai)
+  if (uCameraFadeEnabled > 0.5) {
+    vec3 focusPos = uPlayerWorldPos + vec3(0.0, 1.2, 0.0);
+    vec3 seg = focusPos - cameraPosition;
+    float segLenSq = max(dot(seg, seg), 1e-4);
+    float t = dot(vWorldPos - cameraPosition, seg) / segLenSq;
+    if (t > 0.08 && t < 0.94) {
+      vec3 closestPt = cameraPosition + seg * t;
+      float perpDist = length(vWorldPos - closestPt);
+      float radius = max(uFadeRadius, 0.05);
+      if (perpDist < radius) {
+        float fadeAmount = 1.0 - smoothstep(radius * 0.28, radius, perpDist);
+        float segMask = smoothstep(0.08, 0.16, t) * (1.0 - smoothstep(0.86, 0.94, t));
+        float cutoutStrength = fadeAmount * segMask;
+        if (cutoutStrength > bayer4x4(gl_FragCoord.xy)) {
+          discard;
+        }
+      }
+    }
+  }
+
   vec3 geomN = normalize(vWorldNormal);
   if (!gl_FrontFacing) geomN = -geomN;
 
@@ -426,7 +451,7 @@ void main() {
   vec3 metallicHighlight = mix(uDirLightColor, effRimColor, 0.45) * solidSpec * (0.28 + uWetSpecularity * 0.55);
 
   vec3 baseUnderlay = mix(effUnderlayColor, tintedAlbedo * 0.06, clamp(uUnderlayStrength, 0.0, 1.0));
-  float solidFillWeight = effZoneId > 0.5 ? 0.045 : 0.014;
+  float solidFillWeight = effZoneId > 0.5 ? 0.18 : 0.14;
   vec3 materialUnderlay =
     baseUnderlay * (0.35 + 0.35 * (ambientLight + directLight * 0.25 + pointLightSum * 0.35)) * mix(1.0, foldAO, 0.88) +
     litSurface * (solidFillWeight * clamp(uUnderlayStrength + 0.06, 0.04, 0.42) * clamp(uLumScale, 0.25, 1.15));
@@ -443,13 +468,13 @@ void main() {
     metalBase += effRimColor * fresnel * 0.36;
     materialUnderlay = min(metalBase, vec3(1.04));
   } else {
-    float underlayCap = effZoneId > 0.5 ? 0.068 : 0.008;
+    float underlayCap = effZoneId > 0.5 ? 0.36 : 0.24;
     materialUnderlay = min(materialUnderlay, vec3(underlayCap));
   }
 
   // Break up regular dot-grid repetition on dark open-world ground while preserving crisp stone pavers
   float terrainBreakup = 0.0;
-  if (uMappingMode > 0.5 && uMappingMode < 1.5 && uLumScale < 0.24) {
+  if (uMappingMode > 0.5 && uMappingMode < 1.5 && uLumScale < 0.42) {
     float org = terrainOrganicNoise(vWorldPos.xz);
     float micro = hash21(cellId + floor(vWorldPos.xz * 0.5));
     terrainBreakup = (org - 0.56) * 0.44 + (micro - 0.5) * 0.18;
@@ -473,6 +498,9 @@ void main() {
     0.0,
     1.0
   );
+
+  // Micro-dither Bayer 4x4 over calibratedLuma for silky shadow transitions on walls & ground
+  calibratedLuma = clamp(calibratedLuma + (bayer4x4(cellId) - 0.5) * 0.12, 0.0, 1.0);
 
   // Ordered Bayer 4x4 dithering across glyph ramp [uMinGlyph, uMaxGlyph]
   float maxAllowedIdx = max(uGlyphCount - 1.0, 0.0);

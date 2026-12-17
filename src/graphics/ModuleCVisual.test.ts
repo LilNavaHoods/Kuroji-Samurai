@@ -1,5 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import path from 'node:path';
 import { GAME_CONFIG } from '../core/GameConfig';
 import {
   stepWeaponCombatStance,
@@ -70,10 +72,41 @@ test('wrapToroidalCoord maps every slot bijectively inside centered window acros
   }
 });
 
-test('GAME_CONFIG.camera uses locked isometric framing with bounded zoom range', () => {
+test('GAME_CONFIG.camera uses ARPG telephoto isometric framing with 16m-44m zoom and 0.64-0.86 dynamic pitch', () => {
+  assert.equal(GAME_CONFIG.defaultScene, 'openworld');
   assert.equal(GAME_CONFIG.camera.isometricLocked, true);
-  assert.ok(GAME_CONFIG.camera.distance >= 12.5 && GAME_CONFIG.camera.distance <= 17.5);
-  assert.ok(GAME_CONFIG.camera.minDistance >= 8.0 && GAME_CONFIG.camera.minDistance <= 11.0);
-  assert.ok(GAME_CONFIG.camera.maxDistance >= 20.0);
-  assert.ok((GAME_CONFIG.camera.baseFov ?? 48) <= 30);
+  assert.equal(GAME_CONFIG.camera.distance, 28.0);
+  assert.equal(GAME_CONFIG.camera.minDistance, 16.0);
+  assert.equal(GAME_CONFIG.camera.maxDistance, 44.0);
+  assert.equal(GAME_CONFIG.camera.minPitch, 0.64);
+  assert.equal(GAME_CONFIG.camera.maxPitch, 0.86);
+  assert.equal(GAME_CONFIG.camera.fixedPitch, 0.78);
+  assert.equal(GAME_CONFIG.camera.baseFov, 27);
+});
+
+test('Module 02 Tilt-Shift DoF, underlayCap lift, Bayer 4x4 micro-dither, and micro-ASCII scale are configured', () => {
+  const graphicsDir = path.resolve(process.cwd(), 'src/graphics');
+  const rendererSrc = fs.readFileSync(path.join(graphicsDir, 'Renderer.ts'), 'utf8');
+  const fragSrc = fs.readFileSync(path.join(graphicsDir, 'shaders/asciiSurface.frag.glsl'), 'utf8');
+  const matSrc = fs.readFileSync(path.join(graphicsDir, 'AsciiSurfaceMaterial.ts'), 'utf8');
+
+  // Renderer Tilt-Shift DoF uniforms, default config & 4-tap blur
+  assert.ok(rendererSrc.includes('dofStrength: 0.34'));
+  assert.ok(rendererSrc.includes('uDofFocusY: { value: 0.48 }'));
+  assert.ok(rendererSrc.includes('uDofBandWidth: { value: 0.24 }'));
+  assert.ok(rendererSrc.includes('uResolution: { value: new THREE.Vector2(1, 1) }'));
+  assert.ok(rendererSrc.includes('float coc = smoothstep(0.0, 0.34, focusDist) * uDofStrength;'));
+
+  // Surface ASCII shader underlayCap, solidFillWeight, terrainBreakup & Bayer micro-dither
+  assert.ok(fragSrc.includes('float solidFillWeight = effZoneId > 0.5 ? 0.18 : 0.14;'));
+  assert.ok(fragSrc.includes('float underlayCap = effZoneId > 0.5 ? 0.36 : 0.24;'));
+  assert.ok(fragSrc.includes('uLumScale < 0.42'));
+  assert.ok(fragSrc.includes('calibratedLuma = clamp(calibratedLuma + (bayer4x4(cellId) - 0.5) * 0.12, 0.0, 1.0);'));
+
+  // Fine Micro-ASCII presets
+  assert.ok(matSrc.includes('triplanarScale: 9.5'));
+  assert.ok(matSrc.includes('triplanarScale: 10.5'));
+  assert.ok(matSrc.includes('triplanarScale: 10.0'));
+  assert.ok(matSrc.includes('baseColor: 0x4c6858'));
+  assert.ok(matSrc.includes('underlayColor: 0x0b1612'));
 });

@@ -338,11 +338,27 @@ export class AsciiPostProcess {
   private readonly layer2Objects: THREE.Object3D[] = [];
   private readonly hiddenLayer1Objects: THREE.Object3D[] = [];
   private readonly hiddenNormalPassObjects: THREE.Object3D[] = [];
-  private readonly mutedReflectors: Array<{
-    obj: THREE.Object3D;
-    originalOnBeforeRender: THREE.Object3D['onBeforeRender'];
-  }> = [];
+  private readonly mutedReflectorObjs: THREE.Object3D[] = [];
+  private readonly mutedReflectorHandlers: Array<THREE.Object3D['onBeforeRender']> = [];
   private readonly depthOccludedMaterials: THREE.ShaderMaterial[] = [];
+  private readonly renderStatsScratch = { drawCalls: 0, triangles: 0 };
+
+  private readonly partitionObject = (obj: THREE.Object3D): void => {
+    if (!obj.visible) return;
+    if (obj.userData.isAsciiOverlayLayer) {
+      this.layer2Objects.push(obj);
+      obj.visible = false;
+      const mat = (obj as THREE.Mesh).material;
+      if (
+        mat instanceof THREE.ShaderMaterial &&
+        mat.userData?.usesSceneDepthOcclusion
+      ) {
+        this.depthOccludedMaterials.push(mat);
+      }
+    } else if (isRenderableLeaf(obj)) {
+      this.hiddenLayer1Objects.push(obj);
+    }
+  };
 
   private calibration: AsciiCalibrationConfig;
   private pixelRatio: number;
@@ -654,6 +670,10 @@ export class AsciiPostProcess {
     return { ...this.calibration };
   }
 
+  public getColorMode(): AsciiColorMode {
+    return this.calibration.colorMode;
+  }
+
   public updateCalibration(partial: Partial<AsciiCalibrationConfig>): void {
     const prevCharset = this.calibration.charset;
     const prevScale = this.calibration.renderScale;
@@ -790,26 +810,12 @@ export class AsciiPostProcess {
     this.layer2Objects.length = 0;
     this.hiddenLayer1Objects.length = 0;
     this.hiddenNormalPassObjects.length = 0;
-    this.mutedReflectors.length = 0;
+    this.mutedReflectorObjs.length = 0;
+    this.mutedReflectorHandlers.length = 0;
     this.depthOccludedMaterials.length = 0;
 
     // Partition visible renderable leaves into Layer 1 (structural) and Layer 2 (3D overlapping characters)
-    scene.traverse((obj) => {
-      if (!obj.visible) return;
-      if (obj.userData.isAsciiOverlayLayer) {
-        this.layer2Objects.push(obj);
-        obj.visible = false;
-        const mat = (obj as THREE.Mesh).material;
-        if (
-          mat instanceof THREE.ShaderMaterial &&
-          mat.userData?.usesSceneDepthOcclusion
-        ) {
-          this.depthOccludedMaterials.push(mat);
-        }
-      } else if (isRenderableLeaf(obj)) {
-        this.hiddenLayer1Objects.push(obj);
-      }
-    });
+    scene.traverseVisible(this.partitionObject);
 
     // Pass 1: Clean Layer-1 3D HDR Color + Hardware DepthTexture (updates shadowMap once if enabled)
     renderer.info.reset();
@@ -831,10 +837,8 @@ export class AsciiPostProcess {
           obj.visible = false;
           this.hiddenNormalPassObjects.push(obj);
         } else if (obj.userData.isReflector) {
-          this.mutedReflectors.push({
-            obj,
-            originalOnBeforeRender: obj.onBeforeRender,
-          });
+          this.mutedReflectorObjs.push(obj);
+          this.mutedReflectorHandlers.push(obj.onBeforeRender);
           obj.onBeforeRender = _noOpRender;
         }
       }
@@ -857,11 +861,11 @@ export class AsciiPostProcess {
       }
       this.hiddenNormalPassObjects.length = 0;
 
-      for (let i = 0; i < this.mutedReflectors.length; i++) {
-        const entry = this.mutedReflectors[i];
-        entry.obj.onBeforeRender = entry.originalOnBeforeRender;
+      for (let i = 0; i < this.mutedReflectorObjs.length; i++) {
+        this.mutedReflectorObjs[i].onBeforeRender = this.mutedReflectorHandlers[i];
       }
-      this.mutedReflectors.length = 0;
+      this.mutedReflectorObjs.length = 0;
+      this.mutedReflectorHandlers.length = 0;
 
       // Pass 2.5: Grainrad Motion-Aware Temporal Stabilization & Pre-Grading (Ping-Pong)
       const readTarget =
@@ -947,9 +951,8 @@ export class AsciiPostProcess {
       for (let i = 0; i < this.hiddenNormalPassObjects.length; i++) {
         this.hiddenNormalPassObjects[i].visible = true;
       }
-      for (let i = 0; i < this.mutedReflectors.length; i++) {
-        const entry = this.mutedReflectors[i];
-        entry.obj.onBeforeRender = entry.originalOnBeforeRender;
+      for (let i = 0; i < this.mutedReflectorObjs.length; i++) {
+        this.mutedReflectorObjs[i].onBeforeRender = this.mutedReflectorHandlers[i];
       }
       for (let i = 0; i < this.hiddenLayer1Objects.length; i++) {
         this.hiddenLayer1Objects[i].visible = true;
@@ -958,7 +961,8 @@ export class AsciiPostProcess {
         this.layer2Objects[i].visible = true;
       }
       this.hiddenNormalPassObjects.length = 0;
-      this.mutedReflectors.length = 0;
+      this.mutedReflectorObjs.length = 0;
+      this.mutedReflectorHandlers.length = 0;
       this.layer2Objects.length = 0;
       this.hiddenLayer1Objects.length = 0;
       this.depthOccludedMaterials.length = 0;
@@ -971,10 +975,9 @@ export class AsciiPostProcess {
     renderer.clear(true, false, false);
     renderer.render(this.gradeScene, this.postCamera);
 
-    return {
-      drawCalls: renderer.info.render.calls,
-      triangles: renderer.info.render.triangles,
-    };
+    this.renderStatsScratch.drawCalls = renderer.info.render.calls;
+    this.renderStatsScratch.triangles = renderer.info.render.triangles;
+    return this.renderStatsScratch;
   }
 
   public render(

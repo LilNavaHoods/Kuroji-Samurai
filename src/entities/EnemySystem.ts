@@ -407,7 +407,11 @@ export class EnemySystem {
   private activeBloodCount = 0;
   private bloodNeedsUpload = false;
 
-  private lastPublishedStatsKey = '';
+  private lastPublishedBloodDecals = -1;
+  private lastStatsActiveEnemies = -1;
+  private lastStatsDefeatedEnemies = -1;
+  private lastStatsActiveTelegraphs = -1;
+  private lastStatsInCombat = false;
   private disposed = false;
 
   constructor(options: EnemySystemOptions) {
@@ -1258,7 +1262,8 @@ export class EnemySystem {
       if (this.bloodMesh.instanceColor) this.bloodMesh.instanceColor.needsUpdate = true;
       this.bloodMesh.visible = aliveBlood > 0;
     }
-    if (typeof document !== 'undefined') {
+    if (typeof document !== 'undefined' && aliveBlood !== this.lastPublishedBloodDecals) {
+      this.lastPublishedBloodDecals = aliveBlood;
       document.body.dataset.bloodDecals = String(aliveBlood);
     }
 
@@ -1273,9 +1278,19 @@ export class EnemySystem {
     const defeatedEnemies = this.combat.getDefeatedCount();
     const activeTelegraphs = this.combat.getActiveTelegraphCount();
     const inCombat = this.combat.getAliveEnemyCount() > 0;
-    const key = `${activeEnemies}:${defeatedEnemies}:${activeTelegraphs}:${inCombat ? 1 : 0}`;
-    if (!force && key === this.lastPublishedStatsKey) return;
-    this.lastPublishedStatsKey = key;
+    if (
+      !force &&
+      activeEnemies === this.lastStatsActiveEnemies &&
+      defeatedEnemies === this.lastStatsDefeatedEnemies &&
+      activeTelegraphs === this.lastStatsActiveTelegraphs &&
+      inCombat === this.lastStatsInCombat
+    ) {
+      return;
+    }
+    this.lastStatsActiveEnemies = activeEnemies;
+    this.lastStatsDefeatedEnemies = defeatedEnemies;
+    this.lastStatsActiveTelegraphs = activeTelegraphs;
+    this.lastStatsInCombat = inCombat;
     this.eventBus?.emit('combat:statsChanged', {
       activeEnemies,
       defeatedEnemies,

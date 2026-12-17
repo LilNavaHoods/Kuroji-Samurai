@@ -448,4 +448,103 @@ test('PlayerMovement decelerates with exponential damping to zero and clamps ban
   assert.equal(movement.velocity.z, 0);
 });
 
+test('Isometric fixedYaw (PI/4) keeps W=up, S=down, A=left, D=right on XZ and turnSpeed is FPS-independent', () => {
+  const fixedYaw = Math.PI * 0.25;
+
+  // W (+forward) -> straight up-screen (-X, -Z)
+  const moveW = new PlayerMovement({ x: 0, y: 0, z: 0 });
+  for (let i = 0; i < 16; i++) {
+    moveW.step(0.016, {
+      forwardAxis: 1,
+      rightAxis: 0,
+      cameraYaw: fixedYaw,
+      wantsSprint: false,
+      canSprint: true,
+      wantsJump: false,
+    });
+  }
+  assert.ok(moveW.position.x < -0.5 && moveW.position.z < -0.5);
+  assert.ok(Math.abs(moveW.position.x - moveW.position.z) < 1e-4);
+
+  // S (-forward) -> straight down-screen (+X, +Z)
+  const moveS = new PlayerMovement({ x: 0, y: 0, z: 0 });
+  for (let i = 0; i < 16; i++) {
+    moveS.step(0.016, {
+      forwardAxis: -1,
+      rightAxis: 0,
+      cameraYaw: fixedYaw,
+      wantsSprint: false,
+      canSprint: true,
+      wantsJump: false,
+    });
+  }
+  assert.ok(moveS.position.x > 0.5 && moveS.position.z > 0.5);
+  assert.ok(Math.abs(moveS.position.x - moveS.position.z) < 1e-4);
+
+  // A (-right) -> straight left-screen (-X, +Z)
+  const moveA = new PlayerMovement({ x: 0, y: 0, z: 0 });
+  for (let i = 0; i < 16; i++) {
+    moveA.step(0.016, {
+      forwardAxis: 0,
+      rightAxis: -1,
+      cameraYaw: fixedYaw,
+      wantsSprint: false,
+      canSprint: true,
+      wantsJump: false,
+    });
+  }
+  assert.ok(moveA.position.x < -0.5 && moveA.position.z > 0.5);
+  assert.ok(Math.abs(moveA.position.x + moveA.position.z) < 1e-4);
+
+  // D (+right) -> straight right-screen (+X, -Z)
+  const moveD = new PlayerMovement({ x: 0, y: 0, z: 0 });
+  for (let i = 0; i < 16; i++) {
+    moveD.step(0.016, {
+      forwardAxis: 0,
+      rightAxis: 1,
+      cameraYaw: fixedYaw,
+      wantsSprint: false,
+      canSprint: true,
+      wantsJump: false,
+    });
+  }
+  assert.ok(moveD.position.x > 0.5 && moveD.position.z < -0.5);
+  assert.ok(Math.abs(moveD.position.x + moveD.position.z) < 1e-4);
+
+  // Exponential turn interpolation (1 - exp(-turnSpeed * dt)) is consistent across 60fps vs 120fps
+  const rot60 = new PlayerMovement({ x: 0, y: 0, z: 0 });
+  const rot120 = new PlayerMovement({ x: 0, y: 0, z: 0 });
+  for (let i = 0; i < 10; i++) {
+    rot60.step(0.016, {
+      forwardAxis: 0,
+      rightAxis: 1,
+      cameraYaw: fixedYaw,
+      wantsSprint: true,
+      canSprint: true,
+      wantsJump: false,
+    });
+    rot120.step(0.008, {
+      forwardAxis: 0,
+      rightAxis: 1,
+      cameraYaw: fixedYaw,
+      wantsSprint: true,
+      canSprint: true,
+      wantsJump: false,
+    });
+    rot120.step(0.008, {
+      forwardAxis: 0,
+      rightAxis: 1,
+      cameraYaw: fixedYaw,
+      wantsSprint: true,
+      canSprint: true,
+      wantsJump: false,
+    });
+  }
+  assert.ok(
+    Math.abs(rot60.yaw - rot120.yaw) < 0.03,
+    `expected FPS-independent turn yaw, got 60fps=${rot60.yaw} vs 120fps=${rot120.yaw}`
+  );
+});
+
+
 

@@ -37,24 +37,42 @@ test('computeSpellZoomMultiplier reaches +12% peak during spell hold and returns
   assert.ok(tail > 1.0 && tail < 1.12, `expected smooth return zoom, got ${tail}`);
 });
 
-test('ThirdPersonCamera enforces locked isometric framing and zooms out +12% during spell cast', () => {
-  const cam = new ThirdPersonCamera(16 / 9, () => 0, [], false, { distance: 15.0 });
-  const expectedIsoPitch = 0.68;
+test('ThirdPersonCamera enforces ARPG telephoto isometric framing, dynamic pitch, non-pullback occlusion ray, and +12% spell zoom', () => {
+  const blockingObstacles = [
+    { x: 4.0, z: 4.0, radius: 2.2 },
+    { x: 10.0, z: 10.0, radius: 3.0 },
+  ];
+  const cam = new ThirdPersonCamera(16 / 9, () => 0, blockingObstacles, false, { distance: 28.0 });
+  const expectedIsoPitch = 0.78;
   const expectedIsoYaw = Math.PI * 0.25;
-  assert.ok(Math.abs(cam.getPitch() - expectedIsoPitch) < 1e-5, `expected isometric pitch 0.68, got ${cam.getPitch()}`);
+  assert.equal(cam.camera.far, 260, 'expected ARPG camera far plane of 260');
+  assert.ok(Math.abs(cam.getPitch() - expectedIsoPitch) < 1e-5, `expected initial isometric pitch 0.78, got ${cam.getPitch()}`);
   assert.ok(Math.abs(cam.getYaw() - expectedIsoYaw) < 1e-5, `expected isometric yaw PI/4, got ${cam.getYaw()}`);
 
-  // Rotation attempts must not unlock the isometric angle
+  // Rotation attempts must not unlock the isometric yaw
   cam.applyLookDelta(180, 90);
   cam.setOrientation(1.2, 0.15);
   cam.resetBehindYaw(1.4);
   assert.ok(Math.abs(cam.getPitch() - expectedIsoPitch) < 1e-5);
   assert.ok(Math.abs(cam.getYaw() - expectedIsoYaw) < 1e-5);
 
+  // Isometric mode must NOT pull back on cylindrical obstacles (uses Bayer 4x4 shader cutout instead)
   const anchor = { x: 0, y: 0, z: 0 };
-  for (let i = 0; i < 30; i++) cam.update(0.016, anchor);
+  for (let i = 0; i < 40; i++) cam.update(0.016, anchor);
   const baseDist = cam.getActiveDistance();
+  assert.ok(
+    Math.abs(baseDist - 28.0) < 0.15,
+    `expected no destructive obstacle pullback in isometric mode, got ${baseDist.toFixed(2)}`
+  );
 
+  // getOcclusionRaySegment writes exact camera & target positions without allocations
+  const rayCam = { x: 0, y: 0, z: 0, copy(v: { x: number; y: number; z: number }) { this.x = v.x; this.y = v.y; this.z = v.z; return this; } };
+  const rayTarget = { x: 0, y: 0, z: 0, copy(v: { x: number; y: number; z: number }) { this.x = v.x; this.y = v.y; this.z = v.z; return this; } };
+  cam.getOcclusionRaySegment(rayCam as never, rayTarget as never);
+  assert.ok(rayCam.y > 15.0 && rayCam.x > 10.0 && rayCam.z > 10.0, 'expected isometric camera position above +X/+Z');
+  assert.ok(Math.abs(rayTarget.x) < 0.05 && Math.abs(rayTarget.z) < 0.05 && rayTarget.y > 0.9, 'expected target on player torso');
+
+  // Spell cast zooms out +12% and returns smoothly
   cam.triggerSpellZoom(1.2, 0.12);
   for (let i = 0; i < 30; i++) cam.update(0.016, anchor); // ~0.48s into 1.2s spell
   const zoomedDist = cam.getActiveDistance();
@@ -72,9 +90,20 @@ test('ThirdPersonCamera enforces locked isometric framing and zooms out +12% dur
   for (let i = 0; i < 80; i++) cam.update(0.016, anchor);
   assert.equal(cam.getSpellZoomMultiplier(), 1.0);
   assert.ok(
-    Math.abs(cam.getActiveDistance() - baseDist) < 0.08,
+    Math.abs(cam.getActiveDistance() - baseDist) < 0.12,
     `expected camera distance to settle back to ${baseDist.toFixed(2)}, got ${cam.getActiveDistance().toFixed(2)}`
   );
+
+  // Dynamic zoom-coupled pitch: zooming in to 16m lowers pitch toward 0.64, zooming out to 44m raises pitch toward 0.86
+  cam.applyZoomDelta(-2000); // 0.012 * -2000 = -24 -> clamps to minDistance 16.0
+  for (let i = 0; i < 120; i++) cam.update(0.016, anchor);
+  assert.ok(Math.abs(cam.getDistance() - 16.0) < 0.1, `expected min zoom 16.0, got ${cam.getDistance()}`);
+  assert.ok(Math.abs(cam.getPitch() - 0.64) < 0.02, `expected close-up pitch ~0.64, got ${cam.getPitch()}`);
+
+  cam.applyZoomDelta(3000); // 0.012 * 3000 = +36 -> clamps to maxDistance 44.0
+  for (let i = 0; i < 120; i++) cam.update(0.016, anchor);
+  assert.ok(Math.abs(cam.getDistance() - 44.0) < 0.1, `expected max zoom 44.0, got ${cam.getDistance()}`);
+  assert.ok(Math.abs(cam.getPitch() - 0.86) < 0.02, `expected tactical pitch ~0.86, got ${cam.getPitch()}`);
 
   // Explicit unlocked mode still honors resetBehindYaw when requested
   const freeCam = new ThirdPersonCamera(16 / 9, () => 0, [], false, {

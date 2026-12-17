@@ -2263,7 +2263,7 @@ export class Player {
         }
       }
 
-      const ringRadius = 0.54 + ringT * 0.16;
+      const ringRadius = 0.62 + ringT * 0.22;
       const ringFade = slotRingActive ? (1.0 - ringT) * (1.0 - ringT * 0.2) : 0.0;
       const cx = slot.mesh.position.x;
       const cy = slot.mesh.position.y + 2.22 + ringT * 0.04;
@@ -2277,7 +2277,7 @@ export class Player {
           const rz = cz + Math.sin(angle) * ringRadius;
           _scratchMat.makeTranslation(rx, cy, rz);
           this.dashRing.mesh.setMatrixAt(instIdx, _scratchMat);
-          meta.setXYZW(instIdx, 1, 0.22 + (1.0 - ringT) * 0.06, ringFade, 0);
+          meta.setXYZW(instIdx, 1, 0.30 + (1.0 - ringT) * 0.08, ringFade, 0);
           col.setXYZ(instIdx, 1.06, 1.24, 1.42);
         } else {
           _scratchMat.makeTranslation(0, -100, 0);

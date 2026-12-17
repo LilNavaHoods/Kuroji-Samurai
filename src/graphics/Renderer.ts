@@ -39,12 +39,14 @@ export interface FinalGradeConfig {
   vignetteIntensity: number;
   grainIntensity: number;
   exposure: number;
+  dofStrength: number;
 }
 
 export const DEFAULT_FINAL_GRADE_CONFIG: FinalGradeConfig = {
   vignetteIntensity: 0.16,
   grainIntensity: 0.018,
   exposure: 1.08,
+  dofStrength: 0.34,
 };
 
 export interface RenderStats {
@@ -97,6 +99,10 @@ const FinalAsciiOutputShader = {
     uChromaticAberration: { value: 0.0 },
     uSliceGlitch: { value: 0.0 },
     uSliceSeed: { value: 0.0 },
+    uDofStrength: { value: DEFAULT_FINAL_GRADE_CONFIG.dofStrength },
+    uDofFocusY: { value: 0.48 },
+    uDofBandWidth: { value: 0.24 },
+    uResolution: { value: new THREE.Vector2(1, 1) },
   },
   vertexShader: /* glsl */ `
     varying vec2 vUv;
@@ -119,6 +125,10 @@ const FinalAsciiOutputShader = {
     uniform float uChromaticAberration;
     uniform float uSliceGlitch;
     uniform float uSliceSeed;
+    uniform float uDofStrength;
+    uniform float uDofFocusY;
+    uniform float uDofBandWidth;
+    uniform vec2 uResolution;
 
     varying vec2 vUv;
 
@@ -202,6 +212,19 @@ const FinalAsciiOutputShader = {
         // Subtle dimensional magenta/cyan edge highlight along fractured slice seams
         vec3 seamColor = mix(vec3(0.45, 1.05, 1.35), vec3(1.35, 0.24, 0.86), step(0.5, sliceBlockHue));
         rawSample += seamColor * sliceEdgeGlow * 0.18;
+      }
+
+      // Subtle 4-tap diagonal Tilt-Shift Depth of Field (keeps horizontal samurai band 100% sharp)
+      float focusDist = max(0.0, abs(sampleUv.y - uDofFocusY) - uDofBandWidth);
+      float coc = smoothstep(0.0, 0.34, focusDist) * uDofStrength;
+      if (coc > 0.01) {
+        vec2 px = (coc * 2.4) / max(uResolution, vec2(1.0));
+        vec3 blurSum = rawSample * 0.40;
+        blurSum += texture2D(tDiffuse, clamp(sampleUv + vec2( px.x,  px.y), 0.001, 0.999)).rgb * 0.15;
+        blurSum += texture2D(tDiffuse, clamp(sampleUv + vec2(-px.x,  px.y), 0.001, 0.999)).rgb * 0.15;
+        blurSum += texture2D(tDiffuse, clamp(sampleUv + vec2( px.x, -px.y), 0.001, 0.999)).rgb * 0.15;
+        blurSum += texture2D(tDiffuse, clamp(sampleUv + vec2(-px.x, -px.y), 0.001, 0.999)).rgb * 0.15;
+        rawSample = mix(rawSample, blurSum, clamp(coc * 1.4, 0.0, 0.85));
       }
 
       vec3 linearHdr = max(rawSample * uExposure, vec3(0.0));
@@ -320,6 +343,7 @@ export class Renderer {
   private sliceGlitchDuration = 0.42;
   private sliceGlitchSeed = 1.0;
   private lastRenderTime = 0;
+  private lastSliceGlitchDataset = '0';
 
   private readonly onContextLostHandler: (e: Event) => void;
   private readonly onContextRestoredHandler: () => void;
@@ -415,6 +439,7 @@ export class Renderer {
     );
 
     this.asciiFinalPass = new ShaderPass(FinalAsciiOutputShader);
+    (this.asciiFinalPass.uniforms.uResolution.value as THREE.Vector2).set(targetW, targetH);
 
     this.asciiComposer.addPass(this.asciiScenePass);
     this.asciiComposer.addPass(this.asciiBloomPass);
@@ -442,6 +467,7 @@ export class Renderer {
       selectiveThreshold
     );
     this.legacyFinalPass = new ShaderPass(FinalAsciiOutputShader);
+    (this.legacyFinalPass.uniforms.uResolution.value as THREE.Vector2).set(targetW, targetH);
 
     this.legacyComposer.addPass(this.legacyRenderPass);
     this.legacyComposer.addPass(this.legacyBloomPass);
@@ -521,7 +547,8 @@ export class Renderer {
     this.asciiFinalPass.uniforms.uSliceSeed.value = this.sliceGlitchSeed;
     this.legacyFinalPass.uniforms.uSliceGlitch.value = 1.0;
     this.legacyFinalPass.uniforms.uSliceSeed.value = this.sliceGlitchSeed;
-    if (typeof document !== 'undefined') {
+    if (typeof document !== 'undefined' && this.lastSliceGlitchDataset !== '1.00') {
+      this.lastSliceGlitchDataset = '1.00';
       document.body.dataset.sliceGlitch = '1.00';
     }
   }
@@ -591,9 +618,11 @@ export class Renderer {
     this.asciiFinalPass.uniforms.uVignetteIntensity.value = this.gradeConfig.vignetteIntensity;
     this.asciiFinalPass.uniforms.uExposure.value = this.gradeConfig.exposure;
     this.asciiFinalPass.uniforms.uGrainIntensity.value = this.gradeConfig.grainIntensity;
+    this.asciiFinalPass.uniforms.uDofStrength.value = this.gradeConfig.dofStrength;
     this.legacyFinalPass.uniforms.uVignetteIntensity.value = this.gradeConfig.vignetteIntensity;
     this.legacyFinalPass.uniforms.uExposure.value = this.gradeConfig.exposure;
     this.legacyFinalPass.uniforms.uGrainIntensity.value = this.gradeConfig.grainIntensity;
+    this.legacyFinalPass.uniforms.uDofStrength.value = this.gradeConfig.dofStrength;
     if (typeof partial.grainIntensity === 'number') {
       this.asciiPostProcess.updateCalibration({ grainIntensity: partial.grainIntensity });
     }
@@ -609,7 +638,7 @@ export class Renderer {
   }
 
   public isMatrixMode(): boolean {
-    return this.renderMode === 'MATRIX' || this.asciiPostProcess.getCalibration().colorMode === 'matrix';
+    return this.renderMode === 'MATRIX' || this.asciiPostProcess.getColorMode() === 'matrix';
   }
 
   public isWireframeEnabled(): boolean {
@@ -672,6 +701,11 @@ export class Renderer {
     this.asciiBloomPass.resolution.set(bw, bh);
     this.legacyBloomPass.resolution.set(bw, bh);
 
+    const resW = Math.max(1, Math.floor(safeW * pixelRatio));
+    const resH = Math.max(1, Math.floor(safeH * pixelRatio));
+    (this.asciiFinalPass.uniforms.uResolution.value as THREE.Vector2).set(resW, resH);
+    (this.legacyFinalPass.uniforms.uResolution.value as THREE.Vector2).set(resW, resH);
+
     this.asciiPostProcess.setSize(safeW, safeH, pixelRatio);
   }
 
@@ -680,7 +714,7 @@ export class Renderer {
     this.lastRenderTime = elapsedTime;
 
     const effectiveTarget =
-      this.renderMode === 'MATRIX' || this.asciiPostProcess.getCalibration().colorMode === 'matrix'
+      this.renderMode === 'MATRIX' || this.asciiPostProcess.getColorMode() === 'matrix'
         ? 1.0
         : this.matrixTarget;
 
@@ -731,7 +765,11 @@ export class Renderer {
         sliceLevel = Math.max(0.0, Math.min(1.0, decay * stepPulse));
       }
       if (typeof document !== 'undefined') {
-        document.body.dataset.sliceGlitch = sliceLevel > 0.001 ? sliceLevel.toFixed(2) : '0';
+        const nextDataset = sliceLevel > 0.001 ? sliceLevel.toFixed(2) : '0';
+        if (nextDataset !== this.lastSliceGlitchDataset) {
+          this.lastSliceGlitchDataset = nextDataset;
+          document.body.dataset.sliceGlitch = nextDataset;
+        }
       }
     }
     this.asciiFinalPass.uniforms.uSliceGlitch.value = sliceLevel;

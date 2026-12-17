@@ -1,6 +1,7 @@
 import type { NpcActionKind, NpcDialoguePayload } from '../entities/NpcSystem';
 import type { ActiveInteractionPrompt } from '../gameplay/InteractionSystem';
 import type { SpellCooldownMap, SpellType } from '../graphics/asciiMath';
+import type { MinimapSnapshot } from '../world/OpenWorldChunkManager';
 
 export type DangerLevel = 'SAFE' | 'CAUTION' | 'CRITICAL';
 
@@ -82,6 +83,23 @@ export interface CombatTelemetrySnapshot {
   activeSpell?: SpellType | null;
 }
 
+export interface MinimapEntityPoint {
+  x: number;
+  z: number;
+}
+
+export interface MinimapEventPayload {
+  snapshot: MinimapSnapshot;
+  playerX: number;
+  playerZ: number;
+  playerYaw: number;
+  biomeName: string;
+  propertyName: string | null;
+  enemies: readonly MinimapEntityPoint[];
+  allies: readonly MinimapEntityPoint[];
+  npcs: readonly MinimapEntityPoint[];
+}
+
 export type KurojiEventMap = {
   'scene:changed': { sceneId: string };
   'player:stateChanged': { previous: PlayerMovementState; current: PlayerMovementState };
@@ -117,6 +135,7 @@ export type KurojiEventMap = {
     minimapAscii?: string;
     minimapLegend?: string;
   };
+  'minimap:snapshot': MinimapEventPayload;
   'interaction:promptChanged': {
     prompt: Readonly<ActiveInteractionPrompt> | null;
   };

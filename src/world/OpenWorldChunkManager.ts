@@ -6,7 +6,7 @@ import {
   CinematicPropsSystem,
   FountainSpec,
 } from '../graphics/CinematicPropsSystem';
-import { EmissiveFxBuilder } from '../graphics/EmissiveFxBuilder';
+import { EmissiveFxBuilder, mergeNormalizedGeometries } from '../graphics/EmissiveFxBuilder';
 import { GlyphAtlasGenerator, SurfaceAtlasBundle } from '../graphics/GlyphAtlasGenerator';
 import {
   CanopyPadSpec,
@@ -35,6 +35,13 @@ import {
   createTerrainSample,
 } from './TerrainHeightfield';
 import { hash2DInt, mulberry32 } from './WorldSeed';
+import {
+  MINIMAP_GRID_SIZE,
+  clampOpenWorldActiveRadius,
+  sampleMinimapTopographyInto,
+} from './MinimapTopography';
+
+const WATER_PROBE_RADII = [5, 11, 18] as const;
 
 export interface InteractiveLanternHandle {
   spec: LanternSpec;
@@ -68,6 +75,30 @@ export interface ChunkLifecycleEvent {
   bell: InteractiveBellHandle | null;
 }
 
+export interface MinimapStructureMarker {
+  x: number;
+  z: number;
+  type: string;
+  name: string;
+}
+
+export interface MinimapLandmarkMarker {
+  x: number;
+  z: number;
+  kind: 'lantern' | 'campfire' | 'brazier' | 'marked';
+}
+
+export interface MinimapSnapshot {
+  readonly gridSize: number;
+  readonly radius: number;
+  readonly centerX: number;
+  readonly centerZ: number;
+  /** 32x32 row-major topographic grid: 0 = grass, 1 = water, 2 = road, 3 = rock/cliff */
+  readonly grid: Uint8Array;
+  readonly structures: readonly MinimapStructureMarker[];
+  readonly landmarks: readonly MinimapLandmarkMarker[];
+}
+
 export interface OpenWorldChunkManagerOptions {
   heightfield: TerrainHeightfield;
   lightRegistry: SceneLightRegistry;
@@ -76,8 +107,15 @@ export interface OpenWorldChunkManagerOptions {
   pbrTextures?: ProceduralTextureLibrary;
   maxAnisotropy?: number;
   activeRadius?: number;
+  isSoftwareGl?: boolean;
   onChunkLoaded?: (event: ChunkLifecycleEvent) => void;
   onChunkUnloaded?: (chunkKey: string) => void;
+}
+
+interface ChunkRoadsideMarker {
+  x: number;
+  z: number;
+  kind: 'lantern' | 'campfire';
 }
 
 interface LoadedChunk {
@@ -94,6 +132,7 @@ interface LoadedChunk {
   canopyCloud: CharacterCanopyCloud | null;
   obstacles: CylinderObstacle[];
   lanterns: InteractiveLanternHandle[];
+  markers: ChunkRoadsideMarker[];
   fountains: FountainSpec[];
   braziers: BrazierSpec[];
   banners: BannerSpec[];
@@ -104,8 +143,161 @@ interface LoadedChunk {
 
 const _dummy = new THREE.Object3D();
 const _tmpColor = new THREE.Color();
+const _upAxis = new THREE.Vector3(0, 1, 0);
+const _alignQuat = new THREE.Quaternion();
+const _yawQuat = new THREE.Quaternion();
 const _sampleScratch = createTerrainSample();
 const _weightsScratch = createBiomeWeights();
+
+const REED_SHRUB_VERT = /* glsl */ `
+  uniform float uTime;
+  uniform float uWindStrength;
+
+  varying vec2 vUv;
+  varying vec3 vColor;
+  varying float vFogDepth;
+  varying float vHeightT;
+
+  void main() {
+    vUv = uv;
+    vHeightT = clamp(position.y, 0.0, 1.0);
+    #ifdef USE_INSTANCING_COLOR
+      vColor = instanceColor;
+    #else
+      vColor = vec3(0.32, 0.56, 0.42);
+    #endif
+
+    vec3 localPos = position;
+    vec4 worldOrigin = modelMatrix * instanceMatrix * vec4(0.0, 0.0, 0.0, 1.0);
+    float phase = worldOrigin.x * 0.47 + worldOrigin.z * 0.39;
+    float bend = vHeightT * vHeightT;
+    float sway = (sin(uTime * 2.15 + phase) + 0.42 * sin(uTime * 3.7 - phase * 1.4)) * 0.14 * uWindStrength * bend;
+    localPos.x += sway;
+    localPos.z += sway * 0.55;
+
+    vec4 worldPos = modelMatrix * instanceMatrix * vec4(localPos, 1.0);
+    vec4 mvPosition = viewMatrix * worldPos;
+    vFogDepth = -mvPosition.z;
+    gl_Position = projectionMatrix * mvPosition;
+  }
+`;
+
+const REED_SHRUB_FRAG = /* glsl */ `
+  precision highp float;
+
+  uniform sampler2D uFoliageAtlas;
+  uniform float uGlyphCols;
+  uniform vec3 uFogColor;
+  uniform float uFogDensity;
+
+  varying vec2 vUv;
+  varying vec3 vColor;
+  varying float vFogDepth;
+  varying float vHeightT;
+
+  void main() {
+    // Cluster 3x4 fine ASCII reed/shrub strokes across the crossed foliage quad
+    vec2 tile = vec2(3.0, 4.0);
+    vec2 cellId = floor(vUv * tile);
+    vec2 cellUv = fract(vUv * tile);
+
+    // Taper silhouette gently toward tips for natural reed/bush crowns
+    float edgeFade = abs(vUv.x - 0.5) * 2.0;
+    if (edgeFade > mix(0.95, 0.55, vHeightT)) discard;
+
+    float glyphIdx = mod(cellId.x * 3.0 + cellId.y * 5.0 + 1.0, max(uGlyphCols, 1.0));
+    vec2 atlasUv = vec2(
+      (glyphIdx + mix(0.06, 0.94, cellUv.x)) / max(uGlyphCols, 1.0),
+      mix(0.06, 0.94, cellUv.y)
+    );
+    float mask = smoothstep(0.24, 0.54, texture2D(uFoliageAtlas, atlasUv).r);
+    if (mask < 0.28) discard;
+
+    // Moonlit nocturnal attenuation matching CharacterGrassField (dark rooted base, crisp lit tips)
+    vec3 baseCol = vColor * mix(0.28, 0.78, vHeightT);
+    vec3 litCol = baseCol * (0.58 + 0.42 * mask);
+    float fogFactor = 1.0 - exp(-uFogDensity * uFogDensity * vFogDepth * vFogDepth);
+    vec3 finalCol = mix(litCol, uFogColor, clamp(fogFactor, 0.0, 1.0));
+    gl_FragColor = vec4(finalCol, 1.0);
+  }
+`;
+
+function buildCrossedReedShrubGeometry(): THREE.BufferGeometry {
+  const entries: Array<{ geometry: THREE.BufferGeometry; matrix: THREE.Matrix4 }> = [];
+  for (let i = 0; i < 3; i++) {
+    const plane = new THREE.PlaneGeometry(0.76, 0.92, 1, 2);
+    plane.translate(0, 0.46, 0);
+    const mat = new THREE.Matrix4().makeRotationY((i * Math.PI) / 3);
+    entries.push({ geometry: plane, matrix: mat });
+  }
+  return mergeNormalizedGeometries(entries);
+}
+
+function buildSteppingStoneGeometry(): THREE.BufferGeometry {
+  const geo = new THREE.CylinderGeometry(0.44, 0.52, 0.12, 7, 1);
+  const pos = geo.attributes.position as THREE.BufferAttribute;
+  for (let i = 0; i < pos.count; i++) {
+    const x = pos.getX(i);
+    const z = pos.getZ(i);
+    const ang = Math.atan2(z, x);
+    const wobble = 1.0 + Math.sin(ang * 3.0 + 0.7) * 0.11 + Math.cos(ang * 2.0 - 0.4) * 0.07;
+    pos.setX(i, x * wobble);
+    pos.setZ(i, z * wobble);
+  }
+  geo.translate(0, 0.06, 0);
+  geo.computeVertexNormals();
+  return geo;
+}
+
+function buildRoadLanternFrameGeometry(): THREE.BufferGeometry {
+  const entries: Array<{ geometry: THREE.BufferGeometry; matrix: THREE.Matrix4 }> = [];
+  const addPart = (geometry: THREE.BufferGeometry, x: number, y: number, z: number): void => {
+    const matrix = new THREE.Matrix4().makeTranslation(x, y, z);
+    entries.push({ geometry, matrix });
+  };
+
+  // Stone base plinth, slender Toro post, firebox tray & flared pagoda cap (open firebox at y = 1.42)
+  addPart(new THREE.BoxGeometry(0.58, 0.16, 0.58), 0, 0.08, 0);
+  addPart(new THREE.CylinderGeometry(0.13, 0.19, 1.06, 6), 0, 0.69, 0);
+  addPart(new THREE.BoxGeometry(0.46, 0.10, 0.46), 0, 1.24, 0);
+  const strutOffset = 0.17;
+  addPart(new THREE.BoxGeometry(0.055, 0.38, 0.055), -strutOffset, 1.45, -strutOffset);
+  addPart(new THREE.BoxGeometry(0.055, 0.38, 0.055), strutOffset, 1.45, -strutOffset);
+  addPart(new THREE.BoxGeometry(0.055, 0.38, 0.055), -strutOffset, 1.45, strutOffset);
+  addPart(new THREE.BoxGeometry(0.055, 0.38, 0.055), strutOffset, 1.45, strutOffset);
+  addPart(new THREE.ConeGeometry(0.46, 0.28, 4), 0, 1.76, 0);
+  addPart(new THREE.SphereGeometry(0.075, 6, 5), 0, 1.94, 0);
+
+  return mergeNormalizedGeometries(entries);
+}
+
+function buildCampfireRingGeometry(): THREE.BufferGeometry {
+  const entries: Array<{ geometry: THREE.BufferGeometry; matrix: THREE.Matrix4 }> = [];
+  const stoneCount = 7;
+  for (let i = 0; i < stoneCount; i++) {
+    const a = (i / stoneCount) * Math.PI * 2;
+    const r = 0.56 + (i % 2) * 0.05;
+    const stone = new THREE.DodecahedronGeometry(0.17 + (i % 3) * 0.025, 0);
+    const mat = new THREE.Matrix4();
+    const q = new THREE.Quaternion().setFromEuler(new THREE.Euler(0.15 * i, a, 0.12 * i));
+    mat.compose(
+      new THREE.Vector3(Math.cos(a) * r, 0.11, Math.sin(a) * r),
+      q,
+      new THREE.Vector3(1.15, 0.72, 0.95)
+    );
+    entries.push({ geometry: stone, matrix: mat });
+  }
+  // Three crossed hearth logs centered inside the stone ring
+  for (let i = 0; i < 3; i++) {
+    const a = (i / 3) * Math.PI + 0.3;
+    const log = new THREE.CylinderGeometry(0.055, 0.068, 0.84, 5);
+    const mat = new THREE.Matrix4();
+    const q = new THREE.Quaternion().setFromEuler(new THREE.Euler(Math.PI * 0.42, a, 0.22));
+    mat.compose(new THREE.Vector3(0, 0.14 + i * 0.02, 0), q, new THREE.Vector3(1, 1, 1));
+    entries.push({ geometry: log, matrix: mat });
+  }
+  return mergeNormalizedGeometries(entries);
+}
 
 const OPEN_WORLD_WATER_VERT = /* glsl */ `
   attribute float aWaterDepth;
@@ -315,6 +507,7 @@ export class OpenWorldChunkManager {
   private readonly ownsPbrTextures: boolean;
   private readonly pbrTextures: ProceduralTextureLibrary;
   private readonly activeRadius: number;
+  private readonly isSoftwareGl: boolean;
   private readonly onChunkLoadedCb?: (event: ChunkLifecycleEvent) => void;
   private readonly onChunkUnloadedCb?: (chunkKey: string) => void;
 
@@ -336,6 +529,7 @@ export class OpenWorldChunkManager {
   private readonly bellBronzeMaterial: THREE.MeshStandardMaterial;
   private readonly barkMaterial: AsciiSurfaceMaterial;
   private readonly rockMaterial: AsciiSurfaceMaterial;
+  private readonly reedShrubMaterial: THREE.ShaderMaterial;
   private readonly cinematicProps: CinematicPropsSystem;
   private readonly pooledFountains: FountainSpec[] = [];
   private readonly pooledBraziers: BrazierSpec[] = [];
@@ -347,6 +541,10 @@ export class OpenWorldChunkManager {
   private readonly lanternCoreGeo: THREE.BoxGeometry;
   private readonly gateDoorGeo: THREE.BoxGeometry;
   private readonly bellBodyGeo: THREE.CylinderGeometry;
+  private readonly reedShrubGeo: THREE.BufferGeometry;
+  private readonly steppingStoneGeo: THREE.BufferGeometry;
+  private readonly roadLanternFrameGeo: THREE.BufferGeometry;
+  private readonly campfireRingGeo: THREE.BufferGeometry;
 
   private readonly rippleSlots: WaterRippleSlot[] = Array.from({ length: 8 }, () => ({
     x: 0,
@@ -355,6 +553,25 @@ export class OpenWorldChunkManager {
     strength: 0,
   }));
   private readonly rippleUniformVecs: THREE.Vector4[];
+  private readonly terrainSampleScratch = createTerrainSample();
+  private readonly nearestWaterScratch = { dist: 0, x: 0, z: 0 };
+  private readonly lanternSlotPool: Array<{ x: number; y: number; z: number; distSq: number }> = [];
+  private readonly minimapGrid = new Uint8Array(MINIMAP_GRID_SIZE * MINIMAP_GRID_SIZE);
+  private readonly minimapStructuresPool: MinimapStructureMarker[] = [];
+  private readonly minimapStructuresOut: MinimapStructureMarker[] = [];
+  private readonly minimapLandmarksPool: MinimapLandmarkMarker[] = [];
+  private readonly minimapLandmarksOut: MinimapLandmarkMarker[] = [];
+  private readonly minimapSnapshotScratch: {
+    gridSize: number;
+    radius: number;
+    centerX: number;
+    centerZ: number;
+    grid: Uint8Array;
+    structures: MinimapStructureMarker[];
+    landmarks: MinimapLandmarkMarker[];
+  };
+  private lastShojiFogHex = -1;
+  private lastShojiFogDensity = -1;
   private nextRippleIdx = 0;
   private lastRippleTime = -10;
 
@@ -377,9 +594,20 @@ export class OpenWorldChunkManager {
     this.pbrTextures =
       options.pbrTextures ??
       new ProceduralTextureLibrary({ maxAnisotropy: maxAniso, size: 512 });
-    this.activeRadius = Math.max(1, Math.min(2, options.activeRadius ?? 1));
+    this.activeRadius = clampOpenWorldActiveRadius(options.activeRadius);
+    this.isSoftwareGl = options.isSoftwareGl ?? false;
     this.onChunkLoadedCb = options.onChunkLoaded;
     this.onChunkUnloadedCb = options.onChunkUnloaded;
+
+    this.minimapSnapshotScratch = {
+      gridSize: MINIMAP_GRID_SIZE,
+      radius: 64,
+      centerX: 0,
+      centerZ: 0,
+      grid: this.minimapGrid,
+      structures: this.minimapStructuresOut,
+      landmarks: this.minimapLandmarksOut,
+    };
 
     const stoneAtlas = this.surfaceBundle.stoneAtlas;
 
@@ -500,6 +728,21 @@ export class OpenWorldChunkManager {
       normalScale: 0.95,
     });
 
+    this.reedShrubMaterial = new THREE.ShaderMaterial({
+      vertexShader: REED_SHRUB_VERT,
+      fragmentShader: REED_SHRUB_FRAG,
+      side: THREE.DoubleSide,
+      toneMapped: false,
+      uniforms: {
+        uTime: { value: 0 },
+        uWindStrength: { value: 1.0 },
+        uFoliageAtlas: { value: this.foliageAtlas.screenTexture },
+        uGlyphCols: { value: this.foliageAtlas.glyphCount },
+        uFogColor: { value: this.lightRegistry.fogColor.clone() },
+        uFogDensity: { value: this.lightRegistry.fogDensity },
+      },
+    });
+
     this.trunkGeo = new THREE.CylinderGeometry(0.14, 0.28, 4.4, 6);
     this.trunkGeo.translate(0, 2.2, 0);
 
@@ -507,6 +750,10 @@ export class OpenWorldChunkManager {
     this.lanternCoreGeo = new THREE.BoxGeometry(0.32, 0.38, 0.32);
     this.gateDoorGeo = new THREE.BoxGeometry(1.78, 1.32, 0.14);
     this.bellBodyGeo = new THREE.CylinderGeometry(0.24, 0.42, 0.86, 10);
+    this.reedShrubGeo = buildCrossedReedShrubGeometry();
+    this.steppingStoneGeo = buildSteppingStoneGeometry();
+    this.roadLanternFrameGeo = buildRoadLanternFrameGeometry();
+    this.campfireRingGeo = buildCampfireRingGeometry();
 
     // Single shared pooled prop renderer across ALL loaded chunks (<= 5 DCs world-wide!)
     this.cinematicProps = new CinematicPropsSystem({
@@ -570,8 +817,19 @@ export class OpenWorldChunkManager {
     this.waterMaterial.uniforms.uTime.value = elapsedTime;
     (this.waterMaterial.uniforms.uFogColor.value as THREE.Color).copy(this.lightRegistry.fogColor);
     this.waterMaterial.uniforms.uFogDensity.value = this.lightRegistry.fogDensity;
+    this.reedShrubMaterial.uniforms.uTime.value = elapsedTime;
+    (this.reedShrubMaterial.uniforms.uFogColor.value as THREE.Color).copy(
+      this.lightRegistry.fogColor
+    );
+    this.reedShrubMaterial.uniforms.uFogDensity.value = this.lightRegistry.fogDensity;
     this.emissiveFx.update(dt, elapsedTime);
-    this.emissiveFx.setShojiFog(this.lightRegistry.fogColor.getHex(), this.lightRegistry.fogDensity);
+    const fogHex = this.lightRegistry.fogColor.getHex();
+    const fogDensity = this.lightRegistry.fogDensity;
+    if (fogHex !== this.lastShojiFogHex || Math.abs(fogDensity - this.lastShojiFogDensity) > 1e-6) {
+      this.lastShojiFogHex = fogHex;
+      this.lastShojiFogDensity = fogDensity;
+      this.emissiveFx.setShojiFog(fogHex, fogDensity);
+    }
     this.cinematicProps.update(dt, elapsedTime);
 
     const cx = Math.floor(playerX / OPEN_WORLD_CHUNK_SIZE);
@@ -904,11 +1162,120 @@ export class OpenWorldChunkManager {
 
     for (const obs of structures.obstacles) obstacles.push(obs);
 
-    // 3b. Batched Toggleable Lantern Cores (at most 1 lit + 1 unlit InstancedMesh per chunk, skipped in Pass 2)
+    const chunkRng = mulberry32(hash2DInt(chunkX, chunkZ, (this.heightfield.seed + 31337) | 0));
+    const allLanternSpecs: LanternSpec[] = structures.lanternSpecs.slice();
+    const markers: ChunkRoadsideMarker[] = [];
+
+    // 3a-extra. Layer-3 Roadside Guiding Landmarks (1-2 lit stone lanterns or stone-ring campfires per chunk)
+    const roadLanternMatrices: THREE.Matrix4[] = [];
+    const campfireMatrices: THREE.Matrix4[] = [];
+    const targetMarkerCount = 1 + Math.floor(chunkRng() * 2);
+    for (let attempt = 0; attempt < 36 && markers.length < targetMarkerCount; attempt++) {
+      const mx = minX + 4.0 + chunkRng() * (size - 8.0);
+      const mz = minZ + 4.0 + chunkRng() * (size - 8.0);
+      if (Math.hypot(mx, mz - 3.5) < 9.0) continue;
+
+      let tooClose = false;
+      for (let m = 0; m < markers.length; m++) {
+        if (Math.hypot(mx - markers[m].x, mz - markers[m].z) < 10.5) {
+          tooClose = true;
+          break;
+        }
+      }
+      if (tooClose) continue;
+
+      const sample = this.heightfield.sampleTerrainInto(mx, mz, _sampleScratch);
+      if (
+        sample.isWater ||
+        sample.height < OPEN_WORLD_WATER_LEVEL + 0.25 ||
+        sample.padBlend > 0.25 ||
+        sample.propertyId !== null ||
+        sample.slope > 0.36
+      ) {
+        continue;
+      }
+
+      // First 22 attempts strongly prefer road margins; later attempts allow open clearings
+      const nearRoadMargin = sample.roadWeight >= 0.14 && sample.roadWeight <= 0.44;
+      if (attempt < 22 && !nearRoadMargin) continue;
+      if (attempt >= 22 && sample.roadWeight > 0.44) continue;
+
+      const isLantern = nearRoadMargin ? chunkRng() < 0.65 : chunkRng() < 0.35;
+      const markerIdx = markers.length;
+      if (isLantern) {
+        _dummy.position.set(mx, sample.height - 0.04, mz);
+        _dummy.rotation.set(0, chunkRng() * Math.PI * 2, 0);
+        _dummy.scale.set(1, 1, 1);
+        _dummy.updateMatrix();
+        roadLanternMatrices.push(_dummy.matrix.clone());
+        obstacles.push({ x: mx, z: mz, radius: 0.42 });
+        allLanternSpecs.push({
+          id: `road_lantern_${chunkX}_${chunkZ}_${markerIdx}`,
+          x: mx,
+          y: sample.height + 1.42,
+          z: mz,
+          lit: true,
+          propertyId: null,
+        });
+        markers.push({ x: mx, z: mz, kind: 'lantern' });
+      } else {
+        _dummy.position.set(mx, sample.height - 0.03, mz);
+        _dummy.rotation.set(0, chunkRng() * Math.PI * 2, 0);
+        _dummy.scale.set(1, 1, 1);
+        _dummy.updateMatrix();
+        campfireMatrices.push(_dummy.matrix.clone());
+        obstacles.push({ x: mx, z: mz, radius: 0.65 });
+        allLanternSpecs.push({
+          id: `campfire_${chunkX}_${chunkZ}_${markerIdx}`,
+          x: mx,
+          y: sample.height + 0.36,
+          z: mz,
+          lit: true,
+          propertyId: null,
+        });
+        markers.push({ x: mx, z: mz, kind: 'campfire' });
+      }
+    }
+
+    if (roadLanternMatrices.length > 0) {
+      const frameMesh = new THREE.InstancedMesh(
+        this.roadLanternFrameGeo,
+        this.stoneMaterial,
+        roadLanternMatrices.length
+      );
+      frameMesh.castShadow = true;
+      frameMesh.receiveShadow = true;
+      for (let i = 0; i < roadLanternMatrices.length; i++) {
+        frameMesh.setMatrixAt(i, roadLanternMatrices[i]);
+      }
+      frameMesh.instanceMatrix.needsUpdate = true;
+      frameMesh.computeBoundingSphere();
+      chunkGroup.add(frameMesh);
+      instancedMeshes.push(frameMesh);
+    }
+
+    if (campfireMatrices.length > 0) {
+      const campfireMesh = new THREE.InstancedMesh(
+        this.campfireRingGeo,
+        this.rockMaterial,
+        campfireMatrices.length
+      );
+      campfireMesh.receiveShadow = true;
+      campfireMesh.userData.skipNormalPass = true;
+      for (let i = 0; i < campfireMatrices.length; i++) {
+        campfireMesh.setMatrixAt(i, campfireMatrices[i]);
+      }
+      campfireMesh.instanceMatrix.needsUpdate = true;
+      campfireMesh.computeBoundingSphere();
+      chunkGroup.add(campfireMesh);
+      instancedMeshes.push(campfireMesh);
+    }
+
+    // 3b. Batched Toggleable Lantern Cores (property lanterns + roadside lanterns & campfire embers)
     let litLanternInstanced: THREE.InstancedMesh | null = null;
     let unlitLanternInstanced: THREE.InstancedMesh | null = null;
-    if (structures.lanternSpecs.length > 0) {
-      const cap = structures.lanternSpecs.length;
+    if (allLanternSpecs.length > 0) {
+      const cap = allLanternSpecs.length;
       litLanternInstanced = new THREE.InstancedMesh(this.lanternCoreGeo, this.lanternLitMaterial, cap);
       unlitLanternInstanced = new THREE.InstancedMesh(
         this.lanternCoreGeo,
@@ -928,7 +1295,7 @@ export class OpenWorldChunkManager {
       instancedMeshes.push(litLanternInstanced, unlitLanternInstanced);
 
       for (let i = 0; i < cap; i++) {
-        lanterns.push({ spec: structures.lanternSpecs[i], chunkKey: key });
+        lanterns.push({ spec: allLanternSpecs[i], chunkKey: key });
       }
     }
 
@@ -997,7 +1364,6 @@ export class OpenWorldChunkManager {
     }
 
     // 4. Deterministic Natural Props: Smoothly Blended Per-Biome Trees, Rocks & Shallow-River Stepping Stones
-    const chunkRng = mulberry32(hash2DInt(chunkX, chunkZ, (this.heightfield.seed + 31337) | 0));
     const canopyPads: CanopyPadSpec[] = [];
     const treeMatrices: THREE.Matrix4[] = [];
     const rockMatrices: THREE.Matrix4[] = [];
@@ -1052,8 +1418,8 @@ export class OpenWorldChunkManager {
           forestDef.treeCount * _weightsScratch.shadow_forest +
           cliffsDef.treeCount * _weightsScratch.highland_cliffs +
           wetlandsDef.treeCount * _weightsScratch.misty_wetlands) /
-        22.0;
-      if (chunkRng() > Math.min(1, localTreeAffinity * 1.15 + 0.12)) continue;
+        26.0;
+      if (chunkRng() > Math.min(1, localTreeAffinity * 1.15 + 0.14)) continue;
 
       const trunkHeightBias =
         plainsDef.trunkHeightScale * _weightsScratch.moonlit_plains +
@@ -1199,14 +1565,133 @@ export class OpenWorldChunkManager {
       instancedMeshes.push(rockMesh);
     }
 
-    // 5. Layer-2 Local Chunk 3D Overlapping `I` Grass Field strictly cleared of roads, courtyards & water
+    // 4b. Layer-2 Riverbank Reeds & Roadside Shrubs (1 batched InstancedMesh per chunk)
+    const reedShrubMatrices: THREE.Matrix4[] = [];
+    const reedShrubIsReed: boolean[] = [];
+    const maxReedShrubs = this.isSoftwareGl ? 56 : 112;
+    const reedStep = 2.6;
+    for (let gz = minZ + 1.4; gz < maxZ - 1.2 && reedShrubMatrices.length < maxReedShrubs; gz += reedStep) {
+      for (let gx = minX + 1.4; gx < maxX - 1.2 && reedShrubMatrices.length < maxReedShrubs; gx += reedStep) {
+        const jx = gx + (chunkRng() - 0.5) * 1.8;
+        const jz = gz + (chunkRng() - 0.5) * 1.8;
+        const s = this.heightfield.sampleTerrainInto(jx, jz, _sampleScratch);
+        if (s.padBlend > 0.35 || s.propertyId !== null) continue;
+
+        const signedWaterDepth = OPEN_WORLD_WATER_LEVEL - s.height;
+        const isRiverbankReed =
+          signedWaterDepth >= -0.35 && signedWaterDepth <= 0.15 && s.slope < 0.65;
+        const isRoadsideShrub =
+          !isRiverbankReed &&
+          !s.isWater &&
+          s.roadWeight >= 0.18 &&
+          s.roadWeight <= 0.36 &&
+          s.slope < 0.52;
+
+        if (!isRiverbankReed && !isRoadsideShrub) continue;
+        if (chunkRng() > (isRiverbankReed ? 0.72 : 0.48)) continue;
+
+        const scaleY = isRiverbankReed
+          ? 0.82 + chunkRng() * 0.62
+          : 0.52 + chunkRng() * 0.42;
+        const scaleXZ = isRiverbankReed
+          ? 0.68 + chunkRng() * 0.48
+          : 0.88 + chunkRng() * 0.52;
+        _dummy.position.set(jx, s.height - 0.05, jz);
+        _dummy.rotation.set(0, chunkRng() * Math.PI * 2, 0);
+        _dummy.scale.set(scaleXZ, scaleY, scaleXZ);
+        _dummy.updateMatrix();
+        reedShrubMatrices.push(_dummy.matrix.clone());
+        reedShrubIsReed.push(isRiverbankReed);
+      }
+    }
+
+    if (reedShrubMatrices.length > 0) {
+      const reedMesh = new THREE.InstancedMesh(
+        this.reedShrubGeo,
+        this.reedShrubMaterial,
+        reedShrubMatrices.length
+      );
+      reedMesh.userData.skipNormalPass = true;
+      for (let i = 0; i < reedShrubMatrices.length; i++) {
+        reedMesh.setMatrixAt(i, reedShrubMatrices[i]);
+        const v = 0.86 + (i % 5) * 0.07;
+        if (reedShrubIsReed[i]) {
+          // Luminous river-bank jade/teal reeds
+          _tmpColor.setRGB(0.24 * v, 0.54 * v, 0.46 * v);
+        } else {
+          // Lush roadside moss-olive shrubs
+          _tmpColor.setRGB(0.32 * v, 0.56 * v, 0.34 * v);
+        }
+        reedMesh.setColorAt(i, _tmpColor);
+      }
+      reedMesh.instanceMatrix.needsUpdate = true;
+      if (reedMesh.instanceColor) reedMesh.instanceColor.needsUpdate = true;
+      reedMesh.computeBoundingSphere();
+      chunkGroup.add(reedMesh);
+      instancedMeshes.push(reedMesh);
+    }
+
+    // 4c. Layer-2 Trail Stepping Stones along road centerlines (roadWeight > 0.55, spacing 1.8m–2.4m)
+    const trailStoneMatrices: THREE.Matrix4[] = [];
+    const trailStep = 2.1;
+    for (let gz = minZ + 1.0; gz < maxZ - 1.0; gz += trailStep) {
+      for (let gx = minX + 1.0; gx < maxX - 1.0; gx += trailStep) {
+        const jx = gx + (chunkRng() - 0.5) * 0.55;
+        const jz = gz + (chunkRng() - 0.5) * 0.55;
+        const s = this.heightfield.sampleTerrainInto(jx, jz, _sampleScratch);
+        if (
+          s.roadWeight <= 0.55 ||
+          s.isWater ||
+          s.padBlend > 0.45 ||
+          s.propertyId !== null ||
+          s.slope > 0.55
+        ) {
+          continue;
+        }
+        if (chunkRng() > 0.68) continue;
+
+        _alignQuat.setFromUnitVectors(_upAxis, s.normal);
+        _yawQuat.setFromAxisAngle(_upAxis, chunkRng() * Math.PI * 2);
+        _dummy.quaternion.copy(_alignQuat).multiply(_yawQuat);
+        _dummy.position.set(jx, s.height - 0.045, jz);
+        _dummy.scale.set(
+          0.88 + chunkRng() * 0.46,
+          0.85 + chunkRng() * 0.25,
+          0.74 + chunkRng() * 0.44
+        );
+        _dummy.updateMatrix();
+        trailStoneMatrices.push(_dummy.matrix.clone());
+      }
+    }
+
+    if (trailStoneMatrices.length > 0) {
+      const trailStoneMesh = new THREE.InstancedMesh(
+        this.steppingStoneGeo,
+        this.stoneMaterial,
+        trailStoneMatrices.length
+      );
+      trailStoneMesh.receiveShadow = true;
+      trailStoneMesh.userData.skipNormalPass = true;
+      for (let i = 0; i < trailStoneMatrices.length; i++) {
+        trailStoneMesh.setMatrixAt(i, trailStoneMatrices[i]);
+      }
+      trailStoneMesh.instanceMatrix.needsUpdate = true;
+      trailStoneMesh.computeBoundingSphere();
+      chunkGroup.add(trailStoneMesh);
+      instancedMeshes.push(trailStoneMesh);
+    }
+
+    // 5. Layer-1 Local Chunk 3D Overlapping `I` Grass Field strictly cleared of roads, courtyards & water
+    const chunkGrassCount = this.isSoftwareGl
+      ? blendedGrassBudget
+      : Math.round(blendedGrassBudget * 1.65);
     const grassField = new CharacterGrassField({
       lightRegistry: this.lightRegistry,
       foliageAtlas: this.foliageAtlas,
-      grassCount: blendedGrassBudget,
+      grassCount: chunkGrassCount,
       seed: hash2DInt(chunkX, chunkZ, (this.heightfield.seed + 5511) | 0),
       areaBounds: { minX: minX + 0.5, maxX: maxX - 0.5, minZ: minZ + 0.5, maxZ: maxZ - 0.5 },
-      maxDrawDistance: 40.0,
+      maxDrawDistance: 76.0,
       baseColorHex: biomeDef.grassBaseHex,
       tipColorHex: biomeDef.grassTipHex,
       getHeight: (x, z) => this.heightfield.getHeight(x, z),
@@ -1227,21 +1712,21 @@ export class OpenWorldChunkManager {
     grassField.setWireframe(this.wireframeEnabled);
     chunkGroup.add(grassField.mesh);
 
-    // 6. Layer-2 Local Chunk 3D Canopy Character Cloud (1 DC per chunk, frustum culled)
+    // 6. Layer-3 Local Chunk 3D Canopy Character Cloud (fuller crowns + 105m isometric draw distance)
     let canopyCloud: CharacterCanopyCloud | null = null;
     if (canopyPads.length > 0) {
       canopyCloud = new CharacterCanopyCloud({
         lightRegistry: this.lightRegistry,
         foliageAtlas: this.foliageAtlas,
         pads: canopyPads,
-        count: Math.min(canopyPads.length * 14, 380),
+        count: Math.min(canopyPads.length * 18, 560),
         seed: hash2DInt(chunkX, chunkZ, (this.heightfield.seed + 9923) | 0),
         minHeightY: Number.isFinite(minCanopyY) ? minCanopyY : 2.0,
         heightSpanY: Math.max(1.5, maxCanopyY - minCanopyY),
         baseColorHex: biomeDef.canopyBaseHex,
         tipColorHex: biomeDef.canopyTipHex,
         glyphScale: 0.24,
-        maxDrawDistance: 84.0,
+        maxDrawDistance: 105.0,
       });
       canopyCloud.setWindIntensity(this.windIntensity);
       canopyCloud.setWireframe(this.wireframeEnabled);
@@ -1263,6 +1748,7 @@ export class OpenWorldChunkManager {
       canopyCloud,
       obstacles,
       lanterns,
+      markers,
       fountains: structures.fountains,
       braziers: structures.braziers,
       banners: structures.banners,
@@ -1333,7 +1819,7 @@ export class OpenWorldChunkManager {
 
   /**
    * Collects the nearest N *currently lit* warm lantern positions around (worldX, worldZ)
-   * so extinguishing/lighting lanterns via `[F]` alters real 3D lighting & ASCII glyphs!
+   * using a pre-allocated top-K insertion buffer (zero per-frame allocations).
    */
   public collectNearestLanterns(
     worldX: number,
@@ -1342,31 +1828,55 @@ export class OpenWorldChunkManager {
     out: Array<{ x: number; y: number; z: number; distSq: number }>
   ): void {
     out.length = 0;
+    if (maxCount <= 0) return;
+
+    while (this.lanternSlotPool.length < maxCount) {
+      this.lanternSlotPool.push({ x: 0, y: 0, z: 0, distSq: 0 });
+    }
+
+    let count = 0;
+    const maxDistSq = 42 * 42;
+
+    const tryInsert = (x: number, y: number, z: number, distSq: number): void => {
+      if (distSq > maxDistSq) return;
+      if (count === maxCount && distSq >= out[count - 1].distSq) return;
+
+      let slot: { x: number; y: number; z: number; distSq: number };
+      if (count < maxCount) {
+        slot = this.lanternSlotPool[count];
+        out.push(slot);
+        count++;
+      } else {
+        slot = out[count - 1];
+      }
+
+      let insertIdx = count - 1;
+      while (insertIdx > 0 && out[insertIdx - 1].distSq > distSq) {
+        out[insertIdx] = out[insertIdx - 1];
+        insertIdx--;
+      }
+      slot.x = x;
+      slot.y = y;
+      slot.z = z;
+      slot.distSq = distSq;
+      out[insertIdx] = slot;
+    };
+
     for (const chunk of this.chunks.values()) {
       for (let i = 0; i < chunk.lanterns.length; i++) {
         const l = chunk.lanterns[i];
         if (!l.spec.lit) continue;
         const dx = l.spec.x - worldX;
         const dz = l.spec.z - worldZ;
-        const distSq = dx * dx + dz * dz;
-        if (distSq <= 42 * 42) {
-          out.push({ x: l.spec.x, y: l.spec.y, z: l.spec.z, distSq });
-        }
+        tryInsert(l.spec.x, l.spec.y, l.spec.z, dx * dx + dz * dz);
       }
       // Include active Iron Braziers so flickering fire reflects dynamically onto wet flagstones
       for (let i = 0; i < chunk.braziers.length; i++) {
         const b = chunk.braziers[i];
         const dx = b.x - worldX;
         const dz = b.z - worldZ;
-        const distSq = dx * dx + dz * dz;
-        if (distSq <= 42 * 42) {
-          out.push({ x: b.x, y: b.y + 1.65 * (b.scale ?? 1.0), z: b.z, distSq });
-        }
+        tryInsert(b.x, b.y + 1.65 * (b.scale ?? 1.0), b.z, dx * dx + dz * dz);
       }
-    }
-    out.sort((a, b) => a.distSq - b.distSq);
-    if (out.length > maxCount) {
-      out.length = maxCount;
     }
   }
 
@@ -1431,9 +1941,8 @@ export class OpenWorldChunkManager {
     let bestDist = Number.POSITIVE_INFINITY;
     let bestX = worldX;
     let bestZ = worldZ;
-    const radii = [5, 11, 18];
-    for (let rIdx = 0; rIdx < radii.length; rIdx++) {
-      const r = radii[rIdx];
+    for (let rIdx = 0; rIdx < WATER_PROBE_RADII.length; rIdx++) {
+      const r = WATER_PROBE_RADII[rIdx];
       for (let a = 0; a < 8; a++) {
         const ang = (a / 8) * Math.PI * 2;
         const sx = worldX + Math.cos(ang) * r;
@@ -1448,7 +1957,13 @@ export class OpenWorldChunkManager {
       }
       if (bestDist < Number.POSITIVE_INFINITY) break;
     }
-    return bestDist < Number.POSITIVE_INFINITY ? { dist: bestDist, x: bestX, z: bestZ } : null;
+    if (bestDist < Number.POSITIVE_INFINITY) {
+      this.nearestWaterScratch.dist = bestDist;
+      this.nearestWaterScratch.x = bestX;
+      this.nearestWaterScratch.z = bestZ;
+      return this.nearestWaterScratch;
+    }
+    return null;
   }
 
   public getActivePropertyAt(worldX: number, worldZ: number): PropertyMetadata | null {
@@ -1523,7 +2038,7 @@ export class OpenWorldChunkManager {
           continue;
         }
 
-        const sample = this.heightfield.sampleTerrain(sx, sz);
+        const sample = this.heightfield.sampleTerrainInto(sx, sz, this.terrainSampleScratch);
 
         if (sample.propertyId) {
           const parts = sample.propertyId.split('_');
@@ -1579,8 +2094,100 @@ export class OpenWorldChunkManager {
     }
   }
 
+  /**
+   * Zero-GC 32×32 topographic minimap snapshot around (playerX, playerZ):
+   * - `grid`: 0 = grass, 1 = water, 2 = road, 3 = rock/cliff
+   * - `structures`: loaded settlements / shrines / ruins within range
+   * - `landmarks`: nearby roadside lanterns, campfires, braziers, and marked landmark
+   */
+  private pushMinimapStructure(x: number, z: number, type: string, name: string): void {
+    const idx = this.minimapStructuresOut.length;
+    let slot = this.minimapStructuresPool[idx];
+    if (!slot) {
+      slot = { x: 0, z: 0, type: '', name: '' };
+      this.minimapStructuresPool.push(slot);
+    }
+    slot.x = x;
+    slot.z = z;
+    slot.type = type;
+    slot.name = name;
+    this.minimapStructuresOut.push(slot);
+  }
+
+  private pushMinimapLandmark(
+    x: number,
+    z: number,
+    kind: MinimapLandmarkMarker['kind']
+  ): void {
+    const idx = this.minimapLandmarksOut.length;
+    let slot = this.minimapLandmarksPool[idx];
+    if (!slot) {
+      slot = { x: 0, z: 0, kind: 'lantern' };
+      this.minimapLandmarksPool.push(slot);
+    }
+    slot.x = x;
+    slot.z = z;
+    slot.kind = kind;
+    this.minimapLandmarksOut.push(slot);
+  }
+
+  public getMinimapSnapshot(playerX: number, playerZ: number, radius = 64): MinimapSnapshot {
+    const safeRadius = sampleMinimapTopographyInto(
+      this.heightfield,
+      playerX,
+      playerZ,
+      radius,
+      this.minimapGrid,
+      this.terrainSampleScratch,
+      MINIMAP_GRID_SIZE
+    );
+
+    this.minimapStructuresOut.length = 0;
+    this.minimapLandmarksOut.length = 0;
+
+    const structLimitSq = (safeRadius * 1.35) ** 2;
+    const landmarkLimitSq = (safeRadius * 1.15) ** 2;
+
+    for (const chunk of this.chunks.values()) {
+      const prop = chunk.property;
+      if (prop) {
+        const dx = prop.centerX - playerX;
+        const dz = prop.centerZ - playerZ;
+        if (dx * dx + dz * dz <= structLimitSq) {
+          this.pushMinimapStructure(prop.centerX, prop.centerZ, prop.archetype, prop.name);
+        }
+      }
+      for (let i = 0; i < chunk.markers.length; i++) {
+        const m = chunk.markers[i];
+        const dx = m.x - playerX;
+        const dz = m.z - playerZ;
+        if (dx * dx + dz * dz <= landmarkLimitSq) {
+          this.pushMinimapLandmark(m.x, m.z, m.kind);
+        }
+      }
+      for (let i = 0; i < chunk.braziers.length; i++) {
+        const b = chunk.braziers[i];
+        const dx = b.x - playerX;
+        const dz = b.z - playerZ;
+        if (dx * dx + dz * dz <= landmarkLimitSq) {
+          this.pushMinimapLandmark(b.x, b.z, 'brazier');
+        }
+      }
+    }
+
+    if (this.markedLandmark) {
+      this.pushMinimapLandmark(this.markedLandmark.x, this.markedLandmark.z, 'marked');
+    }
+
+    this.minimapSnapshotScratch.radius = safeRadius;
+    this.minimapSnapshotScratch.centerX = playerX;
+    this.minimapSnapshotScratch.centerZ = playerZ;
+    return this.minimapSnapshotScratch;
+  }
+
   public setWindIntensity(intensity: number): void {
     this.windIntensity = Math.max(0, Math.min(3.0, intensity));
+    this.reedShrubMaterial.uniforms.uWindStrength.value = this.windIntensity;
     this.cinematicProps.setWindStrength(this.windIntensity * 0.72);
     for (const chunk of this.chunks.values()) {
       chunk.grassField?.setWindIntensity(this.windIntensity);
@@ -1599,6 +2206,7 @@ export class OpenWorldChunkManager {
     this.cinematicProps.setWireframe(wireframe);
     this.barkMaterial.wireframe = wireframe;
     this.rockMaterial.wireframe = wireframe;
+    this.reedShrubMaterial.wireframe = wireframe;
     for (const chunk of this.chunks.values()) {
       chunk.grassField?.setWireframe(wireframe);
       chunk.canopyCloud?.setWireframe(wireframe);
@@ -1606,7 +2214,7 @@ export class OpenWorldChunkManager {
   }
 
   public getBiomeAt(worldX: number, worldZ: number): BiomeId {
-    return this.heightfield.sampleTerrain(worldX, worldZ).biome;
+    return this.heightfield.sampleTerrainInto(worldX, worldZ, this.terrainSampleScratch).biome;
   }
 
   public triggerWaterRipple(
@@ -1659,12 +2267,18 @@ export class OpenWorldChunkManager {
     this.pendingBuildQueue.length = 0;
     this.pendingKeys.clear();
     this.discoveredProperties.clear();
+    this.minimapStructuresOut.length = 0;
+    this.minimapLandmarksOut.length = 0;
 
     this.trunkGeo.dispose();
     this.rockGeo.dispose();
     this.lanternCoreGeo.dispose();
     this.gateDoorGeo.dispose();
     this.bellBodyGeo.dispose();
+    this.reedShrubGeo.dispose();
+    this.steppingStoneGeo.dispose();
+    this.roadLanternFrameGeo.dispose();
+    this.campfireRingGeo.dispose();
     this.terrainMaterial.dispose();
     this.waterMaterial.dispose();
     this.stoneMaterial.dispose();
@@ -1677,6 +2291,7 @@ export class OpenWorldChunkManager {
     this.bellBronzeMaterial.dispose();
     this.barkMaterial.dispose();
     this.rockMaterial.dispose();
+    this.reedShrubMaterial.dispose();
     if (this.ownsPbrTextures) {
       this.pbrTextures.dispose();
     }

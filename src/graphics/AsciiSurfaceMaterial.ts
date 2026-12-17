@@ -67,6 +67,7 @@ export class SceneLightRegistry {
   private foldContrast = 1.0;
   private crimsonArmorGlow = 1.0;
   private indigoArmorGlow = 1.0;
+  public readonly playerWorldPos = new THREE.Vector3(0, -100, 0);
 
   constructor() {
     this.packedPositions = Array.from(
@@ -135,6 +136,13 @@ export class SceneLightRegistry {
     if (typeof color === 'number') this.fogColor.setHex(color);
     else this.fogColor.copy(color);
     this.fogDensity = Math.max(0, density);
+  }
+
+  /**
+   * Updates the shared player world position once per frame (zero GC) for ARPG Bayer cutout occlusion.
+   */
+  public setPlayerWorldPosition(x: number, y: number, z: number): void {
+    this.playerWorldPos.set(x, y, z);
   }
 
   public registerPointLight(input: PointLightInput): PointLightRegistration {
@@ -251,6 +259,9 @@ export class SceneLightRegistry {
     }
     if (uniforms.uIndigoGlow) {
       uniforms.uIndigoGlow.value = this.indigoArmorGlow;
+    }
+    if (uniforms.uPlayerWorldPos) {
+      (uniforms.uPlayerWorldPos.value as THREE.Vector3).copy(this.playerWorldPos);
     }
   }
 
@@ -378,6 +389,8 @@ export interface AsciiSurfacePresetConfig {
   odoshiBands?: number;
   selfEmissive?: number;
   autoZoneFromAlbedo?: boolean;
+  cameraFadeEnabled?: boolean;
+  fadeRadius?: number;
 }
 
 const roofPreset = ASCII_MATERIAL_PRESETS.roofSlate;
@@ -647,14 +660,14 @@ export const ASCII_SURFACE_PRESETS: Record<string, AsciiSurfacePresetConfig> = {
   stonePaver: {
     baseColor: 0xb4c6d8,
     bgColor: 0x010203,
-    underlayColor: 0x010102,
+    underlayColor: 0x101820,
     rimColor: 0xd0e2f4,
     rimStrength: 0.28,
     rimPower: 2.6,
-    tileScale: [7.5, 7.5],
+    tileScale: [13.0, 13.0],
     useTriplanar: true,
     mappingMode: 'triplanar',
-    triplanarScale: 5.0,
+    triplanarScale: 9.5,
     minGlyph: 2,
     maxGlyph: 12,
     glyphSharpness: 0.96,
@@ -662,7 +675,7 @@ export const ASCII_SURFACE_PRESETS: Record<string, AsciiSurfacePresetConfig> = {
     contrast: 1.48,
     gamma: 0.68,
     lumScale: 0.96,
-    underlayStrength: 0.04,
+    underlayStrength: 0.22,
     edgeBoost: 0.68,
     wetSpecularity: 0.26,
     clothSway: 0.0,
@@ -671,14 +684,14 @@ export const ASCII_SURFACE_PRESETS: Record<string, AsciiSurfacePresetConfig> = {
   wetStonePaver: {
     baseColor: 0xb4c6d8,
     bgColor: 0x010203,
-    underlayColor: 0x010102,
+    underlayColor: 0x101820,
     rimColor: 0xd0e2f4,
     rimStrength: 0.28,
     rimPower: 2.6,
-    tileScale: [7.5, 7.5],
+    tileScale: [13.0, 13.0],
     useTriplanar: true,
     mappingMode: 'triplanar',
-    triplanarScale: 5.0,
+    triplanarScale: 9.5,
     minGlyph: 2,
     maxGlyph: 12,
     glyphSharpness: 0.96,
@@ -686,7 +699,7 @@ export const ASCII_SURFACE_PRESETS: Record<string, AsciiSurfacePresetConfig> = {
     contrast: 1.48,
     gamma: 0.68,
     lumScale: 0.96,
-    underlayStrength: 0.04,
+    underlayStrength: 0.22,
     edgeBoost: 0.68,
     wetSpecularity: 0.26,
     clothSway: 0.0,
@@ -719,14 +732,14 @@ export const ASCII_SURFACE_PRESETS: Record<string, AsciiSurfacePresetConfig> = {
   roofSlate: {
     baseColor: 0xc2d6ea,
     bgColor: 0x010203,
-    underlayColor: 0x010102,
+    underlayColor: 0x101822,
     rimColor: 0xe2f0ff,
     rimStrength: 0.48,
     rimPower: 2.25,
-    tileScale: [11, 9.5],
+    tileScale: [18.0, 15.0],
     useTriplanar: true,
     mappingMode: 'triplanar',
-    triplanarScale: 5.4,
+    triplanarScale: 10.5,
     minGlyph: 2,
     maxGlyph: 12,
     glyphSharpness: 0.96,
@@ -734,11 +747,13 @@ export const ASCII_SURFACE_PRESETS: Record<string, AsciiSurfacePresetConfig> = {
     contrast: 1.52,
     gamma: 0.68,
     lumScale: 1.02,
-    underlayStrength: 0.04,
+    underlayStrength: 0.20,
     edgeBoost: 0.92,
     wetSpecularity: 0.34,
     clothSway: 0.0,
     selfEmissive: 0.14,
+    cameraFadeEnabled: true,
+    fadeRadius: 2.4,
   },
   barkAscii: {
     baseColor: 0x708796,
@@ -789,14 +804,14 @@ export const ASCII_SURFACE_PRESETS: Record<string, AsciiSurfacePresetConfig> = {
   darkTimber: {
     baseColor: 0x786250,
     bgColor: 0x040303,
-    underlayColor: 0x020202,
+    underlayColor: 0x16110e,
     rimColor: 0xa6866a,
     rimStrength: 0.24,
     rimPower: 2.9,
-    tileScale: [8.5, 10],
+    tileScale: [14.0, 16.0],
     useTriplanar: true,
     mappingMode: 'triplanar',
-    triplanarScale: 5.6,
+    triplanarScale: 10.0,
     minGlyph: 2,
     maxGlyph: 12,
     glyphSharpness: 0.88,
@@ -804,10 +819,12 @@ export const ASCII_SURFACE_PRESETS: Record<string, AsciiSurfacePresetConfig> = {
     contrast: 1.38,
     gamma: 0.90,
     lumScale: 0.44,
-    underlayStrength: 0.16,
+    underlayStrength: 0.26,
     edgeBoost: 0.56,
     wetSpecularity: 0.16,
     clothSway: 0.0,
+    cameraFadeEnabled: true,
+    fadeRadius: 2.4,
   },
   shrinePillar: {
     baseColor: 0x9aa8b6,
@@ -833,24 +850,24 @@ export const ASCII_SURFACE_PRESETS: Record<string, AsciiSurfacePresetConfig> = {
     clothSway: 0.0,
   },
   terrainDark: {
-    baseColor: 0x3b4d44,
+    baseColor: 0x4c6858,
     bgColor: 0x020404,
-    underlayColor: 0x010303,
+    underlayColor: 0x0b1612,
     rimColor: 0x263830,
     rimStrength: 0.06,
     rimPower: 3.8,
-    tileScale: [8, 8],
+    tileScale: [14.0, 14.0],
     useTriplanar: true,
     mappingMode: 'triplanar',
-    triplanarScale: 5.6,
+    triplanarScale: 10.5,
     minGlyph: 0,
     maxGlyph: 8,
     glyphSharpness: 0.82,
     cellJitter: 0.24,
     contrast: 1.24,
     gamma: 0.98,
-    lumScale: 0.22,
-    underlayStrength: 0.12,
+    lumScale: 0.36,
+    underlayStrength: 0.26,
     edgeBoost: 0.12,
     wetSpecularity: 0.10,
     clothSway: 0.0,
@@ -1425,6 +1442,12 @@ export class AsciiSurfaceMaterial extends THREE.ShaderMaterial {
 
         uFogColor: { value: options.lightRegistry.fogColor.clone() },
         uFogDensity: { value: options.lightRegistry.fogDensity },
+
+        uCameraFadeEnabled: {
+          value: (options.cameraFadeEnabled ?? presetConfig.cameraFadeEnabled ?? false) ? 1.0 : 0.0,
+        },
+        uPlayerWorldPos: { value: options.lightRegistry.playerWorldPos.clone() },
+        uFadeRadius: { value: options.fadeRadius ?? presetConfig.fadeRadius ?? 2.4 },
       },
     });
 
@@ -1514,6 +1537,13 @@ export class AsciiSurfaceMaterial extends THREE.ShaderMaterial {
     if (typeof color === 'number') uCol.setHex(color);
     else uCol.copy(color);
     this.uniforms.uFogDensity.value = Math.max(0, density);
+  }
+
+  public setCameraFade(enabled: boolean, radius?: number): void {
+    this.uniforms.uCameraFadeEnabled.value = enabled ? 1.0 : 0.0;
+    if (typeof radius === 'number') {
+      this.uniforms.uFadeRadius.value = Math.max(0.25, radius);
+    }
   }
 
   public override dispose(): void {

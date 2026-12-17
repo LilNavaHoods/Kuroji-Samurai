@@ -1148,6 +1148,7 @@ export function buildTestScene(
     },
   });
   foliage.setPlayerPosition(HERO_ORIGIN.x, HERO_ORIGIN.y, HERO_ORIGIN.z);
+  lightRegistry.setPlayerWorldPosition(HERO_ORIGIN.x, HERO_ORIGIN.y, HERO_ORIGIN.z);
   foliage.group.traverse((obj) => {
     obj.userData.skipWaterReflection = true;
   });
@@ -1344,6 +1345,8 @@ export function buildTestScene(
   let lastElapsedTime = 0;
   let lastHeroState = '';
   let lastDataCoordKey = '';
+  let datasetSyncTimer = 0;
+  const lastDatasetValues: Record<string, string> = {};
 
   const resolveCourtyardAimYaw = (): number | undefined => {
     const hx = heroMovement.position.x;
@@ -1574,8 +1577,9 @@ export function buildTestScene(
       courtyardSyncExtras
     );
 
-    // Sync interactive 3D grass deflection, hero blade & charm lights, pond ripples/reflections
+    // Sync interactive 3D grass deflection, camera cutout player pos, hero blade & charm lights
     foliage.setPlayerPosition(hx, hy, hz);
+    lightRegistry.setPlayerWorldPosition(hx, hy, hz);
     const charmPos = heroPlayer.getLanternLightPosition();
     const charmFlicker = 1.0 + Math.sin(elapsedTime * 5.8) * 0.05;
     lightRegistry.updatePointLight('heroCharmLight', charmPos, 0.95 * charmFlicker);
@@ -1615,25 +1619,35 @@ export function buildTestScene(
     heroBoxHelper.box.min.set(hx - 0.95, hy, hz - 0.95);
     heroBoxHelper.box.max.set(hx + 0.95, hy + 3.6, hz + 0.95);
 
-    if (typeof document !== 'undefined') {
-      document.body.dataset.weaponIgnite = bladeIgnite.toFixed(2);
-      document.body.dataset.activeSpell = spellVfx.getActiveSpellType() ?? 'none';
-      document.body.dataset.spellQReady = spellCooldowns.flameCurtain.ready ? 'true' : 'false';
-      document.body.dataset.spellEReady = spellCooldowns.spiritPillars.ready ? 'true' : 'false';
-      document.body.dataset.spellRReady = spellCooldowns.runeNova.ready ? 'true' : 'false';
-      document.body.dataset.enemyCount = String(combatStep.activeEnemies);
-      document.body.dataset.enemiesDefeated = String(combatStep.defeatedEnemies);
-      document.body.dataset.activeTelegraphs = String(combatStep.activeTelegraphs);
-      document.body.dataset.lastDamageDealt = String(enemySystem.combat.getLastDamageDealt());
-      document.body.dataset.playerHealth = String(arenaPlayerHealth);
-      document.body.dataset.combatHitstop = combatStep.hitstopActive ? 'true' : 'false';
-      document.body.dataset.activeAllies = String(allySummon.getActiveCount());
+    datasetSyncTimer -= dt;
+    if (typeof document !== 'undefined' && datasetSyncTimer <= 0) {
+      datasetSyncTimer = 0.25;
+      const ds = document.body.dataset;
+      const setDs = (key: string, val: string): void => {
+        if (lastDatasetValues[key] !== val) {
+          lastDatasetValues[key] = val;
+          ds[key] = val;
+        }
+      };
+
+      setDs('weaponIgnite', bladeIgnite.toFixed(2));
+      setDs('activeSpell', spellVfx.getActiveSpellType() ?? 'none');
+      setDs('spellQReady', spellCooldowns.flameCurtain.ready ? 'true' : 'false');
+      setDs('spellEReady', spellCooldowns.spiritPillars.ready ? 'true' : 'false');
+      setDs('spellRReady', spellCooldowns.runeNova.ready ? 'true' : 'false');
+      setDs('enemyCount', String(combatStep.activeEnemies));
+      setDs('enemiesDefeated', String(combatStep.defeatedEnemies));
+      setDs('activeTelegraphs', String(combatStep.activeTelegraphs));
+      setDs('lastDamageDealt', String(enemySystem.combat.getLastDamageDealt()));
+      setDs('playerHealth', String(arenaPlayerHealth));
+      setDs('combatHitstop', combatStep.hitstopActive ? 'true' : 'false');
+      setDs('activeAllies', String(allySummon.getActiveCount()));
       const coordKey = `${hx.toFixed(2)},${hy.toFixed(2)},${hz.toFixed(2)}`;
       if (coordKey !== lastDataCoordKey) {
         lastDataCoordKey = coordKey;
-        document.body.dataset.heroX = hx.toFixed(2);
-        document.body.dataset.heroY = hy.toFixed(2);
-        document.body.dataset.heroZ = hz.toFixed(2);
+        setDs('heroX', hx.toFixed(2));
+        setDs('heroY', hy.toFixed(2));
+        setDs('heroZ', hz.toFixed(2));
       }
     }
 
@@ -1922,7 +1936,9 @@ export function buildTestScene(
   };
 
   const onAuraCycleKeyDown = (event: KeyboardEvent): void => {
-    if (event.repeat || event.ctrlKey || event.metaKey || event.altKey) return;
+    if (event.defaultPrevented || event.repeat || event.ctrlKey || event.metaKey || event.altKey) {
+      return;
+    }
     const target = event.target as HTMLElement | null;
     if (
       target &&
