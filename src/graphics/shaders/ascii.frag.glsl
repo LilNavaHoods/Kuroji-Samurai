@@ -4,12 +4,26 @@ uniform sampler2D uSceneTexture;
 uniform sampler2D uDepthTexture;
 uniform sampler2D uNormalTexture;
 uniform sampler2D uGlyphAtlas;
+uniform sampler2D uGrainradAtlas;
 
 uniform vec2 uResolution;
 uniform vec2 uCellSize;
 uniform float uGlyphCols;
 uniform float uGlyphRows;
 uniform float uGlyphSharpness;
+
+uniform float uRampCount;
+uniform float uTotalGlyphs;
+uniform float uDitherIntensity;
+uniform float uEdgeIntensity;
+uniform float uBgIntensity;
+uniform int uColorMode;
+uniform int uRenderMode;
+uniform int uDitherAlgo;
+uniform vec3 uMonoTint;
+uniform float uPixelSorting;
+uniform float uMatrixRain;
+uniform float uTime;
 
 uniform float uCameraNear;
 uniform float uCameraFar;
@@ -25,6 +39,49 @@ uniform float uEdgeStrength;
 uniform float uEdgeThreshold;
 
 varying vec2 vUv;
+
+const float BLACK_FLOOR = 0.036;
+
+float hash21(vec2 p) {
+  vec3 p3 = fract(vec3(p.xyx) * 0.1031);
+  p3 += dot(p3, p3.yzx + 33.33);
+  return fract((p3.x + p3.y) * p3.z);
+}
+
+float valueNoise(vec2 p) {
+  vec2 i = floor(p);
+  vec2 f = fract(p);
+  vec2 u = f * f * (3.0 - 2.0 * f);
+  return mix(
+    mix(hash21(i + vec2(0.0, 0.0)), hash21(i + vec2(1.0, 0.0)), u.x),
+    mix(hash21(i + vec2(0.0, 1.0)), hash21(i + vec2(1.0, 1.0)), u.x),
+    u.y
+  );
+}
+
+float bayer4x4(vec2 coord) {
+  vec2 c = mod(floor(coord), 4.0);
+  int x = int(c.x);
+  int y = int(c.y);
+  int idx = y * 4 + x;
+  float v = 5.0;
+  if (idx == 0) v = 0.0;
+  else if (idx == 1) v = 8.0;
+  else if (idx == 2) v = 2.0;
+  else if (idx == 3) v = 10.0;
+  else if (idx == 4) v = 12.0;
+  else if (idx == 5) v = 4.0;
+  else if (idx == 6) v = 14.0;
+  else if (idx == 7) v = 6.0;
+  else if (idx == 8) v = 3.0;
+  else if (idx == 9) v = 11.0;
+  else if (idx == 10) v = 1.0;
+  else if (idx == 11) v = 9.0;
+  else if (idx == 12) v = 15.0;
+  else if (idx == 13) v = 7.0;
+  else if (idx == 14) v = 13.0;
+  return (v + 0.5) / 16.0 - 0.5;
+}
 
 float linearizeDepth(float depthSample) {
   float z = depthSample * 2.0 - 1.0;
@@ -42,96 +99,145 @@ vec3 acesToneMap(vec3 x) {
 }
 
 vec3 linearToSrgb(vec3 linearColor) {
-  return pow(max(linearColor, vec3(0.0)), vec3(1.0 / 2.2));
+  return pow(max(linearColor, vec3(1e-5)), vec3(1.0 / 2.2)) * step(vec3(0.0002), linearColor);
 }
 
 vec3 srgbToLinear(vec3 srgbColor) {
-  return pow(max(srgbColor, vec3(0.0)), vec3(2.2));
+  return pow(max(srgbColor, vec3(1e-5)), vec3(2.2)) * step(vec3(0.0002), srgbColor);
 }
 
-const float BLACK_FLOOR = 0.042;
+vec3 applyGrainradColorMode(vec3 col, float lum) {
+  if (uColorMode == 0) {
+    return clamp(col, 0.0, 1.0);
+  }
+  if (uColorMode == 1) {
+    // dark_fantasy: twilight jade/silver shadows, boosted vivid chromas, bone/silver highlights
+    vec3 twilightJade = vec3(0.56, 0.72, 0.66) * clamp(lum * 1.08, 0.0, 1.0);
+    float maxC = max(col.r, max(col.g, col.b));
+    float minC = min(col.r, min(col.g, col.b));
+    float chroma = maxC - minC;
+    vec3 vivid = clamp(col * 1.18, 0.0, 1.0);
+    vec3 boneSilver = vec3(0.91, 0.89, 0.84) * clamp(lum * 1.12, 0.0, 1.0);
+    vec3 base = mix(twilightJade, vivid, smoothstep(0.08, 0.34, chroma));
+    return mix(base, boneSilver, smoothstep(0.68, 0.96, lum) * (1.0 - smoothstep(0.22, 0.55, chroma) * 0.62));
+  }
+  if (uColorMode == 2) {
+    // monochrome
+    return clamp(uMonoTint * clamp(lum * 1.25, 0.0, 1.0), 0.0, 1.0);
+  }
+  if (uColorMode == 3) {
+    // grayscale
+    return vec3(clamp(lum * 1.2, 0.0, 1.0));
+  }
+  // 4 (limited): 6-color woodcut palette quantized by minimum Euclidean distance
+  vec3 p0 = vec3(0.05, 0.07, 0.08);
+  vec3 p1 = vec3(0.24, 0.38, 0.31);
+  vec3 p2 = vec3(0.32, 0.64, 0.95);
+  vec3 p3 = vec3(0.92, 0.52, 0.22);
+  vec3 p4 = vec3(0.92, 0.20, 0.34);
+  vec3 p5 = vec3(0.91, 0.89, 0.84);
 
-float cellHash(vec2 p) {
-  vec3 p3 = fract(vec3(p.xyx) * 0.1031);
-  p3 += dot(p3, p3.yzx + 33.33);
-  return fract((p3.x + p3.y) * p3.z);
+  vec3 bestCol = p0;
+  float bestDist = dot(col - p0, col - p0);
+  float d1 = dot(col - p1, col - p1);
+  if (d1 < bestDist) { bestDist = d1; bestCol = p1; }
+  float d2 = dot(col - p2, col - p2);
+  if (d2 < bestDist) { bestDist = d2; bestCol = p2; }
+  float d3 = dot(col - p3, col - p3);
+  if (d3 < bestDist) { bestDist = d3; bestCol = p3; }
+  float d4 = dot(col - p4, col - p4);
+  if (d4 < bestDist) { bestDist = d4; bestCol = p4; }
+  float d5 = dot(col - p5, col - p5);
+  if (d5 < bestDist) { bestCol = p5; }
+  return bestCol;
 }
 
-float applyHighlightSoftKnee(float luma, float knee) {
-  float safeLuma = max(luma, 0.0);
-  if (knee <= 0.0001) return clamp(safeLuma, 0.0, 1.0);
-  // Extended Reinhard shoulder keeps moonlit roofs & stones in readable silver-slate mid-highs
-  float k = knee * 1.15;
-  float compressed = (safeLuma * (1.0 + safeLuma * 0.22)) / (1.0 + safeLuma * k);
-  float normAtOne = (1.22) / (1.0 + k);
-  return clamp(compressed / max(normAtOne * 1.10, 0.0001), 0.0, 1.0);
-}
-
-/**
- * Samples a glyph from the high-res 24x32 multi-semantic atlas with sharpness shaping
- * so even 2.5px-4.8px Ultra-HD Micro-ASCII cells stay razor-crisp without fusing into blocks.
- */
-float sampleSemanticAtlas(float colIdx, float rowIdx, vec2 localUv, float cellClarity) {
-  vec2 safeUv = mix(vec2(0.035), vec2(0.965), localUv);
-  float u = (floor(colIdx) + safeUv.x) / max(uGlyphCols, 1.0);
-  float flippedRow = (uGlyphRows - 1.0) - floor(rowIdx);
-  float v = (flippedRow + safeUv.y) / max(uGlyphRows, 1.0);
-  float raw = texture2D(uGlyphAtlas, vec2(u, v)).r;
-
-  // Grainrad-inspired crisp stroke isolation: preserves inner glyph counters & separates adjacent cells
-  float halfBand = mix(0.19, 0.038, clamp(uGlyphSharpness, 0.0, 1.0));
-  float stroke = smoothstep(0.475 - halfBand, 0.475 + halfBand, raw);
-  vec2 cellMargin = smoothstep(vec2(0.0), vec2(0.045), localUv) * smoothstep(vec2(0.0), vec2(0.045), 1.0 - localUv);
-  float frameMask = mix(1.0, cellMargin.x * cellMargin.y, clamp(uGlyphSharpness * 0.55 * cellClarity, 0.0, 0.55));
+float sampleGrainradAtlas(float glyphIdx, vec2 localUv, float clarity) {
+  float safeTotal = max(uTotalGlyphs, 1.0);
+  float clampedIdx = clamp(floor(glyphIdx + 0.5), 0.0, safeTotal - 1.0);
+  vec2 atlasUv = vec2(
+    (clampedIdx + clamp(localUv.x, 0.03, 0.97)) / safeTotal,
+    clamp(localUv.y, 0.03, 0.97)
+  );
+  // Negative LOD bias prevents GPU 2x2 quad fract() derivative spikes at cell seams from pulling blurry mip levels
+  float raw = texture2D(uGrainradAtlas, atlasUv, -4.5).r;
+  float sharpness = clamp(uGlyphSharpness * (0.65 + 0.35 * clarity), 0.0, 1.0);
+  float halfBand = mix(0.22, 0.07, sharpness);
+  float stroke = smoothstep(0.36 - halfBand, 0.36 + halfBand, raw);
+  vec2 cellMargin =
+    smoothstep(vec2(0.0), vec2(0.04), localUv) *
+    smoothstep(vec2(0.0), vec2(0.04), 1.0 - localUv);
+  float frameMask = mix(1.0, cellMargin.x * cellMargin.y, clamp(sharpness * 0.55, 0.0, 0.55));
   return stroke * frameMask;
 }
 
 void main() {
+  vec2 safeRes = max(uResolution, vec2(1.0));
   vec2 safeCell = max(uCellSize, vec2(2.0));
-  vec2 pixelCoord = vUv * uResolution;
+  vec2 pixelCoord = vUv * safeRes;
   vec2 cellCoord = floor(pixelCoord / safeCell);
   vec2 localUv = fract(pixelCoord / safeCell);
   vec2 cellOriginPx = cellCoord * safeCell;
-  vec2 cellCenterUv = clamp((cellOriginPx + safeCell * 0.5) / uResolution, 0.001, 0.999);
-  vec2 cellStepUv = safeCell / uResolution;
+  vec2 cellCenterUv = clamp((cellOriginPx + safeCell * 0.5) / safeRes, 0.001, 0.999);
+  vec2 cellStepUv = safeCell / safeRes;
 
-  // 1. Fast 2-tap diagonal HDR sampling + center depth (captures intra-cell PBR normal/albedo micro-contrast)
-  vec2 uv00 = clamp((cellOriginPx + safeCell * vec2(0.24, 0.24)) / uResolution, 0.001, 0.999);
-  vec2 uv11 = clamp((cellOriginPx + safeCell * vec2(0.76, 0.76)) / uResolution, 0.001, 0.999);
+  // 1. Optional Pixel Sorting displacement along luminance mid-bands (0.28 < pLum < 0.86)
+  vec2 sampleUv = cellCenterUv;
+  if (uPixelSorting > 0.5) {
+    vec3 preCol = texture2D(uSceneTexture, cellCenterUv).rgb;
+    float pLum = dot(linearToSrgb(acesToneMap(preCol)), vec3(0.2126, 0.7152, 0.0722));
+    if (pLum > 0.28 && pLum < 0.86) {
+      float colNoise = hash21(vec2(cellCoord.x, floor(uTime * 12.0)));
+      float sortShift = (pLum - 0.5) * (0.045 + colNoise * 0.075);
+      sampleUv.y = clamp(cellCenterUv.y + sortShift, 0.001, 0.999);
+    }
+  }
 
-  vec3 s00 = texture2D(uSceneTexture, uv00).rgb;
-  vec3 s11 = texture2D(uSceneTexture, uv11).rgb;
+  // 2. 5-Tap Sampling + Peak Chroma Preservation (keeps sparks, fire & spells vibrant)
+  vec2 stepUv = (safeCell * 0.5) / safeRes;
+  vec3 cCenter = texture2D(uSceneTexture, clamp(sampleUv, 0.001, 0.999)).rgb;
+  vec3 cTL = texture2D(uSceneTexture, clamp(sampleUv + vec2(-stepUv.x,  stepUv.y), 0.001, 0.999)).rgb;
+  vec3 cTR = texture2D(uSceneTexture, clamp(sampleUv + vec2( stepUv.x,  stepUv.y), 0.001, 0.999)).rgb;
+  vec3 cBL = texture2D(uSceneTexture, clamp(sampleUv + vec2(-stepUv.x, -stepUv.y), 0.001, 0.999)).rgb;
+  vec3 cBR = texture2D(uSceneTexture, clamp(sampleUv + vec2( stepUv.x, -stepUv.y), 0.001, 0.999)).rgb;
+
+  vec3 avgCol = (cCenter * 2.0 + cTL + cTR + cBL + cBR) / 6.0;
+  vec3 peakCol = max(cCenter, max(max(cTL, cTR), max(cBL, cBR)));
+  float peakMaxC = max(peakCol.r, max(peakCol.g, peakCol.b));
+  float peakMinC = min(peakCol.r, min(peakCol.g, peakCol.b));
+  float peakChroma = peakMaxC - peakMinC;
+  vec3 hdrColor = mix(avgCol, peakCol, smoothstep(0.18, 0.55, peakChroma) * 0.65);
+
+  // 3. Emissive HDR Detection & Clean Sky Cutoff via DepthTexture
   float dC = texture2D(uDepthTexture, cellCenterUv).r;
-
-  vec3 avgLinear = (s00 + s11) * 0.5;
-  vec3 minLinear = min(s00, s11);
-  vec3 peakLinear = max(s00, s11);
-  vec3 hdrColor = mix(avgLinear, peakLinear, 0.16);
-  float localDarkDrop = max(0.0, dot(avgLinear - minLinear, vec3(0.333)));
-
-  // Preserve PBR bump/tile/mortar/armor-lame micro-contrast directly in ASCII glyph tonal articulation
-  float luma00 = dot(s00, vec3(0.2126, 0.7152, 0.0722));
-  float luma11 = dot(s11, vec3(0.2126, 0.7152, 0.0722));
-  float pbrMicroContrast = clamp(abs(luma00 - luma11) * 1.85, 0.0, 0.28);
-
-  // 2. Emissive HDR threshold isolation (> 0.95 linear) for lanterns, shoji, blade, aura & ability
   float peakChannel = max(hdrColor.r, max(hdrColor.g, hdrColor.b));
   float emissiveFactor = smoothstep(0.95, 2.25, peakChannel);
 
-  // 3. Tone-map & Banding-Free Early Void Cutoff (completely cleans nocturnal sky & horizon fade)
-  vec3 mappedSrgb = linearToSrgb(acesToneMap(hdrColor * 1.06));
+  vec3 mappedSrgb = linearToSrgb(acesToneMap(hdrColor * 1.05));
   float rawLuma = dot(mappedSrgb, vec3(0.2126, 0.7152, 0.0722));
 
-  float skyDither = (cellHash(cellCoord) - 0.5) * 0.010;
-  bool isEmptySky = (dC >= 0.9988 && rawLuma < (BLACK_FLOOR + 0.014 + skyDither) && emissiveFactor < 0.02);
-  if (isEmptySky) {
+  bool isEmptySky = (dC >= 0.9988 && rawLuma < 0.048 && emissiveFactor < 0.02);
+  if (isEmptySky && uMatrixRain < 0.5) {
     gl_FragColor = vec4(uBackgroundColor, 1.0);
     return;
   }
 
-  // 4. Clean Silhouette Edge Detection + Lightweight Contact AO + Foreground/Horizon Depth Separation
-  float linDC = linearizeDepth(dC);
+  // 4. Hybrid Contour Detection (2D Luminance Sobel + 3D Linear Depth & Normal Break)
+  vec3 sL = texture2D(uSceneTexture, clamp(sampleUv + vec2(-cellStepUv.x, 0.0), 0.001, 0.999)).rgb;
+  vec3 sR = texture2D(uSceneTexture, clamp(sampleUv + vec2( cellStepUv.x, 0.0), 0.001, 0.999)).rgb;
+  vec3 sU = texture2D(uSceneTexture, clamp(sampleUv + vec2(0.0,  cellStepUv.y), 0.001, 0.999)).rgb;
+  vec3 sD = texture2D(uSceneTexture, clamp(sampleUv + vec2(0.0, -cellStepUv.y), 0.001, 0.999)).rgb;
 
+  float lL = dot(linearToSrgb(acesToneMap(sL)), vec3(0.2126, 0.7152, 0.0722));
+  float lR = dot(linearToSrgb(acesToneMap(sR)), vec3(0.2126, 0.7152, 0.0722));
+  float lU = dot(linearToSrgb(acesToneMap(sU)), vec3(0.2126, 0.7152, 0.0722));
+  float lD = dot(linearToSrgb(acesToneMap(sD)), vec3(0.2126, 0.7152, 0.0722));
+
+  float gx = lR - lL;
+  float gy = lU - lD;
+  float sobel2D = length(vec2(gx, gy));
+
+  float linDC = linearizeDepth(dC);
   float linDL = linearizeDepth(texture2D(uDepthTexture, clamp(cellCenterUv + vec2(-cellStepUv.x, 0.0), 0.001, 0.999)).r);
   float linDR = linearizeDepth(texture2D(uDepthTexture, clamp(cellCenterUv + vec2( cellStepUv.x, 0.0), 0.001, 0.999)).r);
   float linDU = linearizeDepth(texture2D(uDepthTexture, clamp(cellCenterUv + vec2(0.0,  cellStepUv.y), 0.001, 0.999)).r);
@@ -141,30 +247,6 @@ void main() {
   float dGx = (linDR - linDL) * invDepth;
   float dGy = (linDU - linDD) * invDepth;
   float depthEdge = length(vec2(dGx, dGy));
-
-  // Subtle screen-space contact AO where structures/foundations/rocks meet the terrain
-  float avgNeighborDepth = (linDL + linDR + linDU + linDD) * 0.25;
-  float concaveDelta = clamp((linDC - avgNeighborDepth) * invDepth * 3.8, 0.0, 0.28);
-  float contactAo = 1.0 - concaveDelta * (1.0 - smoothstep(18.0, 52.0, linDC)) * (1.0 - emissiveFactor);
-
-  // Clean atmospheric depth contrast separation: crisp foreground vs serene distant ridges
-  float horizonDepthFade = smoothstep(26.0, 96.0, linDC);
-  float depthContrastMult = mix(1.06, 0.80, horizonDepthFade);
-
-  // Soft black-floor subtraction removes faint dark-fog speckle while preserving silhouettes
-  float floorLuma = max(rawLuma - BLACK_FLOOR * 0.85, 0.0) / (1.0 - BLACK_FLOOR * 0.85);
-  float shiftedLuma = max(floorLuma + uBrightness, 0.0);
-  float curvedLuma = pow(max(shiftedLuma, 1e-4), max(uGamma, 0.1)) * max(uContrast, 0.1) * depthContrastMult;
-  float softLuma = applyHighlightSoftKnee(curvedLuma, uHighlightSoftClip);
-
-  // Cap non-emissive surface luminance below 0.78 so roofs & stones keep crisp readable glyph structure
-  float nonEmissiveCeiling = mix(0.79, 0.985, emissiveFactor);
-  float microArticulation = (pbrMicroContrast * 0.40 - localDarkDrop * 0.24) * (1.0 - horizonDepthFade * 0.7);
-  float boostedLuma = clamp(
-    min(softLuma, nonEmissiveCeiling) * contactAo + emissiveFactor * 0.16 + microArticulation,
-    0.0,
-    0.985
-  );
 
   vec3 nC = normalize(texture2D(uNormalTexture, cellCenterUv).rgb * 2.0 - 1.0 + vec3(0.0, 0.0, 0.0001));
   vec3 nL = normalize(texture2D(uNormalTexture, clamp(cellCenterUv + vec2(-cellStepUv.x, 0.0), 0.001, 0.999)).rgb * 2.0 - 1.0 + vec3(0.0, 0.0, 0.0001));
@@ -176,111 +258,141 @@ void main() {
   float dotUD = 1.0 - clamp(dot(nU, nD), -1.0, 1.0);
   float normalBreak = max(dotLR, dotUD);
 
-  float depthSilhouette = smoothstep(0.14, 0.34, depthEdge);
-  float normalCrease = smoothstep(0.32, 0.68, normalBreak);
-  float edgeDistFade = 1.0 - smoothstep(22.0, 62.0, linDC);
+  float depthSilhouette = smoothstep(0.12, 0.34, depthEdge);
+  float normalCrease = smoothstep(0.30, 0.66, normalBreak);
+  float horizonFade = smoothstep(24.0, 78.0, linDC);
+  float edgeDistFade = 1.0 - horizonFade;
   float upAlign = dot(nC, normalize(uViewUpNormal));
-  float flatFloorSuppress = 1.0 - smoothstep(0.91, 0.98, upAlign) * (1.0 - depthSilhouette);
+  float flatFloorSuppress = 1.0 - smoothstep(0.90, 0.98, upAlign) * (1.0 - depthSilhouette);
 
-  float combinedEdge = max(depthSilhouette * 1.15, normalCrease * 0.86) * uEdgeStrength * edgeDistFade * flatFloorSuppress;
+  float edge3D = max(depthSilhouette * 1.15, normalCrease * 0.85) * edgeDistFade;
+  float hybridEdge = max(sobel2D * 1.05, edge3D) * flatFloorSuppress * uEdgeIntensity;
 
-  vec2 gradDir = vec2(
-    dGx * 3.0 + (dot(nR, nC) - dot(nL, nC)) * 0.65,
-    dGy * 3.0 + (dot(nU, nC) - dot(nD, nC)) * 0.65
-  );
+  vec2 gradDir = vec2(gx, gy) + vec2(dGx * 3.0 + (dot(nR, nC) - dot(nL, nC)) * 0.65, dGy * 3.0 + (dot(nU, nC) - dot(nD, nC)) * 0.65) * flatFloorSuppress;
   if (length(gradDir) < 0.0001) {
     gradDir = vec2(dotLR, dotUD);
   }
 
-  // 5. Semantic Family Classification (Row 0..3)
-  float maxRgb = max(mappedSrgb.r, max(mappedSrgb.g, mappedSrgb.b));
-  float minRgb = min(mappedSrgb.r, min(mappedSrgb.g, mappedSrgb.b));
-  float saturation = maxRgb > 0.001 ? (maxRgb - minRgb) / maxRgb : 0.0;
+  // 5. Luminance Calibration & Dithering (Bayer / Noise / Hybrid)
+  float floorLuma = max(rawLuma - BLACK_FLOOR * 0.65, 0.0) / (1.0 - BLACK_FLOOR * 0.65);
+  float lum = clamp(mix(rawLuma, floorLuma, 0.72), 0.0, 1.0);
 
-  float semanticRow = 0.0; // Row 0: Architecture / Stone / Roof / Terrain
+  float bayerVal = bayer4x4(cellCoord);
+  float noiseVal = hash21(cellCoord) - 0.5;
+  float dither = bayerVal;
+  if (uDitherAlgo == 1) {
+    dither = noiseVal;
+  } else if (uDitherAlgo == 2) {
+    dither = mix(bayerVal, noiseVal, 0.4);
+  }
+  float ditheredLum = clamp(lum + dither * uDitherIntensity * 0.28, 0.0, 1.0);
 
-  bool isVegetation =
-    (mappedSrgb.g > mappedSrgb.r * 1.14 && mappedSrgb.g >= mappedSrgb.b * 0.90 && rawLuma > 0.048);
-
-  bool isFlatWater =
-    (upAlign > 0.955 && normalBreak < 0.08 && depthEdge < 0.08 &&
-     ((mappedSrgb.b > mappedSrgb.r * 1.05 && rawLuma < 0.48) ||
-      (rawLuma < 0.38 && mappedSrgb.b >= mappedSrgb.g * 0.92) ||
-      (mappedSrgb.r > mappedSrgb.b * 1.18 && rawLuma > 0.10 && rawLuma < 0.66 && dC < 0.999)));
-
-  bool isHeroOrEmissive =
-    (emissiveFactor > 0.14) ||
-    (mappedSrgb.r > mappedSrgb.g * 1.42 && mappedSrgb.b > mappedSrgb.g * 0.95 && rawLuma > 0.10) ||
-    (rawLuma > 0.56 && saturation < 0.26 && upAlign < 0.78);
-
-  if (isHeroOrEmissive) {
-    semanticRow = 3.0;
-  } else if (isVegetation) {
-    semanticRow = 2.0;
-  } else if (isFlatWater) {
-    semanticRow = 1.0;
+  // 6. Edge Override Decision & Glyph Index Selection
+  float safeRamp = max(uRampCount, 1.0);
+  float glyphIdx = floor(ditheredLum * max(safeRamp - 1.0, 0.0) + 0.5);
+  if (uRenderMode == 4) {
+    // noise_field animated field perturbation
+    float fieldWave = valueNoise(cellCoord * 0.28 + vec2(uTime * 0.85, -uTime * 0.60));
+    float fieldLum = clamp(mix(ditheredLum, fieldWave, 0.36 + 0.24 * (1.0 - ditheredLum)), 0.0, 1.0);
+    glyphIdx = floor(fieldLum * max(safeRamp - 1.0, 0.0) + 0.5);
   }
 
-  // 6. Select Glyph Column + Clean Silhouette Edge Override (Row 4)
-  float glyphCol = floor(clamp(boostedLuma, 0.0, 0.9999) * uGlyphCols);
-  float chosenRow = semanticRow;
+  bool isEdgeGlyph =
+    !isEmptySky &&
+    uEdgeIntensity > 0.08 &&
+    hybridEdge > max(0.24, uEdgeThreshold) &&
+    emissiveFactor < 0.55 &&
+    lum > 0.045;
 
-  bool useEdgeGlyph =
-    !isFlatWater &&
-    combinedEdge > uEdgeThreshold &&
-    emissiveFactor < 0.48 &&
-    boostedLuma > 0.065;
-
-  if (useEdgeGlyph) {
+  if (isEdgeGlyph) {
     float absAngleDeg = abs(atan(gradDir.y, gradDir.x)) * 57.2957795;
-    float edgeIdx = 0.0; // '|'
-    if (absAngleDeg < 22.5 || absAngleDeg >= 157.5) {
-      edgeIdx = 0.0; // '|'
-    } else if (absAngleDeg >= 67.5 && absAngleDeg < 112.5) {
-      edgeIdx = 1.0; // '_'
+    float dirOffset = 1.0; // '|'
+    if (absAngleDeg >= 67.5 && absAngleDeg < 112.5) {
+      dirOffset = 0.0; // '-'
+    } else if (absAngleDeg < 22.5 || absAngleDeg >= 157.5) {
+      dirOffset = 1.0; // '|'
     } else {
-      edgeIdx = (gradDir.x * gradDir.y > 0.0) ? 3.0 : 2.0; // '\' or '/'
+      dirOffset = (gradDir.x * gradDir.y < 0.0) ? 2.0 : 3.0; // '/' or '\'
     }
-    chosenRow = 4.0;
-    glyphCol = edgeIdx;
+    glyphIdx = safeRamp + dirOffset;
   }
 
-  // Banding-free dark floor cutoff for empty void cells
-  if (rawLuma < (BLACK_FLOOR + skyDither * 0.65) && !useEdgeGlyph && emissiveFactor < 0.02) {
-    gl_FragColor = vec4(uBackgroundColor, 1.0);
-    return;
+  // 7. 6 Modular Render Modes
+  float patternAlpha = 0.0;
+  float clarity = 1.0 - horizonFade * 0.65;
+
+  if (uRenderMode == 0 || uRenderMode == 4) {
+    // ascii / noise_field
+    patternAlpha = sampleGrainradAtlas(glyphIdx, localUv, clarity);
+  } else if (uRenderMode == 1) {
+    // halftone radial dot
+    float dist = length(localUv - vec2(0.5));
+    float radius = sqrt(ditheredLum) * 0.52;
+    patternAlpha = 1.0 - smoothstep(radius - 0.06, radius + 0.06, dist);
+  } else if (uRenderMode == 2) {
+    // crosshatch (3 diagonal/horizontal layers across 0.14 / 0.38 / 0.65 / 0.86)
+    float diagA = abs(fract((localUv.x + localUv.y) * 2.0) - 0.5);
+    float diagB = abs(fract((localUv.x - localUv.y + 1.0) * 2.0) - 0.5);
+    float horiz = abs(fract(localUv.y * 3.0) - 0.5);
+    float h1 = (1.0 - smoothstep(0.08, 0.19, diagA)) * step(0.14, ditheredLum);
+    float h2 = (1.0 - smoothstep(0.08, 0.19, diagB)) * step(0.38, ditheredLum);
+    float h3 = (1.0 - smoothstep(0.08, 0.18, horiz)) * step(0.65, ditheredLum);
+    float dense = smoothstep(0.86, 0.98, ditheredLum) * 0.45;
+    patternAlpha = clamp(max(max(h1, h2), h3) + dense, 0.0, 1.0);
+  } else if (uRenderMode == 3) {
+    // contour-only over atlas
+    patternAlpha = isEdgeGlyph ? sampleGrainradAtlas(glyphIdx, localUv, clarity) : 0.0;
+  } else {
+    // 5: threshold binary lithograph
+    patternAlpha = smoothstep(0.42, 0.50, ditheredLum);
   }
 
-  // 7. Sample Crisp High-Res Glyph Mask (pure Grainrad-framed character strokes)
-  float glyphMask = sampleSemanticAtlas(glyphCol, chosenRow, localUv, 1.0 - horizonDepthFade * 0.65);
-
-  float visibilityMask = smoothstep(0.045, 0.115, boostedLuma + (useEdgeGlyph ? 0.16 : 0.0));
-  glyphMask *= visibilityMask;
-
-  // 8. Cinematic True-Color Linear Character Output (controlled slate ceiling + crisp chroma fidelity)
-  vec3 normalizedTint = maxRgb > 0.004 ? (mappedSrgb / maxRgb) : vec3(0.56, 0.72, 0.86);
-  float strokeBrightness = clamp(0.18 + pow(max(boostedLuma, 1e-4), 0.88) * 0.80, 0.0, 0.90);
-  vec3 glyphSrgb = mix(mappedSrgb * 1.08, normalizedTint * strokeBrightness, 0.44);
-
-  // Subtle nocturnal blue atmospheric perspective on far horizon ridges
-  glyphSrgb = mix(glyphSrgb, vec3(0.24, 0.42, 0.58) * (0.38 + boostedLuma * 0.62), horizonDepthFade * 0.32);
-
-  if (useEdgeGlyph) {
-    vec3 edgeAccent = mix(vec3(0.58, 0.76, 0.90), glyphSrgb, 0.52);
-    glyphSrgb = mix(glyphSrgb, edgeAccent * (0.54 + boostedLuma * 0.52), 0.48);
+  if (isEmptySky) {
+    patternAlpha = 0.0;
   }
 
-  // Keep non-emissive strokes strictly below Bloom threshold (0.92)
-  vec3 glyphLinear = min(srgbToLinear(clamp(glyphSrgb, 0.0, 0.90)), vec3(0.78));
+  // 8. Grainrad Color Modes + Cell Underlay Composition
+  vec3 gradedInkSrgb = applyGrainradColorMode(mappedSrgb, lum);
+  if (isEdgeGlyph) {
+    gradedInkSrgb = min(gradedInkSrgb * (1.15 + uEdgeIntensity * 0.22), vec3(1.0));
+  }
 
-  // Emissive characters (> 0.95 HDR) push into HDR linear space for selective Post-ASCII Bloom
+  vec3 inkLinear = srgbToLinear(clamp(gradedInkSrgb, 0.0, 1.0));
+
+  // Preserve HDR emissive energy (> 0.95) for selective UnrealBloomPass
   if (emissiveFactor > 0.001) {
     vec3 hdrDir = peakChannel > 0.001 ? (hdrColor / peakChannel) : vec3(1.0);
-    float hdrGain = mix(1.0, 1.42 + uEmissiveBoost * 0.80, emissiveFactor);
-    vec3 emissiveLinear = hdrDir * clamp(peakChannel, 0.95, 2.35) * hdrGain * 0.60;
-    glyphLinear = mix(glyphLinear, emissiveLinear, emissiveFactor);
+    float hdrGain = mix(1.0, 1.40 + uEmissiveBoost * 0.78, emissiveFactor);
+    vec3 emissiveLinear = hdrDir * clamp(peakChannel, 0.95, 2.35) * hdrGain * 0.62;
+    if (uColorMode == 2) {
+      emissiveLinear = srgbToLinear(uMonoTint) * clamp(peakChannel, 0.95, 2.35) * hdrGain * 0.62;
+    } else if (uColorMode == 3) {
+      emissiveLinear = vec3(clamp(peakChannel, 0.95, 2.35) * hdrGain * 0.55);
+    }
+    inkLinear = mix(inkLinear, emissiveLinear, emissiveFactor);
   }
 
-  vec3 finalLinear = mix(uBackgroundColor, glyphLinear, glyphMask);
+  vec3 bgCol = uBackgroundColor + inkLinear * uBgIntensity;
+  vec3 finalLinear = mix(bgCol, inkLinear, patternAlpha);
+
+  // 9. Optional Digital Matrix Rain Veil ONLY in dark areas
+  if (uMatrixRain > 0.5) {
+    float darkMask = 1.0 - smoothstep(0.25, 0.72, lum);
+    if (darkMask > 0.01) {
+      float colSeed = hash21(vec2(cellCoord.x, 19.7));
+      float colSpeed = 4.5 + colSeed * 8.5;
+      float headY = fract(colSeed * 7.13 + uTime * colSpeed * 0.055) * 44.0;
+      float trailDist = mod(headY - cellCoord.y, 44.0);
+      float trailMask = exp(-trailDist * 0.24) * step(trailDist, 14.0) * step(0.42, colSeed);
+      if (trailMask > 0.03) {
+        float rainGlyph = floor(hash21(cellCoord + floor(uTime * 6.5)) * max(safeRamp - 1.0, 1.0)) + 1.0;
+        float rainAlpha = sampleGrainradAtlas(rainGlyph, localUv, 1.0);
+        float isHead = step(trailDist, 1.2);
+        vec3 rainGreen = mix(vec3(0.03, 0.26, 0.09), vec3(0.18, 0.96, 0.42), isHead);
+        finalLinear += rainGreen * rainAlpha * trailMask * darkMask * 0.55;
+      }
+    }
+  }
+
   gl_FragColor = vec4(max(finalLinear, vec3(0.0)), 1.0);
 }

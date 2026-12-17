@@ -15,8 +15,9 @@ import {
   computeChromaticPulseEnvelope,
   computeGlitchPulseEnvelope,
 } from './asciiMath';
+import { GrainradSettings } from './grainradPresets';
 
-export type { BloomConfig };
+export type { BloomConfig, GrainradSettings };
 export { DEFAULT_BLOOM_CONFIG };
 
 export type RenderMode =
@@ -621,6 +622,28 @@ export class Renderer {
 
   public getCalibration(): AsciiCalibrationConfig {
     return this.asciiPostProcess.getCalibration();
+  }
+
+  public getGrainradSettings(): GrainradSettings {
+    return this.asciiPostProcess.getGrainradSettings();
+  }
+
+  public updateGrainradSettings(
+    partial: Partial<GrainradSettings>,
+    autoActivateAscii = false
+  ): void {
+    this.asciiPostProcess.updateGrainradSettings(partial);
+    if (
+      autoActivateAscii &&
+      this.renderMode !== 'PURE_ASCII' &&
+      this.renderMode !== 'MATRIX'
+    ) {
+      this.setRenderMode('PURE_ASCII');
+    }
+  }
+
+  public resetTemporalHistory(): void {
+    this.asciiPostProcess.resetTemporalHistory();
   }
 
   public setZoomCellScale(scale: number): void {

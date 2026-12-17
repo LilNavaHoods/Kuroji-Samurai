@@ -4,31 +4,51 @@ import {
   ASCII_CHARSETS,
   DEFAULT_ASCII_CALIBRATION,
   DEFAULT_ASCII_RAMP,
+  DEFAULT_BLOOM_CONFIG,
   FOLIAGE_GLYPH_CHARS,
+  PRECISION_ATLAS_COLS,
   SEMANTIC_ASCII_ROWS,
   SEMANTIC_ATLAS_COLS,
   SEMANTIC_ATLAS_ROWS,
+  SPELL_DEFINITIONS,
+  SURFACE_BARK_RAMP,
+  SURFACE_CRIMSON_RAMP,
   SURFACE_DASH_RAMP,
   SURFACE_FLAME_RAMP,
+  SURFACE_FOOTPRINT_RAMP,
+  SURFACE_GOLD_RAMP,
   SURFACE_HERO_RAMP,
+  SURFACE_INDIGO_RAMP,
+  SURFACE_SPELL_RAMP,
   SURFACE_STONE_RAMP,
   SURFACE_WATER_RAMP,
   WaterRippleSlot,
   applyHighlightSoftKnee,
   calibrateLuminance,
+  classifyArmorZoneFromRgb,
   classifyEdgeDirectionIndex,
   computeAimYawFromPoints,
   computeAsciiGridDimensions,
+  computeBrazierFlicker,
+  computeChromaticPulseEnvelope,
+  computeClampedSpellTarget,
   computeGlitchPulseEnvelope,
   computeLuminance,
+  computeNormalizedGlbScale,
   computePointLightAttenuation,
+  computeSpellZoomMultiplier,
+  createInitialSpellCooldowns,
   evaluateWaterRippleAmplitude,
   getCharsetSemanticRows,
+  mapClipNameToStateKey,
   mapLuminanceToChar,
   mapLuminanceToGlyphBand,
   mapLuminanceToGlyphIndex,
   pushWaterRipple,
+  stepSpellCooldowns,
+  triggerSpellCooldown,
   worldToChunkCoords,
+  wrapToroidalCoord,
 } from './asciiMath';
 
 test('computeLuminance uses Rec.709 weights and clamps negatives', () => {
@@ -193,4 +213,27 @@ test('pushWaterRipple wraps ring indices and evaluateWaterRippleAmplitude tracks
   assert.ok(atCrest > 0.5, `expected strong crest amplitude, got ${atCrest}`);
   assert.ok(farAway < 0.05, `expected near-zero far amplitude, got ${farAway}`);
   assert.equal(expired, 0);
+});
+
+test('all legacy asciiMath exports remain intact alongside Grainrad integration', () => {
+  assert.equal(PRECISION_ATLAS_COLS, 32);
+  assert.equal(SURFACE_BARK_RAMP[0], ' ');
+  assert.equal(SURFACE_CRIMSON_RAMP[0], ' ');
+  assert.equal(SURFACE_INDIGO_RAMP[0], ' ');
+  assert.equal(SURFACE_GOLD_RAMP[0], ' ');
+  assert.equal(SURFACE_FOOTPRINT_RAMP[0], ' ');
+  assert.equal(SURFACE_SPELL_RAMP[0], ' ');
+  assert.ok(DEFAULT_BLOOM_CONFIG.threshold > 0);
+  assert.equal(typeof wrapToroidalCoord(10, 0, 8), 'number');
+  assert.equal(classifyArmorZoneFromRgb(0.85, 0.12, 0.12), 'crimson');
+  assert.ok(computeNormalizedGlbScale(2.0, 1.85) > 0);
+  assert.equal(mapClipNameToStateKey('Run_Forward'), 'run');
+  assert.ok('flameCurtain' in SPELL_DEFINITIONS);
+  const cd = createInitialSpellCooldowns();
+  assert.equal(triggerSpellCooldown(cd, 'flameCurtain'), true);
+  assert.equal(typeof stepSpellCooldowns(cd, 0.1), 'boolean');
+  assert.ok(computeClampedSpellTarget(0, 0, 10, 0, 5, 0).x <= 5);
+  assert.ok(computeChromaticPulseEnvelope(0.05, 0.28) > 0);
+  assert.ok(computeBrazierFlicker(1.2, 0.5) > 0);
+  assert.ok(computeSpellZoomMultiplier(12, 16) > 0);
 });

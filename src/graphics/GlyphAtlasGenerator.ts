@@ -18,8 +18,22 @@ import {
   SURFACE_WATER_RAMP,
   getCharsetSemanticRows,
 } from './asciiMath';
+import {
+  GRAINRAD_CHARACTER_SETS,
+  GrainradCharsetId,
+  GlyphDensityEntry,
+  sortGlyphsByDensity,
+} from './grainradPresets';
 
 export const RICH_SURFACE_ASCII_RAMP = ' .,:;-~=+*<>rcso0aex#%&@';
+
+export interface GrainradStripAtlasResult {
+  texture: THREE.CanvasTexture;
+  rampCount: number;
+  totalGlyphs: number;
+  orderedChars: string;
+  dispose: () => void;
+}
 
 export interface SurfaceAtlasBundle {
   heroAtlas: GlyphAtlasGenerator;
@@ -249,6 +263,137 @@ export class GlyphAtlasGenerator {
       0.20,
       true
     );
+  }
+
+  /**
+   * Builds a Grainrad-calibrated horizontal strip atlas (`32×44` px per glyph) sorted by real
+   * measured canvas ink coverage density, followed by the 4 directional edge glyphs `['-', '|', '/', '\\']`.
+   */
+  public static createGrainradStripAtlas(
+    charsetId: GrainradCharsetId
+  ): GrainradStripAtlasResult {
+    const GLYPH_W = 32;
+    const GLYPH_H = 44;
+    const FONT_SPEC =
+      '700 30px "JetBrains Mono", ui-monospace, SFMono-Regular, Menlo, Consolas, monospace';
+    const DIRECTIONAL_EDGE_GLYPHS: readonly string[] = ['-', '|', '/', '\\'];
+
+    const charsetDef =
+      GRAINRAD_CHARACTER_SETS[charsetId] ?? GRAINRAD_CHARACTER_SETS.grainrad;
+
+    // Deduplicate characters from the selected charset and guarantee leading space (' ')
+    const seen = new Set<string>([' ']);
+    const uniqueRampChars: string[] = [' '];
+    for (const ch of Array.from(charsetDef.chars)) {
+      if (!seen.has(ch)) {
+        seen.add(ch);
+        uniqueRampChars.push(ch);
+      }
+    }
+
+    const rampCount = uniqueRampChars.length;
+    const totalGlyphs = rampCount + DIRECTIONAL_EDGE_GLYPHS.length;
+
+    const stripCanvas = document.createElement('canvas');
+    stripCanvas.width = GLYPH_W * totalGlyphs;
+    stripCanvas.height = GLYPH_H;
+    const stripCtx = stripCanvas.getContext('2d');
+    if (!stripCtx) {
+      throw new Error(
+        'GlyphAtlasGenerator.createGrainradStripAtlas: unable to acquire 2D canvas context.'
+      );
+    }
+
+    const scratchCanvas = document.createElement('canvas');
+    scratchCanvas.width = GLYPH_W;
+    scratchCanvas.height = GLYPH_H;
+    const scratchCtx = scratchCanvas.getContext('2d', { willReadFrequently: true });
+
+    const measureAndRasterize = (): string => {
+      const measuredEntries: GlyphDensityEntry[] = uniqueRampChars.map((ch, idx) => {
+        if (ch === ' ' || !scratchCtx) {
+          return { char: ch, density: ch === ' ' ? 0 : idx / Math.max(1, rampCount), originalIndex: idx };
+        }
+        scratchCtx.clearRect(0, 0, GLYPH_W, GLYPH_H);
+        scratchCtx.font = FONT_SPEC;
+        scratchCtx.textAlign = 'center';
+        scratchCtx.textBaseline = 'middle';
+        scratchCtx.fillStyle = '#ffffff';
+        scratchCtx.fillText(ch, GLYPH_W * 0.5, GLYPH_H * 0.5);
+
+        const imgData = scratchCtx.getImageData(0, 0, GLYPH_W, GLYPH_H).data;
+        let inkSum = 0;
+        for (let i = 0; i < imgData.length; i += 4) {
+          // Sum red & alpha channels on cleared scratch canvas to measure actual ink coverage
+          inkSum += imgData[i] + imgData[i + 3];
+        }
+        return {
+          char: ch,
+          density: inkSum / (GLYPH_W * GLYPH_H * 510),
+          originalIndex: idx,
+        };
+      });
+
+      const sortedEntries = sortGlyphsByDensity(measuredEntries);
+      const stripChars: string[] = [
+        ...sortedEntries.map((entry) => entry.char),
+        ...DIRECTIONAL_EDGE_GLYPHS,
+      ];
+
+      stripCtx.clearRect(0, 0, stripCanvas.width, stripCanvas.height);
+      stripCtx.fillStyle = '#000000';
+      stripCtx.fillRect(0, 0, stripCanvas.width, stripCanvas.height);
+
+      stripCtx.font = FONT_SPEC;
+      stripCtx.textAlign = 'center';
+      stripCtx.textBaseline = 'middle';
+      stripCtx.fillStyle = '#ffffff';
+      stripCtx.imageSmoothingEnabled = true;
+
+      for (let i = 0; i < stripChars.length; i++) {
+        const ch = stripChars[i];
+        if (ch === ' ') continue;
+        stripCtx.fillText(ch, i * GLYPH_W + GLYPH_W * 0.5, GLYPH_H * 0.5);
+      }
+
+      return stripChars.join('');
+    };
+
+    const initialOrderedChars = measureAndRasterize();
+
+    const texture = new THREE.CanvasTexture(stripCanvas);
+    texture.flipY = true;
+    texture.generateMipmaps = true;
+    texture.minFilter = THREE.LinearMipmapLinearFilter;
+    texture.magFilter = THREE.LinearFilter;
+    texture.wrapS = THREE.ClampToEdgeWrapping;
+    texture.wrapT = THREE.ClampToEdgeWrapping;
+    texture.colorSpace = THREE.NoColorSpace;
+    texture.needsUpdate = true;
+
+    let disposed = false;
+
+    const result: GrainradStripAtlasResult = {
+      texture,
+      rampCount,
+      totalGlyphs,
+      orderedChars: initialOrderedChars,
+      dispose: () => {
+        if (disposed) return;
+        disposed = true;
+        texture.dispose();
+      },
+    };
+
+    if (typeof document !== 'undefined' && 'fonts' in document && document.fonts?.ready) {
+      void document.fonts.ready.then(() => {
+        if (disposed) return;
+        result.orderedChars = measureAndRasterize();
+        texture.needsUpdate = true;
+      });
+    }
+
+    return result;
   }
 
   public static createSurfaceAtlasBundle(maxAnisotropy = 16): SurfaceAtlasBundle {

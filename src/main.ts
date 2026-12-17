@@ -18,6 +18,7 @@ import {
   Renderer,
   RenderMode,
 } from './graphics/Renderer';
+import { GrainradSettings } from './graphics/grainradPresets';
 import { CHUNK_SIZE } from './graphics/TestSceneBuilder';
 import { OpenWorldScene } from './scenes/OpenWorldScene';
 import { SurvivalForestScene } from './scenes/SurvivalForestScene';
@@ -37,6 +38,13 @@ export interface AsciiEngineHandle {
   loadScene: (sceneId: SceneId) => void;
   getActiveSceneId: () => SceneId | null;
   setRenderMode: (mode: RenderMode) => void;
+  getRenderMode: () => RenderMode;
+  getGrainradSettings: () => GrainradSettings;
+  updateGrainradSettings: (
+    next: Partial<GrainradSettings>,
+    activateAsciiMode?: boolean
+  ) => void;
+  onRenderModeChange: (listener: (mode: RenderMode) => void) => () => void;
   toggleMatrixMode: () => void;
   triggerAbility: () => void;
   toggleDebugMode: () => void;
@@ -109,8 +117,27 @@ export function mountAsciiEngine(container: HTMLElement): AsciiEngineHandle {
   let hybridState: HybridCalibrationState = { ...DEFAULT_HYBRID_CALIBRATION };
   let survivalHud: SurvivalHUD | null = null;
   const combatOverlay = new CombatNumbersOverlay(container, eventBus);
+  const renderModeListeners = new Set<(mode: RenderMode) => void>();
+  let lastNotifiedRenderMode: RenderMode = renderer.getRenderMode();
+
+  const notifyRenderModeIfChanged = (): void => {
+    const current = renderer.getRenderMode();
+    if (current === lastNotifiedRenderMode) return;
+    lastNotifiedRenderMode = current;
+    renderModeListeners.forEach((listener) => {
+      listener(current);
+    });
+  };
+
+  const onRenderModeChange = (listener: (mode: RenderMode) => void): (() => void) => {
+    renderModeListeners.add(listener);
+    return () => {
+      renderModeListeners.delete(listener);
+    };
+  };
 
   const syncDebugState = (): void => {
+    notifyRenderModeIfChanged();
     const active = sceneManager.getActiveScene();
     if (!active) return;
 
@@ -160,6 +187,22 @@ export function mountAsciiEngine(container: HTMLElement): AsciiEngineHandle {
       hybridState = { ...hybridState, colorMode: 'true-color' };
       renderer.updateCalibration({ colorMode: 'true-color' });
       workbench.setState(hybridState, null);
+    }
+    syncDebugState();
+  };
+
+  const getRenderMode = (): RenderMode => renderer.getRenderMode();
+
+  const getGrainradSettings = (): GrainradSettings => renderer.getGrainradSettings();
+
+  const updateGrainradSettings = (
+    next: Partial<GrainradSettings>,
+    activateAsciiMode = false
+  ): void => {
+    renderer.updateGrainradSettings(next);
+    if (activateAsciiMode && renderer.getRenderMode() !== 'PURE_ASCII') {
+      setRenderMode('PURE_ASCII');
+      return;
     }
     syncDebugState();
   };
@@ -452,6 +495,7 @@ export function mountAsciiEngine(container: HTMLElement): AsciiEngineHandle {
     }
 
     const active = sceneManager.load(sceneId);
+    renderer.resetTemporalHistory();
     if (!renderer.isSoftwareGl) {
       renderer.webgl.compile(active.scene, active.camera);
     }
@@ -630,6 +674,7 @@ export function mountAsciiEngine(container: HTMLElement): AsciiEngineHandle {
       reticleEl.parentElement.removeChild(reticleEl);
     }
     workbench.dispose();
+    renderModeListeners.clear();
     sceneManager.dispose();
     eventBus.clear();
     renderer.dispose();
@@ -639,6 +684,10 @@ export function mountAsciiEngine(container: HTMLElement): AsciiEngineHandle {
     loadScene,
     getActiveSceneId: () => sceneManager.getActiveSceneId(),
     setRenderMode,
+    getRenderMode,
+    getGrainradSettings,
+    updateGrainradSettings,
+    onRenderModeChange,
     toggleMatrixMode,
     triggerAbility,
     toggleDebugMode,

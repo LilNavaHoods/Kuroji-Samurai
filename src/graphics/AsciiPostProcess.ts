@@ -1,7 +1,7 @@
 import * as THREE from 'three';
 import asciiVertShader from './shaders/ascii.vert.glsl';
 import asciiFragShader from './shaders/ascii.frag.glsl';
-import { GlyphAtlasGenerator } from './GlyphAtlasGenerator';
+import { GlyphAtlasGenerator, GrainradStripAtlasResult } from './GlyphAtlasGenerator';
 import {
   AsciiCalibrationConfig,
   AsciiCharsetId,
@@ -9,6 +9,17 @@ import {
   DEFAULT_ASCII_CALIBRATION,
   SEMANTIC_ATLAS_ROWS,
 } from './asciiMath';
+import {
+  GRAINRAD_COLOR_MODE_INDEX,
+  GRAINRAD_DITHER_ALGO_INDEX,
+  GRAINRAD_MONO_TINT_RGB,
+  GRAINRAD_RENDER_MODE_INDEX,
+  GrainradCharsetId,
+  GrainradSettings,
+  computeGrainradCellSize,
+  getGrainradPresetSettings,
+  sanitizeGrainradSettings,
+} from './grainradPresets';
 
 export interface AsciiPostProcessOptions {
   width: number;
@@ -39,6 +50,89 @@ function colorModeToInt(mode: AsciiColorMode): number {
       return 0;
   }
 }
+
+const STABILIZE_GRADE_FRAG = /* glsl */ `
+precision highp float;
+
+uniform sampler2D uSceneTexture;
+uniform sampler2D uPrevTexture;
+uniform vec2 uSceneResolution;
+uniform float uBrightness;
+uniform float uContrast;
+uniform float uSaturation;
+uniform float uHue;
+uniform float uSharpness;
+uniform float uGamma;
+uniform float uBloom;
+uniform float uTemporalStability;
+uniform float uHasHistory;
+
+varying vec2 vUv;
+
+vec3 rotateHue(vec3 col, float angleRad) {
+  const vec3 k = vec3(0.57735);
+  float cosAngle = cos(angleRad);
+  return col * cosAngle + cross(k, col) * sin(angleRad) + k * dot(k, col) * (1.0 - cosAngle);
+}
+
+void main() {
+  vec2 px = 1.0 / max(uSceneResolution, vec2(1.0));
+  vec2 uvMin = vec2(0.001);
+  vec2 uvMax = vec2(0.999);
+
+  // 1. 4-Tap Unsharp Mask (preserves crisp edges prior to ASCII grid quantization)
+  vec3 center = texture2D(uSceneTexture, vUv).rgb;
+  vec3 n = texture2D(uSceneTexture, clamp(vUv + vec2(0.0, px.y), uvMin, uvMax)).rgb;
+  vec3 s = texture2D(uSceneTexture, clamp(vUv - vec2(0.0, px.y), uvMin, uvMax)).rgb;
+  vec3 w = texture2D(uSceneTexture, clamp(vUv - vec2(px.x, 0.0), uvMin, uvMax)).rgb;
+  vec3 e = texture2D(uSceneTexture, clamp(vUv + vec2(px.x, 0.0), uvMin, uvMax)).rgb;
+  vec3 blur4 = (n + s + w + e) * 0.25;
+  vec3 c = max(center + (center - blur4) * (uSharpness * 0.75), vec3(0.0));
+
+  // 2. Wide Pre-Grid Intermediate Bloom (4 diagonals + blur4) for luminous halos before ASCII cells
+  vec2 bpx = px * 2.5;
+  vec3 ne = texture2D(uSceneTexture, clamp(vUv + vec2(bpx.x, bpx.y), uvMin, uvMax)).rgb;
+  vec3 nw = texture2D(uSceneTexture, clamp(vUv + vec2(-bpx.x, bpx.y), uvMin, uvMax)).rgb;
+  vec3 se = texture2D(uSceneTexture, clamp(vUv + vec2(bpx.x, -bpx.y), uvMin, uvMax)).rgb;
+  vec3 sw = texture2D(uSceneTexture, clamp(vUv + vec2(-bpx.x, -bpx.y), uvMin, uvMax)).rgb;
+  vec3 glow = (blur4 + (ne + nw + se + sw) * 0.25) * 0.5;
+  c += max(glow - vec3(0.36), vec3(0.0)) * (uBloom * 1.15);
+
+  // 3. Separate HDR emissive headroom (> 1.0) so selective UnrealBloomPass keeps reacting to lanterns/spells
+  vec3 hdrEnergy = max(c - vec3(1.0), vec3(0.0));
+  vec3 ldrLinear = clamp(c, 0.0, 1.0);
+
+  // 4. Tonality Curve in perceptual sRGB space: Gamma -> Contrast/Brightness -> Saturation -> Hue Rotation
+  vec3 srgb = pow(max(ldrLinear, vec3(1e-5)), vec3(1.0 / 2.2));
+  srgb = pow(max(srgb, vec3(1e-5)), vec3(max(0.35, uGamma)));
+  srgb = (srgb - 0.5) * uContrast + 0.5 + uBrightness;
+  srgb = clamp(srgb, 0.0, 1.0);
+  float luma = dot(srgb, vec3(0.2126, 0.7152, 0.0722));
+  srgb = mix(vec3(luma), srgb, uSaturation);
+  if (abs(uHue) > 0.001) {
+    srgb = rotateHue(srgb, radians(uHue));
+  }
+  vec3 gradedSrgb = clamp(srgb, 0.0, 1.0);
+  vec3 gradedLinear = pow(max(gradedSrgb, vec3(1e-5)), vec3(2.2)) * step(vec3(0.0005), gradedSrgb);
+  vec3 gradedHdrEnergy = abs(uHue) > 0.001
+    ? max(rotateHue(hdrEnergy, radians(uHue)), vec3(0.0))
+    : hdrEnergy;
+  vec3 graded = gradedLinear + gradedHdrEnergy * 0.85;
+
+  // 5. Motion-Aware Temporal Stabilization (guarded by uHasHistory so frame 1 after boot/resize is always clean)
+  vec3 stabilized = graded;
+  if (uHasHistory > 0.5) {
+    vec3 prev = texture2D(uPrevTexture, vUv).rgb;
+    vec3 currSrgb = pow(max(clamp(graded, 0.0, 1.0), vec3(1e-5)), vec3(1.0 / 2.2));
+    vec3 prevSrgb = pow(max(clamp(prev, 0.0, 1.0), vec3(1e-5)), vec3(1.0 / 2.2));
+    float diff = length(currSrgb - prevSrgb);
+    float persist = uTemporalStability * uHasHistory * (1.0 - smoothstep(0.06, 0.34, diff));
+    stabilized = mix(graded, prev, clamp(persist * 0.78, 0.0, 0.85));
+  }
+
+  gl_FragColor = vec4(max(stabilized, vec3(0.0)), 1.0);
+}
+`;
 
 const COMPOSITE_GRADE_FRAG = /* glsl */ `
 precision highp float;
@@ -218,14 +312,25 @@ export class AsciiPostProcess {
   public atlas: GlyphAtlasGenerator;
 
   private readonly atlasCache = new Map<AsciiCharsetId, GlyphAtlasGenerator>();
+  private readonly grainradAtlasCache = new Map<GrainradCharsetId, GrainradStripAtlasResult>();
+  private grainradSettings: GrainradSettings = getGrainradPresetSettings('dark_fantasy');
+  private grainradAtlas: GrainradStripAtlasResult;
   private readonly normalOverrideMaterial: THREE.MeshNormalMaterial;
 
+  private stabilizePingTarget: THREE.WebGLRenderTarget;
+  private stabilizePongTarget: THREE.WebGLRenderTarget;
+  private stabilizeToggle = 0;
+  private hasStabilizeHistory = false;
+
+  private readonly stabilizeScene: THREE.Scene;
   private readonly asciiScene: THREE.Scene;
   private readonly gradeScene: THREE.Scene;
   private readonly postCamera: THREE.OrthographicCamera;
   private readonly quadGeometry: THREE.PlaneGeometry;
+  private readonly stabilizeGradeMaterial: THREE.ShaderMaterial;
   private readonly material: THREE.ShaderMaterial;
   private readonly compositeGradeMaterial: THREE.ShaderMaterial;
+  private readonly stabilizeQuadMesh: THREE.Mesh;
   private readonly asciiQuadMesh: THREE.Mesh;
   private readonly gradeQuadMesh: THREE.Mesh;
 
@@ -304,6 +409,21 @@ export class AsciiPostProcess {
       side: THREE.DoubleSide,
     });
 
+    // Pass 2.5: Grainrad Temporal Stabilization & Pre-Grading Ping-Pong Targets (same size as sceneColorTarget)
+    const stabilizeRtOptions: THREE.RenderTargetOptions = {
+      minFilter: THREE.LinearFilter,
+      magFilter: THREE.LinearFilter,
+      format: THREE.RGBAFormat,
+      type: rtType,
+      depthBuffer: false,
+      stencilBuffer: false,
+      generateMipmaps: false,
+    };
+    this.stabilizePingTarget = new THREE.WebGLRenderTarget(sceneW, sceneH, stabilizeRtOptions);
+    this.stabilizePingTarget.texture.generateMipmaps = false;
+    this.stabilizePongTarget = new THREE.WebGLRenderTarget(sceneW, sceneH, stabilizeRtOptions);
+    this.stabilizePongTarget.texture.generateMipmaps = false;
+
     // Pass 3 & 4: Full-Resolution HDR Composite Target (Layer-1 Micro-ASCII + Layer-2 3D Characters)
     this.compositeTarget = new THREE.WebGLRenderTarget(targetW, targetH, {
       minFilter: THREE.LinearFilter,
@@ -315,12 +435,42 @@ export class AsciiPostProcess {
     });
     this.compositeTarget.texture.generateMipmaps = false;
 
-    // Active Multi-Semantic High-Res Glyph Atlas
+    // Active Multi-Semantic High-Res Glyph Atlas & Calibrated Grainrad Strip Atlas
     this.atlas = this.getOrCreateAtlas(this.calibration.charset);
+    this.grainradAtlas = this.getOrCreateGrainradAtlas(this.grainradSettings.characterSetId);
 
     const bgColor = new THREE.Color(options.backgroundHex ?? 0x030508);
+    const initialGrainradCell = computeGrainradCellSize(
+      targetW,
+      this.logicalWidth,
+      this.grainradSettings
+    );
+    const initialMonoTint = GRAINRAD_MONO_TINT_RGB[this.grainradSettings.monochromeTint];
 
-    // Pass 3 Material: Layer-1 Micro-ASCII Rasterizer
+    // Pass 2.5 Material: Grainrad Motion-Aware Temporal Stabilization + Pre-Grading
+    this.stabilizeGradeMaterial = new THREE.ShaderMaterial({
+      vertexShader: asciiVertShader,
+      fragmentShader: STABILIZE_GRADE_FRAG,
+      depthTest: false,
+      depthWrite: false,
+      toneMapped: false,
+      uniforms: {
+        uSceneTexture: { value: this.sceneColorTarget.texture },
+        uPrevTexture: { value: this.stabilizePingTarget.texture },
+        uSceneResolution: { value: new THREE.Vector2(sceneW, sceneH) },
+        uBrightness: { value: this.grainradSettings.brightness },
+        uContrast: { value: this.grainradSettings.contrast },
+        uSaturation: { value: this.grainradSettings.saturation },
+        uHue: { value: this.grainradSettings.hue },
+        uSharpness: { value: this.grainradSettings.sharpness },
+        uGamma: { value: this.grainradSettings.gamma },
+        uBloom: { value: this.grainradSettings.bloomIntensity },
+        uTemporalStability: { value: this.grainradSettings.temporalStability },
+        uHasHistory: { value: 0.0 },
+      },
+    });
+
+    // Pass 3 Material: Layer-1 Modular Grainrad + Hybrid 3D ASCII Rasterizer
     this.material = new THREE.ShaderMaterial({
       vertexShader: asciiVertShader,
       fragmentShader: asciiFragShader,
@@ -328,20 +478,38 @@ export class AsciiPostProcess {
       depthWrite: false,
       toneMapped: false,
       uniforms: {
-        uSceneTexture: { value: this.sceneColorTarget.texture },
+        uSceneTexture: { value: this.stabilizePongTarget.texture },
         uDepthTexture: { value: this.depthTexture },
         uNormalTexture: { value: this.normalTarget.texture },
         uGlyphAtlas: { value: this.atlas.screenTexture },
+        uGrainradAtlas: { value: this.grainradAtlas.texture },
         uResolution: { value: new THREE.Vector2(targetW, targetH) },
         uCellSize: {
-          value: new THREE.Vector2(
-            this.calibration.cellWidth * this.pixelRatio,
-            this.calibration.cellHeight * this.pixelRatio
-          ),
+          value: new THREE.Vector2(initialGrainradCell.cellW, initialGrainradCell.cellH),
         },
         uGlyphCols: { value: this.atlas.glyphCount },
         uGlyphRows: { value: SEMANTIC_ATLAS_ROWS },
         uGlyphSharpness: { value: this.calibration.glyphSharpness },
+        uRampCount: { value: this.grainradAtlas.rampCount },
+        uTotalGlyphs: { value: this.grainradAtlas.totalGlyphs },
+        uDitherIntensity: { value: this.grainradSettings.ditheringIntensity },
+        uEdgeIntensity: { value: this.grainradSettings.edgeDetectionIntensity },
+        uBgIntensity: { value: this.grainradSettings.backgroundIntensity },
+        uColorMode: {
+          value: GRAINRAD_COLOR_MODE_INDEX[this.grainradSettings.colorMode],
+        },
+        uRenderMode: {
+          value: GRAINRAD_RENDER_MODE_INDEX[this.grainradSettings.renderMode],
+        },
+        uDitherAlgo: {
+          value: GRAINRAD_DITHER_ALGO_INDEX[this.grainradSettings.ditherAlgorithm],
+        },
+        uMonoTint: {
+          value: new THREE.Vector3(initialMonoTint[0], initialMonoTint[1], initialMonoTint[2]),
+        },
+        uPixelSorting: { value: this.grainradSettings.pixelSorting ? 1.0 : 0.0 },
+        uMatrixRain: { value: this.grainradSettings.matrixRain ? 1.0 : 0.0 },
+        uTime: { value: 0.0 },
         uCameraNear: { value: 0.5 },
         uCameraFar: { value: 140.0 },
         uViewUpNormal: { value: new THREE.Vector3(0, 1, 0) },
@@ -369,8 +537,8 @@ export class AsciiPostProcess {
         uResolution: { value: new THREE.Vector2(targetW, targetH) },
         uCellSize: {
           value: new THREE.Vector2(
-            this.calibration.cellWidth * this.pixelRatio,
-            this.calibration.cellHeight * this.pixelRatio
+            Math.max(2.0, initialGrainradCell.cellW),
+            Math.max(3.0, initialGrainradCell.cellH)
           ),
         },
         uGlyphCols: { value: this.atlas.glyphCount },
@@ -388,6 +556,11 @@ export class AsciiPostProcess {
 
     this.postCamera = new THREE.OrthographicCamera(-1, 1, 1, -1, 0, 1);
     this.quadGeometry = new THREE.PlaneGeometry(2, 2);
+
+    this.stabilizeScene = new THREE.Scene();
+    this.stabilizeQuadMesh = new THREE.Mesh(this.quadGeometry, this.stabilizeGradeMaterial);
+    this.stabilizeQuadMesh.frustumCulled = false;
+    this.stabilizeScene.add(this.stabilizeQuadMesh);
 
     this.asciiScene = new THREE.Scene();
     this.asciiQuadMesh = new THREE.Mesh(this.quadGeometry, this.material);
@@ -407,6 +580,74 @@ export class AsciiPostProcess {
       this.atlasCache.set(charset, cached);
     }
     return cached;
+  }
+
+  private getOrCreateGrainradAtlas(charsetId: GrainradCharsetId): GrainradStripAtlasResult {
+    let cached = this.grainradAtlasCache.get(charsetId);
+    if (!cached) {
+      cached = GlyphAtlasGenerator.createGrainradStripAtlas(charsetId);
+      this.grainradAtlasCache.set(charsetId, cached);
+    }
+    return cached;
+  }
+
+  public getGrainradSettings(): GrainradSettings {
+    return { ...this.grainradSettings };
+  }
+
+  public updateGrainradSettings(partial: Partial<GrainradSettings>): void {
+    const prevCharset = this.grainradSettings.characterSetId;
+    const switchingPreset =
+      partial.presetId !== undefined && partial.presetId !== this.grainradSettings.presetId;
+
+    this.grainradSettings = switchingPreset
+      ? sanitizeGrainradSettings(partial)
+      : sanitizeGrainradSettings({
+          ...this.grainradSettings,
+          ...partial,
+        });
+
+    if (this.grainradSettings.characterSetId !== prevCharset) {
+      this.grainradAtlas = this.getOrCreateGrainradAtlas(this.grainradSettings.characterSetId);
+    }
+
+    this.syncGrainradUniforms();
+  }
+
+  public resetTemporalHistory(): void {
+    this.hasStabilizeHistory = false;
+    this.stabilizeToggle = 0;
+  }
+
+  private syncGrainradUniforms(): void {
+    const gs = this.grainradSettings;
+    const su = this.stabilizeGradeMaterial.uniforms;
+    su.uBrightness.value = gs.brightness;
+    su.uContrast.value = gs.contrast;
+    su.uSaturation.value = gs.saturation;
+    su.uHue.value = gs.hue;
+    su.uSharpness.value = gs.sharpness;
+    su.uGamma.value = gs.gamma;
+    su.uBloom.value = gs.bloomIntensity;
+    su.uTemporalStability.value = gs.temporalStability;
+
+    const monoTint = GRAINRAD_MONO_TINT_RGB[gs.monochromeTint];
+
+    const u = this.material.uniforms;
+    u.uGrainradAtlas.value = this.grainradAtlas.texture;
+    u.uRampCount.value = this.grainradAtlas.rampCount;
+    u.uTotalGlyphs.value = this.grainradAtlas.totalGlyphs;
+    u.uDitherIntensity.value = gs.ditheringIntensity;
+    u.uDitherAlgo.value = GRAINRAD_DITHER_ALGO_INDEX[gs.ditherAlgorithm];
+    u.uEdgeIntensity.value = gs.edgeDetectionIntensity;
+    u.uColorMode.value = GRAINRAD_COLOR_MODE_INDEX[gs.colorMode];
+    u.uRenderMode.value = GRAINRAD_RENDER_MODE_INDEX[gs.renderMode];
+    u.uBgIntensity.value = gs.backgroundIntensity;
+    (u.uMonoTint.value as THREE.Vector3).set(monoTint[0], monoTint[1], monoTint[2]);
+    u.uPixelSorting.value = gs.pixelSorting ? 1.0 : 0.0;
+    u.uMatrixRain.value = gs.matrixRain ? 1.0 : 0.0;
+
+    this.syncCellUniforms();
   }
 
   public getCalibration(): AsciiCalibrationConfig {
@@ -482,8 +723,10 @@ export class AsciiPostProcess {
   }
 
   private syncCellUniforms(): void {
-    const cw = Math.max(2.0, this.calibration.cellWidth * this.zoomCellScale * this.pixelRatio);
-    const ch = Math.max(3.0, this.calibration.cellHeight * this.zoomCellScale * this.pixelRatio);
+    const targetW = Math.max(1, Math.floor(this.logicalWidth * this.pixelRatio));
+    const grainradCell = computeGrainradCellSize(targetW, this.logicalWidth, this.grainradSettings);
+    const cw = Math.max(2.0, grainradCell.cellW * this.zoomCellScale);
+    const ch = Math.max(3.0, grainradCell.cellH * this.zoomCellScale);
     (this.material.uniforms.uCellSize.value as THREE.Vector2).set(cw, ch);
     (this.compositeGradeMaterial.uniforms.uCellSize.value as THREE.Vector2).set(cw, ch);
   }
@@ -496,6 +739,14 @@ export class AsciiPostProcess {
     const sceneH = Math.max(1, Math.floor(targetH * scale));
 
     this.sceneColorTarget.setSize(sceneW, sceneH);
+    this.stabilizePingTarget.setSize(sceneW, sceneH);
+    this.stabilizePongTarget.setSize(sceneW, sceneH);
+    (this.stabilizeGradeMaterial.uniforms.uSceneResolution.value as THREE.Vector2).set(
+      sceneW,
+      sceneH
+    );
+    this.hasStabilizeHistory = false;
+    this.stabilizeToggle = 0;
 
     const normalScale = 0.5;
     this.normalTarget.setSize(
@@ -612,6 +863,27 @@ export class AsciiPostProcess {
       }
       this.mutedReflectors.length = 0;
 
+      // Pass 2.5: Grainrad Motion-Aware Temporal Stabilization & Pre-Grading (Ping-Pong)
+      const readTarget =
+        this.stabilizeToggle === 0 ? this.stabilizePingTarget : this.stabilizePongTarget;
+      const writeTarget =
+        this.stabilizeToggle === 0 ? this.stabilizePongTarget : this.stabilizePingTarget;
+
+      const stabilizeUniforms = this.stabilizeGradeMaterial.uniforms;
+      stabilizeUniforms.uSceneTexture.value = this.sceneColorTarget.texture;
+      stabilizeUniforms.uPrevTexture.value = readTarget.texture;
+      stabilizeUniforms.uHasHistory.value = this.hasStabilizeHistory ? 1.0 : 0.0;
+
+      renderer.setRenderTarget(writeTarget);
+      renderer.setClearColor(0x030508, 1);
+      renderer.clear(true, false, false);
+      renderer.render(this.stabilizeScene, this.postCamera);
+
+      this.material.uniforms.uSceneTexture.value = writeTarget.texture;
+      this.material.uniforms.uTime.value = elapsedTime;
+      this.stabilizeToggle = 1 - this.stabilizeToggle;
+      this.hasStabilizeHistory = true;
+
       // Sync camera near/far and view-space up vector for Pass 3
       if (camera instanceof THREE.PerspectiveCamera || camera instanceof THREE.OrthographicCamera) {
         this.material.uniforms.uCameraNear.value = camera.near;
@@ -720,14 +992,21 @@ export class AsciiPostProcess {
     this.depthTexture.dispose();
     this.sceneColorTarget.dispose();
     this.normalTarget.dispose();
+    this.stabilizePingTarget.dispose();
+    this.stabilizePongTarget.dispose();
     this.compositeTarget.dispose();
     this.normalOverrideMaterial.dispose();
     this.quadGeometry.dispose();
+    this.stabilizeGradeMaterial.dispose();
     this.material.dispose();
     this.compositeGradeMaterial.dispose();
     for (const cachedAtlas of this.atlasCache.values()) {
       cachedAtlas.dispose();
     }
     this.atlasCache.clear();
+    for (const cachedGrainradAtlas of this.grainradAtlasCache.values()) {
+      cachedGrainradAtlas.dispose();
+    }
+    this.grainradAtlasCache.clear();
   }
 }
