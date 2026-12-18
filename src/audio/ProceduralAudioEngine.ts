@@ -16,6 +16,24 @@ export const DEFAULT_AUDIO_MIX: AudioMixState = {
 
 type AudioStateListener = (state: Readonly<AudioMixState>) => void;
 
+type AudioContextConstructorLike = new () => AudioContext;
+
+function resolveAudioContextConstructor(): AudioContextConstructorLike | null {
+  if (typeof window !== 'undefined') {
+    const win = window as unknown as {
+      AudioContext?: AudioContextConstructorLike;
+      webkitAudioContext?: AudioContextConstructorLike;
+    };
+    if (win.AudioContext) return win.AudioContext;
+    if (win.webkitAudioContext) return win.webkitAudioContext;
+  }
+  const g = globalThis as unknown as {
+    AudioContext?: AudioContextConstructorLike;
+    webkitAudioContext?: AudioContextConstructorLike;
+  };
+  return g.AudioContext ?? g.webkitAudioContext ?? null;
+}
+
 /**
  * 100% Procedural Web Audio API Engine (Zero external audio files):
  * - Lazily creates & unlocks `AudioContext` strictly on the first user gesture
@@ -40,6 +58,8 @@ export class ProceduralAudioEngine {
   private readonly listeners = new Set<AudioStateListener>();
   private readonly unlockCallbacks = new Set<() => void>();
   private gestureBound = false;
+  private gestureTarget: EventTarget | null = null;
+  private gestureHandler: (() => void) | null = null;
   private disposed = false;
 
   public getState(): Readonly<AudioMixState> {
@@ -48,6 +68,14 @@ export class ProceduralAudioEngine {
 
   public isReady(): boolean {
     return Boolean(this.ctx && this.ctx.state === 'running' && !this.disposed);
+  }
+
+  /**
+   * Returns true once unlocked and the context is open (including while an async `resume()`
+   * triggered inside a user gesture is settling so first-click UI sounds are never dropped).
+   */
+  public canPlaySfx(): boolean {
+    return Boolean(this.ctx && this.ctx.state !== 'closed' && this.state.unlocked && !this.disposed);
   }
 
   public getContext(): AudioContext | null {
@@ -89,34 +117,42 @@ export class ProceduralAudioEngine {
   }
 
   /**
-   * Attaches lightweight one-shot gesture listeners so audio wakes cleanly on the
+   * Attaches lightweight gesture listeners so audio wakes cleanly on the
    * user's first click, touch, or keypress without triggering autoplay warnings.
    */
-  public bindUserGestureUnlock(target: Window = window): void {
+  public bindUserGestureUnlock(target: EventTarget = window): void {
     if (this.gestureBound || this.disposed) return;
     this.gestureBound = true;
+    this.gestureTarget = target;
 
     const unlockHandler = (): void => {
       this.unlock();
-      if (this.state.unlocked) {
-        target.removeEventListener('pointerdown', unlockHandler, true);
-        target.removeEventListener('keydown', unlockHandler, true);
+      if (this.state.unlocked && this.ctx && this.ctx.state === 'running') {
+        this.unbindUserGestureUnlock();
       }
     };
+    this.gestureHandler = unlockHandler;
 
     target.addEventListener('pointerdown', unlockHandler, true);
     target.addEventListener('keydown', unlockHandler, true);
+  }
+
+  private unbindUserGestureUnlock(): void {
+    if (!this.gestureBound || !this.gestureTarget || !this.gestureHandler) return;
+    this.gestureTarget.removeEventListener('pointerdown', this.gestureHandler, true);
+    this.gestureTarget.removeEventListener('keydown', this.gestureHandler, true);
+    this.gestureBound = false;
+    this.gestureTarget = null;
+    this.gestureHandler = null;
   }
 
   /**
    * Lazily initializes and resumes the Web Audio graph inside a user gesture.
    */
   public unlock(): boolean {
-    if (this.disposed || typeof window === 'undefined') return false;
+    if (this.disposed) return false;
 
-    const AudioCtxCtor =
-      window.AudioContext ||
-      (window as unknown as { webkitAudioContext?: typeof AudioContext }).webkitAudioContext;
+    const AudioCtxCtor = resolveAudioContextConstructor();
     if (!AudioCtxCtor) return false;
 
     if (!this.ctx) {
@@ -152,10 +188,20 @@ export class ProceduralAudioEngine {
       }
     }
 
-    if (this.ctx.state === 'suspended') {
-      void this.ctx.resume().catch(() => {
-        // Ignore resume rejection if triggered outside a trusted gesture
-      });
+    if (this.ctx.state === 'suspended' && typeof this.ctx.resume === 'function') {
+      void Promise.resolve(this.ctx.resume())
+        .then(() => {
+          if (this.disposed) return;
+          if (this.ctx?.state === 'running') {
+            this.unbindUserGestureUnlock();
+            this.emitState();
+          }
+        })
+        .catch(() => {
+          // Ignore resume rejection if triggered outside a trusted gesture
+        });
+    } else if (this.ctx.state === 'running') {
+      this.unbindUserGestureUnlock();
     }
 
     if (!this.state.unlocked) {
@@ -219,6 +265,7 @@ export class ProceduralAudioEngine {
   ): void {
     if (!this.ctx || this.ctx.state !== 'running') return;
     const listener = this.ctx.listener;
+    if (!listener) return;
     const now = this.ctx.currentTime;
 
     if (listener.positionX) {
@@ -233,12 +280,14 @@ export class ProceduralAudioEngine {
       listener.upZ.setTargetAtTime(upZ, now, 0.02);
     } else if (typeof listener.setPosition === 'function') {
       listener.setPosition(posX, posY, posZ);
-      listener.setOrientation(fwdX, fwdY, fwdZ, upX, upY, upZ);
+      if (typeof listener.setOrientation === 'function') {
+        listener.setOrientation(fwdX, fwdY, fwdZ, upX, upY, upZ);
+      }
     }
   }
 
   /**
-   * Creates a 3D HRTF/equalpower PannerNode positioned in world space and routed to `sfxGain` (or `ambientGain`).
+   * Creates a 3D equalpower PannerNode positioned in world space and routed to `sfxGain` (or `ambientGain`).
    */
   public createSpatialPanner(
     x: number,
@@ -248,7 +297,7 @@ export class ProceduralAudioEngine {
     maxDistance = 42.0,
     bus: 'sfx' | 'ambient' = 'sfx'
   ): PannerNode | null {
-    if (!this.ctx) return null;
+    if (!this.ctx || typeof this.ctx.createPanner !== 'function') return null;
     const targetBus = bus === 'ambient' ? this.ambientGain : this.sfxGain;
     if (!targetBus) return null;
 
@@ -290,7 +339,7 @@ export class ProceduralAudioEngine {
   }
 
   private createPinkNoiseBuffer(ctx: AudioContext, seconds: number): AudioBuffer {
-    const length = Math.floor(ctx.sampleRate * seconds);
+    const length = Math.max(1, Math.floor(ctx.sampleRate * seconds));
     const buffer = ctx.createBuffer(1, length, ctx.sampleRate);
     const data = buffer.getChannelData(0);
     // Paul Kellet's refined pink-noise filter coefficients
@@ -316,7 +365,7 @@ export class ProceduralAudioEngine {
   }
 
   private createWhiteNoiseBuffer(ctx: AudioContext, seconds: number): AudioBuffer {
-    const length = Math.floor(ctx.sampleRate * seconds);
+    const length = Math.max(1, Math.floor(ctx.sampleRate * seconds));
     const buffer = ctx.createBuffer(1, length, ctx.sampleRate);
     const data = buffer.getChannelData(0);
     for (let i = 0; i < length; i++) {
@@ -332,10 +381,13 @@ export class ProceduralAudioEngine {
   public dispose(): void {
     if (this.disposed) return;
     this.disposed = true;
+    this.unbindUserGestureUnlock();
     this.listeners.clear();
     this.unlockCallbacks.clear();
     if (this.ctx) {
-      void this.ctx.close().catch(() => {});
+      if (typeof this.ctx.close === 'function') {
+        void Promise.resolve(this.ctx.close()).catch(() => {});
+      }
       this.ctx = null;
     }
     this.masterGain = null;

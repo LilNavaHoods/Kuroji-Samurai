@@ -14,6 +14,8 @@ const PENTATONIC_CHIME_HZ = [1046.5, 1174.66, 1318.51, 1567.98, 1760.0, 2093.0];
 
 /**
  * Dynamic Biome & Weather Procedural Soundscape (100% Web Audio API):
+ * - Ambient Background Hum: Warm nocturnal sub-harmonic drone bed (A1 55Hz + E2 82.4Hz + slow LFO)
+ *   modulated dynamically by biome, altitude, and shrine/property proximity.
  * - Wind layer: Pink noise through a bandpass filter modulated by `windSpeed` & altitude `Y`.
  * - Rain layer: High-band filtered hiss + subtle stochastic raindrop micro-clicks tracking `rainIntensity`.
  * - Biome ambience: Pulsing nocturnal crickets (forest/valley), spatial water murmur (`PannerNode`)
@@ -38,6 +40,14 @@ export class AmbientSoundscape {
   private waterPanner: PannerNode | null = null;
   private waterGain: GainNode | null = null;
 
+  // Nocturnal ambient background hum bed
+  private humOscLow: OscillatorNode | null = null;
+  private humOscFifth: OscillatorNode | null = null;
+  private humLfo: OscillatorNode | null = null;
+  private humLfoGain: GainNode | null = null;
+  private humFilter: BiquadFilterNode | null = null;
+  private humGain: GainNode | null = null;
+
   private cricketCooldown = 1.6;
   private chimeCooldown = 3.8;
   private dropletCooldown = 0.25;
@@ -48,6 +58,10 @@ export class AmbientSoundscape {
     this.unsubUnlock = this.engine.onUnlocked(() => {
       this.startBeds();
     });
+  }
+
+  public isInitialized(): boolean {
+    return this.initialized;
   }
 
   private startBeds(): void {
@@ -89,14 +103,14 @@ export class AmbientSoundscape {
     this.rainFilter.Q.value = 0.65;
 
     this.rainGain = ctx.createGain();
-    this.rainGain.gain.value = 0.08;
+    this.rainGain.gain.value = 0.06;
 
     this.rainSource.connect(this.rainFilter);
     this.rainFilter.connect(this.rainGain);
     this.rainGain.connect(ambientBus);
     this.rainSource.start();
 
-    // 3. Spatial Valley Water Murmur (Low-pass Pink Noise via 3D PannerNode)
+    // 3. Spatial Valley Water Murmur (Bandpass Pink Noise via 3D PannerNode)
     this.waterSource = ctx.createBufferSource();
     this.waterSource.buffer = pink;
     this.waterSource.loop = true;
@@ -118,10 +132,48 @@ export class AmbientSoundscape {
       this.waterGain.connect(ambientBus);
     }
     this.waterSource.start();
+
+    // 4. Nocturnal Ambient Background Hum (Warm dual-harmonic lowpass drone + slow breathing LFO)
+    this.humOscLow = ctx.createOscillator();
+    this.humOscLow.type = 'sine';
+    this.humOscLow.frequency.value = 55.0; // A1 grounded shrine resonance
+
+    this.humOscFifth = ctx.createOscillator();
+    this.humOscFifth.type = 'triangle';
+    this.humOscFifth.frequency.value = 82.41; // E2 soft fifth overtone
+
+    this.humFilter = ctx.createBiquadFilter();
+    this.humFilter.type = 'lowpass';
+    this.humFilter.frequency.value = 165;
+    this.humFilter.Q.value = 0.85;
+
+    this.humGain = ctx.createGain();
+    this.humGain.gain.value = 0.055;
+
+    this.humLfo = ctx.createOscillator();
+    this.humLfo.type = 'sine';
+    this.humLfo.frequency.value = 0.14;
+    this.humLfoGain = ctx.createGain();
+    this.humLfoGain.gain.value = 28;
+    this.humLfo.connect(this.humLfoGain);
+    this.humLfoGain.connect(this.humFilter.frequency);
+
+    this.humOscLow.connect(this.humFilter);
+    this.humOscFifth.connect(this.humFilter);
+    this.humFilter.connect(this.humGain);
+    this.humGain.connect(ambientBus);
+
+    this.humOscLow.start();
+    this.humOscFifth.start();
+    this.humLfo.start();
   }
 
   public update(dt: number, elapsedTime: number, state: AmbientSoundscapeState): void {
-    if (this.disposed || !this.initialized || !this.engine.isReady()) return;
+    if (this.disposed || !this.engine.isReady()) return;
+    if (!this.initialized) {
+      this.startBeds();
+      if (!this.initialized) return;
+    }
     const ctx = this.engine.getContext();
     if (!ctx) return;
     const now = ctx.currentTime;
@@ -134,7 +186,19 @@ export class AmbientSoundscape {
     this.windFilter?.frequency.setTargetAtTime(windFreq, now, 0.14);
     this.windGain?.gain.setTargetAtTime(windVol, now, 0.14);
 
-    // 2. Modulate Rain bed & stochastic micro-droplets by rainIntensity
+    // 2. Modulate Ambient Background Hum by biome, altitude, and sanctuary proximity
+    const humBaseGain = state.nearProperty
+      ? 0.072
+      : state.biome === 'shadow_forest'
+        ? 0.062
+        : 0.048;
+    const humBreath = 0.9 + 0.1 * Math.sin(elapsedTime * 0.31);
+    const humTargetGain = Math.max(0.028, humBaseGain * (1.0 - altBoost * 0.22) * humBreath);
+    const humTargetCutoff = state.nearProperty ? 195 : state.biome === 'shadow_forest' ? 148 : 172;
+    this.humGain?.gain.setTargetAtTime(humTargetGain, now, 0.35);
+    this.humFilter?.frequency.setTargetAtTime(humTargetCutoff, now, 0.35);
+
+    // 3. Modulate Rain bed & stochastic micro-droplets by rainIntensity
     const rainNorm = Math.max(0, Math.min(2.0, state.rainIntensity));
     this.rainGain?.gain.setTargetAtTime(rainNorm * 0.075, now, 0.12);
     if (rainNorm > 0.15) {
@@ -145,7 +209,7 @@ export class AmbientSoundscape {
       }
     }
 
-    // 3. Modulate Spatial Water Murmur near valleys/lakes
+    // 4. Modulate Spatial Water Murmur near valleys/lakes
     if (state.nearestWater && state.nearestWater.dist < 22) {
       const proximity = Math.max(0, 1 - state.nearestWater.dist / 22);
       this.waterGain?.gain.setTargetAtTime(proximity * 0.24, now, 0.2);
@@ -158,7 +222,7 @@ export class AmbientSoundscape {
       this.waterGain?.gain.setTargetAtTime(0.0, now, 0.25);
     }
 
-    // 4. Nocturnal Crickets in shadow_forest / misty_wetlands / moonlit_plains
+    // 5. Nocturnal Crickets in shadow_forest / misty_wetlands / moonlit_plains
     if (state.biome !== 'highland_cliffs') {
       this.cricketCooldown -= dt;
       if (this.cricketCooldown <= 0) {
@@ -168,7 +232,7 @@ export class AmbientSoundscape {
       }
     }
 
-    // 5. Sparse Pentatonic Wind Chimes (furin) near shrines, highland cliffs & properties
+    // 6. Sparse Pentatonic Wind Chimes (furin) near shrines, highland cliffs & properties
     if (state.nearProperty || state.biome === 'highland_cliffs') {
       this.chimeCooldown -= dt * (0.7 + state.windSpeed * 0.5);
       if (this.chimeCooldown <= 0) {
@@ -197,6 +261,10 @@ export class AmbientSoundscape {
 
     osc.connect(gain);
     gain.connect(bus);
+    osc.onended = () => {
+      osc.disconnect();
+      gain.disconnect();
+    };
     osc.start(now);
     osc.stop(now + 0.032);
   }
@@ -222,6 +290,10 @@ export class AmbientSoundscape {
 
     osc.connect(gain);
     gain.connect(bus);
+    osc.onended = () => {
+      osc.disconnect();
+      gain.disconnect();
+    };
     osc.start(now);
     osc.stop(now + 0.24);
   }
@@ -253,6 +325,13 @@ export class AmbientSoundscape {
     overtoneGain.connect(gain);
     gain.connect(bus);
 
+    osc1.onended = () => {
+      osc1.disconnect();
+      osc2.disconnect();
+      overtoneGain.disconnect();
+      gain.disconnect();
+    };
+
     osc1.start(now);
     osc2.start(now);
     osc1.stop(now + 2.2);
@@ -269,6 +348,9 @@ export class AmbientSoundscape {
       this.windSource?.stop();
       this.rainSource?.stop();
       this.waterSource?.stop();
+      this.humOscLow?.stop();
+      this.humOscFifth?.stop();
+      this.humLfo?.stop();
     } catch {
       // Ignore already-stopped source errors
     }
@@ -282,5 +364,11 @@ export class AmbientSoundscape {
     this.windGain?.disconnect();
     this.rainGain?.disconnect();
     this.waterGain?.disconnect();
+    this.humOscLow?.disconnect();
+    this.humOscFifth?.disconnect();
+    this.humLfo?.disconnect();
+    this.humLfoGain?.disconnect();
+    this.humFilter?.disconnect();
+    this.humGain?.disconnect();
   }
 }

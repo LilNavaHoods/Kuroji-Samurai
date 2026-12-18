@@ -1,5 +1,6 @@
 import * as THREE from 'three';
 import { createNoise2D } from 'simplex-noise';
+import type { InteractionSfx } from '../audio/InteractionSfx';
 import { EventBus, KurojiEventMap } from '../core/EventBus';
 import { GAME_CONFIG, SceneId } from '../core/GameConfig';
 import { InputManager } from '../engine/InputManager';
@@ -13,6 +14,7 @@ import { SurvivalManager } from '../gameplay/survival/SurvivalManager';
 import { AsciiMaterialFactory } from '../graphics/AsciiMaterialFactory';
 import { AsciiSpellVfx } from '../graphics/AsciiSpellVfx';
 import { AsciiSurfaceMaterial, SceneLightRegistry } from '../graphics/AsciiSurfaceMaterial';
+import { DustAndSparksSystem } from '../graphics/DustAndSparksSystem';
 import {
   AuraPreset,
   CrimsonAbilityHandle,
@@ -69,6 +71,7 @@ export interface SurvivalForestSceneOptions {
   isSoftwareGl: boolean;
   input: InputManager;
   eventBus: EventBus<KurojiEventMap>;
+  interactionSfx?: InteractionSfx;
 }
 
 /**
@@ -82,6 +85,7 @@ export class SurvivalForestScene implements IGameScene {
   public readonly camera: THREE.PerspectiveCamera;
   public readonly survivalManager: SurvivalManager;
 
+  private readonly interactionSfx?: InteractionSfx;
   private readonly atlas: GlyphAtlasGenerator;
   private readonly foliageAtlas: GlyphAtlasGenerator;
   private readonly spellAtlas: GlyphAtlasGenerator;
@@ -98,6 +102,7 @@ export class SurvivalForestScene implements IGameScene {
   private readonly canopyCloud: CharacterCanopyCloud;
   private readonly glyphParticles: GlyphParticleSystem;
   private readonly atmosphere: AtmosphericParticlesSystem;
+  private readonly dustAndSparks: DustAndSparksSystem;
   private readonly emissiveFx: EmissiveFxBuilder;
   private readonly crimsonAbility: CrimsonAbilityHandle;
   private readonly slashFx: SlashTrailHandle;
@@ -115,7 +120,7 @@ export class SurvivalForestScene implements IGameScene {
     phase: number;
   }> = [];
   private readonly bladePosScratch = new THREE.Vector3();
-  private readonly interactUnsub: () => void;
+  private readonly eventUnsubs: Array<() => void> = [];
 
   private auraPreset: AuraPreset = 'GOLDEN_FLAME';
   private lastActiveSpellDataset = '';
@@ -125,6 +130,7 @@ export class SurvivalForestScene implements IGameScene {
   private disposed = false;
 
   constructor(options: SurvivalForestSceneOptions) {
+    this.interactionSfx = options.interactionSfx;
     const cfg = GAME_CONFIG.forest;
     const rng = createSeededRng(cfg.seed);
     const terrainNoise = createNoise2D(createSeededRng(cfg.seed + 101));
@@ -476,9 +482,30 @@ export class SurvivalForestScene implements IGameScene {
       onNovaDetonate: () => {
         this.thirdPersonCamera.addShake(0.28, 0.36);
         options.eventBus.emit('vfx:chromaticPulse', { strength: 0.015, duration: 0.34 });
+        const p = this.playerMovement.position;
+        this.dustAndSparks.emitImpactSparks(p.x, p.y + 0.5, p.z, {
+          count: 32,
+          palette: 'violet',
+          speedMin: 5.0,
+          speedMax: 11.0,
+          upwardBias: 4.0,
+        });
       },
       onPillarImpact: () => {
         this.thirdPersonCamera.addShake(0.08, 0.11);
+        const p = this.playerMovement.position;
+        this.dustAndSparks.emitImpactSparks(
+          p.x + Math.sin(this.playerMovement.yaw) * 2.8,
+          p.y + 0.25,
+          p.z + Math.cos(this.playerMovement.yaw) * 2.8,
+          {
+            count: 14,
+            palette: 'cyan',
+            speedMin: 3.4,
+            speedMax: 7.4,
+            upwardBias: 3.4,
+          }
+        );
       },
     });
     this.scene.add(this.spellVfx.group);
@@ -582,11 +609,88 @@ export class SurvivalForestScene implements IGameScene {
       zoneResolver: resolveZoneName,
     });
 
-    this.interactUnsub = options.eventBus.on('player:interact', ({ x, z }) => {
-      if (Math.hypot(x, z) <= cfg.sanctuaryRadius + 2.5) {
-        this.survivalManager.vitals.restoreHunger(12);
-      }
-    });
+    this.eventUnsubs.push(
+      options.eventBus.on('player:interact', ({ x, z }) => {
+        if (Math.hypot(x, z) <= cfg.sanctuaryRadius + 2.5) {
+          this.survivalManager.vitals.restoreHunger(12);
+        }
+      }),
+      options.eventBus.on('player:footstep', ({ x, z, isRunning }) => {
+        const onStonePath = Math.abs(x) < 1.25 && z < 1.0 && z > -10.5;
+        const surface = onStonePath ? 'stone' : 'grass';
+        this.interactionSfx?.playFootstep(surface, isRunning);
+        if (surface === 'grass') {
+          this.interactionSfx?.playGrassRustle(isRunning ? 0.95 : 0.55);
+        }
+      }),
+      options.eventBus.on('player:landed', ({ x, y, z, impactSpeed }) => {
+        const onStonePath = Math.abs(x) < 1.25 && z < 1.0 && z > -10.5;
+        this.interactionSfx?.playLanding(onStonePath ? 'stone' : 'grass', impactSpeed);
+        if (impactSpeed > 4.2) {
+          this.dustAndSparks.emitImpactSparks(x, y + 0.08, z, {
+            count: Math.min(16, Math.round(impactSpeed * 1.4)),
+            palette: 'gold',
+            speedMin: 1.8,
+            speedMax: 4.8,
+            upwardBias: 1.9,
+            lifeMin: 0.18,
+            lifeMax: 0.36,
+          });
+        }
+      }),
+      options.eventBus.on('player:attack', ({ step, x, y, z, yaw }) => {
+        this.interactionSfx?.playSwordSlash(step);
+        this.dustAndSparks.emitImpactSparks(
+          x + Math.sin(yaw) * 1.15,
+          y + 1.15,
+          z + Math.cos(yaw) * 1.15,
+          {
+            count: step === 3 ? 16 : 9,
+            palette: 'flame',
+            directionYaw: yaw,
+            spread: 0.95,
+            speedMin: 3.0,
+            speedMax: step === 3 ? 8.6 : 6.4,
+          }
+        );
+      }),
+      options.eventBus.on('player:dash', ({ x, y, z, dirX, dirZ }) => {
+        this.interactionSfx?.playDashWhoosh();
+        this.dustAndSparks.emitImpactSparks(x, y + 0.45, z, {
+          count: 10,
+          palette: 'steel',
+          directionYaw: Math.atan2(-dirX, -dirZ),
+          spread: 0.85,
+          speedMin: 2.2,
+          speedMax: 5.4,
+          upwardBias: 1.6,
+          lifeMin: 0.16,
+          lifeMax: 0.32,
+        });
+      }),
+      options.eventBus.on('combat:spellCast', (payload) => {
+        if (payload.type === 'flame_curtain') {
+          this.interactionSfx?.playFlameCurtainSfx();
+          this.dustAndSparks.emitImpactSparks(
+            payload.origin.x + payload.direction.x * 1.6,
+            payload.origin.y + 0.9,
+            payload.origin.z + payload.direction.z * 1.6,
+            {
+              count: 22,
+              palette: 'flame',
+              directionYaw: Math.atan2(payload.direction.x, payload.direction.z),
+              spread: 1.1,
+              speedMin: 3.8,
+              speedMax: 9.2,
+            }
+          );
+        } else if (payload.type === 'spirit_pillars') {
+          this.interactionSfx?.playSpiritPillarsSfx();
+        } else if (payload.type === 'rune_nova') {
+          this.interactionSfx?.playRuneNovaSfx();
+        }
+      })
+    );
 
     // --- 7. Layer-2 Floating ASCII Flame Particles + Slanted Character Rain & Cyan Spores ---
     this.glyphParticles = new GlyphParticleSystem({
@@ -610,6 +714,18 @@ export class SurvivalForestScene implements IGameScene {
     });
     this.atmosphere.setRainIntensity(0.25);
     this.scene.add(this.atmosphere.group);
+
+    this.dustAndSparks = new DustAndSparksSystem({
+      dustCount: options.isSoftwareGl ? 72 : 140,
+      dustHalfExtent: 16.0,
+      dustHeightSpan: 6.6,
+      maxSparks: options.isSoftwareGl ? 96 : 180,
+      groundHeightSampler: getTerrainHeight,
+      seed: cfg.seed + 4409,
+      maxAnisotropy,
+    });
+    this.dustAndSparks.setFocusPosition(0, spawnY, 0);
+    this.scene.add(this.dustAndSparks.group);
 
     // --- 8. F1 Debug Overlay Helpers ---
     this.debugGroup = new THREE.Group();
@@ -647,7 +763,15 @@ export class SurvivalForestScene implements IGameScene {
     // Live radial deflection of overlapping 3D `I` grass characters around the moving player
     const pPos = this.playerMovement.position;
     this.grassField.setPlayerPosition(pPos.x, pPos.y, pPos.z);
+    this.grassField.setPlayerVelocity(
+      this.playerMovement.velocity.x,
+      this.playerMovement.velocity.z
+    );
     this.grassCarpet.setPlayerPosition(pPos.x, pPos.y, pPos.z);
+    this.grassCarpet.setPlayerVelocity(
+      this.playerMovement.velocity.x,
+      this.playerMovement.velocity.z
+    );
     this.lightRegistry.setPlayerWorldPosition(pPos.x, pPos.y, pPos.z);
 
     const charmPos = this.player.getLanternLightPosition();
@@ -692,6 +816,8 @@ export class SurvivalForestScene implements IGameScene {
     );
     this.glyphParticles.update(dt, elapsedTime);
     this.atmosphere.update(dt, elapsedTime);
+    this.dustAndSparks.setFocusPosition(pPos.x, pPos.y, pPos.z);
+    this.dustAndSparks.update(dt, elapsedTime);
 
     if (typeof document !== 'undefined') {
       const ds = document.body.dataset;
@@ -738,6 +864,7 @@ export class SurvivalForestScene implements IGameScene {
     this.glyphParticles.setPureAsciiMode(isPureAscii);
     this.glyphParticles.setWireframe(isWire);
     this.atmosphere.setWireframe(isWire);
+    this.dustAndSparks.setWireframe(isWire);
   }
 
   public castSpell(key: SpellKey): boolean {
@@ -800,6 +927,7 @@ export class SurvivalForestScene implements IGameScene {
     this.grassField.setWindIntensity(intensity);
     this.grassCarpet.setWindIntensity(intensity);
     this.canopyCloud.setWindIntensity(intensity);
+    this.dustAndSparks.setWindVelocity(intensity * 0.55, intensity * 0.25);
   }
 
   public setGrassGlyphMode(mode: GrassGlyphMode): void {
@@ -866,7 +994,10 @@ export class SurvivalForestScene implements IGameScene {
     if (this.disposed) return;
     this.disposed = true;
 
-    this.interactUnsub();
+    for (let i = 0; i < this.eventUnsubs.length; i++) {
+      this.eventUnsubs[i]();
+    }
+    this.eventUnsubs.length = 0;
     this.playerController.dispose();
     this.player.dispose();
     this.grassField.dispose();
@@ -876,6 +1007,7 @@ export class SurvivalForestScene implements IGameScene {
     this.emissiveFx.dispose();
     this.glyphParticles.dispose();
     this.atmosphere.dispose();
+    this.dustAndSparks.dispose();
 
     for (let i = 0; i < this.instancedMeshes.length; i++) {
       this.instancedMeshes[i].dispose();

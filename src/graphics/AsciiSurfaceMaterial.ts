@@ -69,6 +69,11 @@ export class SceneLightRegistry {
   private indigoArmorGlow = 1.0;
   public readonly playerWorldPos = new THREE.Vector3(0, -100, 0);
 
+  private readonly fallbackShadowTexture: THREE.DataTexture;
+  public fakeShadowTexture: THREE.Texture;
+  public readonly fakeShadowCenter = new THREE.Vector2(0, 0);
+  public fakeShadowExtent = 64.0;
+
   constructor() {
     this.packedPositions = Array.from(
       { length: MAX_SURFACE_POINT_LIGHTS },
@@ -81,6 +86,20 @@ export class SceneLightRegistry {
     this.packedDistances = new Float32Array(MAX_SURFACE_POINT_LIGHTS);
     this.packedDecays = new Float32Array(MAX_SURFACE_POINT_LIGHTS);
     this.packedDecays.fill(1.5);
+
+    this.fallbackShadowTexture = new THREE.DataTexture(
+      new Uint8Array([255, 255, 255, 255]),
+      1,
+      1,
+      THREE.RGBAFormat
+    );
+    this.fallbackShadowTexture.minFilter = THREE.LinearFilter;
+    this.fallbackShadowTexture.magFilter = THREE.LinearFilter;
+    this.fallbackShadowTexture.wrapS = THREE.ClampToEdgeWrapping;
+    this.fallbackShadowTexture.wrapT = THREE.ClampToEdgeWrapping;
+    this.fallbackShadowTexture.generateMipmaps = false;
+    this.fallbackShadowTexture.needsUpdate = true;
+    this.fakeShadowTexture = this.fallbackShadowTexture;
   }
 
   public setDirectionalLight(
@@ -143,6 +162,20 @@ export class SceneLightRegistry {
    */
   public setPlayerWorldPosition(x: number, y: number, z: number): void {
     this.playerWorldPos.set(x, y, z);
+  }
+
+  public setFakeShadowMap(
+    texture: THREE.Texture | null,
+    center?: THREE.Vector2,
+    extent?: number
+  ): void {
+    this.fakeShadowTexture = texture ?? this.fallbackShadowTexture;
+    if (center) {
+      this.fakeShadowCenter.copy(center);
+    }
+    if (typeof extent === 'number' && extent > 0.001) {
+      this.fakeShadowExtent = extent;
+    }
   }
 
   public registerPointLight(input: PointLightInput): PointLightRegistration {
@@ -263,6 +296,15 @@ export class SceneLightRegistry {
     if (uniforms.uPlayerWorldPos) {
       (uniforms.uPlayerWorldPos.value as THREE.Vector3).copy(this.playerWorldPos);
     }
+    if (uniforms.uFakeShadowMap) {
+      uniforms.uFakeShadowMap.value = this.fakeShadowTexture;
+    }
+    if (uniforms.uFakeShadowCenter) {
+      (uniforms.uFakeShadowCenter.value as THREE.Vector2).copy(this.fakeShadowCenter);
+    }
+    if (uniforms.uFakeShadowExtent) {
+      uniforms.uFakeShadowExtent.value = this.fakeShadowExtent;
+    }
   }
 
   public update(dt: number, elapsedTime: number): void {
@@ -352,6 +394,7 @@ export class SceneLightRegistry {
   public dispose(): void {
     this.pointLights.clear();
     this.trackedMaterials.clear();
+    this.fallbackShadowTexture.dispose();
   }
 }
 
@@ -1448,6 +1491,10 @@ export class AsciiSurfaceMaterial extends THREE.ShaderMaterial {
         },
         uPlayerWorldPos: { value: options.lightRegistry.playerWorldPos.clone() },
         uFadeRadius: { value: options.fadeRadius ?? presetConfig.fadeRadius ?? 2.4 },
+
+        uFakeShadowMap: { value: options.lightRegistry.fakeShadowTexture },
+        uFakeShadowCenter: { value: options.lightRegistry.fakeShadowCenter.clone() },
+        uFakeShadowExtent: { value: options.lightRegistry.fakeShadowExtent },
       },
     });
 

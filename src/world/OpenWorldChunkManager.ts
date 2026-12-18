@@ -7,6 +7,7 @@ import {
   FountainSpec,
 } from '../graphics/CinematicPropsSystem';
 import { EmissiveFxBuilder, mergeNormalizedGeometries } from '../graphics/EmissiveFxBuilder';
+import { FakeShadowCaster } from '../graphics/FakeShadowMap';
 import { GlyphAtlasGenerator, SurfaceAtlasBundle } from '../graphics/GlyphAtlasGenerator';
 import {
   CanopyPadSpec,
@@ -131,6 +132,7 @@ interface LoadedChunk {
   grassField: CharacterGrassField | null;
   canopyCloud: CharacterCanopyCloud | null;
   obstacles: CylinderObstacle[];
+  shadowCasters: FakeShadowCaster[];
   lanterns: InteractiveLanternHandle[];
   markers: ChunkRoadsideMarker[];
   fountains: FountainSpec[];
@@ -810,7 +812,9 @@ export class OpenWorldChunkManager {
     elapsedTime: number,
     playerX: number,
     playerY: number,
-    playerZ: number
+    playerZ: number,
+    playerVx = 0,
+    playerVz = 0
   ): void {
     if (this.disposed) return;
 
@@ -860,6 +864,7 @@ export class OpenWorldChunkManager {
     for (const chunk of this.chunks.values()) {
       if (chunk.grassField) {
         chunk.grassField.setPlayerPosition(playerX, playerY, playerZ);
+        chunk.grassField.setPlayerVelocity(playerVx, playerVz);
         chunk.grassField.update(dt, elapsedTime);
       }
       if (chunk.canopyCloud) {
@@ -955,6 +960,7 @@ export class OpenWorldChunkManager {
     const disposableGeometries: THREE.BufferGeometry[] = [];
     const instancedMeshes: THREE.InstancedMesh[] = [];
     const obstacles: CylinderObstacle[] = [];
+    const shadowCasters: FakeShadowCaster[] = [];
     const lanterns: InteractiveLanternHandle[] = [];
     let gate: InteractiveGateHandle | null = null;
     let bell: InteractiveBellHandle | null = null;
@@ -1160,7 +1166,18 @@ export class OpenWorldChunkManager {
       chunkGroup.add(mesh);
     }
 
-    for (const obs of structures.obstacles) obstacles.push(obs);
+    for (const obs of structures.obstacles) {
+      obstacles.push(obs);
+      if (obs.radius >= 1.1) {
+        shadowCasters.push({
+          x: obs.x,
+          z: obs.z,
+          radius: obs.radius * 1.45,
+          opacity: 0.66,
+          height: obs.radius > 2.8 ? 4.8 : 3.2,
+        });
+      }
+    }
 
     const chunkRng = mulberry32(hash2DInt(chunkX, chunkZ, (this.heightfield.seed + 31337) | 0));
     const allLanternSpecs: LanternSpec[] = structures.lanternSpecs.slice();
@@ -1441,6 +1458,13 @@ export class OpenWorldChunkManager {
       treeMatrices.push(_dummy.matrix.clone());
 
       obstacles.push({ x: tx, z: tz, radius: 0.42 * scaleXZ });
+      shadowCasters.push({
+        x: tx,
+        z: tz,
+        radius: 2.0 * Math.max(0.75, scaleXZ),
+        opacity: 0.60,
+        height: 4.35 * scaleY,
+      });
 
       const topY = sample.height + 4.35 * scaleY;
       const midY = sample.height + 3.05 * scaleY;
@@ -1520,6 +1544,15 @@ export class OpenWorldChunkManager {
         rockMatrices.push(_dummy.matrix.clone());
         rockIsMossy.push(_weightsScratch.shadow_forest > 0.38 || _weightsScratch.misty_wetlands > 0.38);
         obstacles.push({ x: rx, z: rz, radius: s * 0.68 });
+        if (s > 0.72) {
+          shadowCasters.push({
+            x: rx,
+            z: rz,
+            radius: s * 1.15,
+            opacity: 0.44,
+            height: s * heightScale * 1.2,
+          });
+        }
       }
     }
 
@@ -1725,7 +1758,7 @@ export class OpenWorldChunkManager {
         heightSpanY: Math.max(1.5, maxCanopyY - minCanopyY),
         baseColorHex: biomeDef.canopyBaseHex,
         tipColorHex: biomeDef.canopyTipHex,
-        glyphScale: 0.24,
+        glyphScale: 0.42,
         maxDrawDistance: 105.0,
       });
       canopyCloud.setWindIntensity(this.windIntensity);
@@ -1747,6 +1780,7 @@ export class OpenWorldChunkManager {
       grassField,
       canopyCloud,
       obstacles,
+      shadowCasters,
       lanterns,
       markers,
       fountains: structures.fountains,
@@ -1811,6 +1845,41 @@ export class OpenWorldChunkManager {
         }
         if (chunk.gate && !chunk.gate.isOpen) {
           out.push(chunk.gate.closedObstacle);
+        }
+      }
+    }
+    return out;
+  }
+
+  /**
+   * Zero-allocation fake shadow caster lookup around (px, pz) within `radius`.
+   * Reuses pre-allocated FakeShadowCaster objects stored on loaded chunks.
+   */
+  public collectFakeShadowCasters(
+    px: number,
+    pz: number,
+    radius: number,
+    out: FakeShadowCaster[]
+  ): FakeShadowCaster[] {
+    out.length = 0;
+    const minCx = Math.floor((px - radius) / OPEN_WORLD_CHUNK_SIZE);
+    const maxCx = Math.floor((px + radius) / OPEN_WORLD_CHUNK_SIZE);
+    const minCz = Math.floor((pz - radius) / OPEN_WORLD_CHUNK_SIZE);
+    const maxCz = Math.floor((pz + radius) / OPEN_WORLD_CHUNK_SIZE);
+
+    for (let cz = minCz; cz <= maxCz; cz++) {
+      for (let cx = minCx; cx <= maxCx; cx++) {
+        const chunk = this.chunks.get(`${cx},${cz}`);
+        if (!chunk) continue;
+        const casters = chunk.shadowCasters;
+        for (let i = 0; i < casters.length; i++) {
+          const c = casters[i];
+          const maxDist = radius + c.radius;
+          const dx = c.x - px;
+          const dz = c.z - pz;
+          if (dx * dx + dz * dz <= maxDist * maxDist) {
+            out.push(c);
+          }
         }
       }
     }

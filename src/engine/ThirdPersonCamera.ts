@@ -108,11 +108,11 @@ export class ThirdPersonCamera {
     this.isSoftwareGl = isSoftwareGl;
     const isIsoLocked = this.config.isometricLocked !== false;
     this.yaw = isIsoLocked ? (this.config.fixedYaw ?? Math.PI * 0.25) : 0;
-    this.pitch = isIsoLocked ? (this.config.fixedPitch ?? 0.78) : 0.32;
+    this.pitch = isIsoLocked ? (this.config.fixedPitch ?? 0.74) : 0.32;
     this.distance = this.config.distance;
     this.targetDistance = this.config.distance;
     this.currentSafeDistance = this.distance;
-    this.currentFov = this.config.baseFov ?? 27;
+    this.currentFov = this.config.baseFov ?? 34;
     this.lastAppliedFov = this.currentFov;
     this.camera = new THREE.PerspectiveCamera(this.currentFov, Math.max(0.1, aspect), 0.2, 260);
   }
@@ -216,7 +216,7 @@ export class ThirdPersonCamera {
   public resetBehindYaw(characterFacingYaw: number): void {
     if (this.config.isometricLocked !== false) {
       this.yaw = this.config.fixedYaw ?? Math.PI * 0.25;
-      this.pitch = this.config.fixedPitch ?? 0.78;
+      this.pitch = this.config.fixedPitch ?? 0.74;
       this.targetDistance = this.config.distance;
       this.distance = this.config.distance;
       return;
@@ -348,7 +348,7 @@ export class ThirdPersonCamera {
         0,
         1
       );
-      const dynamicIsoPitch = THREE.MathUtils.lerp(0.64, 0.86, zoomT);
+      const dynamicIsoPitch = THREE.MathUtils.lerp(cfg.minPitch, cfg.maxPitch, zoomT);
       this.pitch = THREE.MathUtils.lerp(this.pitch, dynamicIsoPitch, 1 - Math.exp(-8.0 * safeDt));
     }
     const cosPitch = Math.cos(this.pitch);

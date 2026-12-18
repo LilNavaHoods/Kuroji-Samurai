@@ -33,6 +33,8 @@ import {
   getNextAuraPreset,
   mergeNormalizedGeometries,
 } from './EmissiveFxBuilder';
+import type { SurfaceType } from '../world/TerrainHeightfield';
+import { DustAndSparksSystem } from './DustAndSparksSystem';
 import { GlyphAtlasGenerator } from './GlyphAtlasGenerator';
 import {
   AsciiWillOTheWisp,
@@ -852,6 +854,18 @@ export function buildTestScene(
     isoCamera.triggerSpellZoom(Math.max(duration, 0.65), 0.12);
   };
 
+  const dustAndSparks = new DustAndSparksSystem({
+    dustCount: isSoftwareGl ? 68 : 136,
+    dustHalfExtent: 15.5,
+    dustHeightSpan: 6.4,
+    maxSparks: isSoftwareGl ? 90 : 180,
+    groundHeightSampler: () => 0,
+    seed: 7331,
+    maxAnisotropy,
+  });
+  dustAndSparks.setFocusPosition(HERO_ORIGIN.x, HERO_ORIGIN.y, HERO_ORIGIN.z);
+  scene.add(dustAndSparks.group);
+
   const spellVfx = new AsciiSpellVfx({
     scene,
     lightRegistry,
@@ -861,9 +875,33 @@ export function buildTestScene(
     onNovaDetonate: () => {
       triggerCourtyardShake(0.26, 0.34);
       eventBus?.emit('vfx:chromaticPulse', { strength: 0.015, duration: 0.34 });
+      dustAndSparks.emitImpactSparks(
+        heroMovement.position.x,
+        heroMovement.position.y + 0.5,
+        heroMovement.position.z,
+        {
+          count: 34,
+          palette: 'violet',
+          speedMin: 5.2,
+          speedMax: 11.4,
+          upwardBias: 4.2,
+        }
+      );
     },
     onPillarImpact: () => {
       triggerCourtyardShake(0.08, 0.11);
+      dustAndSparks.emitImpactSparks(
+        heroMovement.position.x + Math.sin(heroMovement.yaw) * 2.8,
+        heroMovement.position.y + 0.25,
+        heroMovement.position.z + Math.cos(heroMovement.yaw) * 2.8,
+        {
+          count: 14,
+          palette: 'cyan',
+          speedMin: 3.6,
+          speedMax: 7.8,
+          upwardBias: 3.6,
+        }
+      );
     },
   });
   spellVfx.group.userData.skipWaterReflection = true;
@@ -911,17 +949,45 @@ export function buildTestScene(
         ev.heavy ? 12 : 7,
         sparkPalette
       );
+      dustAndSparks.emitImpactSparks(ev.x, ev.y + 0.9, ev.z, {
+        count: ev.heavy ? 20 : 12,
+        palette: sparkPalette,
+        directionYaw: heroMovement.yaw,
+        spread: 1.05,
+        speedMin: ev.heavy ? 4.4 : 3.2,
+        speedMax: ev.heavy ? 9.6 : 7.4,
+      });
     },
-    onEnemyKilled: () => {
+    onEnemyKilled: (enemy) => {
       interactionSfx?.playEnemyDissolveSfx();
       triggerCourtyardShake(0.16, 0.22);
+      dustAndSparks.emitImpactSparks(enemy.x, enemy.y + 0.85, enemy.z, {
+        count: 26,
+        palette: 'crimson',
+        speedMin: 3.4,
+        speedMax: 8.8,
+        upwardBias: 3.6,
+      });
     },
     onEnemyAttackExecute: (enemy) => {
       if (enemy.archetype === 'iron_juggernaut') {
         interactionSfx?.playJuggernautSlamSfx();
         triggerCourtyardShake(0.14, 0.2);
+        dustAndSparks.emitImpactSparks(enemy.x, enemy.y + 0.2, enemy.z, {
+          count: 24,
+          palette: 'gold',
+          speedMin: 4.5,
+          speedMax: 9.8,
+          upwardBias: 3.2,
+        });
       } else if (enemy.archetype === 'void_channeler') {
         interactionSfx?.playChannelerCastSfx();
+        dustAndSparks.emitImpactSparks(enemy.x, enemy.y + 1.1, enemy.z, {
+          count: 14,
+          palette: 'violet',
+          speedMin: 2.8,
+          speedMax: 6.4,
+        });
       } else {
         interactionSfx?.playSwordSlash(2);
       }
@@ -929,6 +995,12 @@ export function buildTestScene(
     onPlayerHit: (ev) => {
       if (ev.perfectDodge) {
         interactionSfx?.playPerfectDodgeSfx();
+        dustAndSparks.emitImpactSparks(ev.x, ev.y + 1.0, ev.z, {
+          count: 18,
+          palette: 'steel',
+          speedMin: 3.8,
+          speedMax: 8.2,
+        });
         eventBus?.emit('combat:playerDamaged', {
           amount: 0,
           source: ev.source,
@@ -944,6 +1016,12 @@ export function buildTestScene(
       arenaPlayerHealth = Math.max(0, arenaPlayerHealth - ev.damage);
       interactionSfx?.playPlayerHurtSfx();
       triggerCourtyardShake(0.15, 0.22);
+      dustAndSparks.emitImpactSparks(ev.x, ev.y + 1.0, ev.z, {
+        count: 14,
+        palette: 'crimson',
+        speedMin: 3.0,
+        speedMax: 7.2,
+      });
       eventBus?.emit('combat:playerDamaged', {
         amount: ev.damage,
         source: ev.source,
@@ -1316,6 +1394,13 @@ export function buildTestScene(
   );
   heroMovement.yaw = Math.PI * 0.24;
   const heroStateMachine = new PlayerStateMachine();
+  const resolveCourtyardSurface = (x: number, z: number): SurfaceType => {
+    const pondDist = Math.hypot(x - POND_ORIGIN.x, z - POND_ORIGIN.z);
+    if (pondDist < POND_RADIUS + 0.35) return 'water';
+    if (isOnStonePath(x, z)) return 'stone';
+    return 'grass';
+  };
+
   const courtyardSyncExtras = {
     verticalVelocity: 0,
     velocityX: 0,
@@ -1327,18 +1412,15 @@ export function buildTestScene(
     groundHeight: 0,
     action: heroStateMachine.getAnimationSnapshot(),
     onFootstep: (_foot: 'left' | 'right', isRunning: boolean): void => {
-      const dist = Math.hypot(
-        heroMovement.position.x - POND_ORIGIN.x,
-        heroMovement.position.z - POND_ORIGIN.z
-      );
-      if (dist < POND_RADIUS + 0.45) {
-        water.triggerRipple(
-          heroMovement.position.x,
-          heroMovement.position.z,
-          lastElapsedTime,
-          isRunning ? 1.25 : 0.86,
-          0.04
-        );
+      const px = heroMovement.position.x;
+      const pz = heroMovement.position.z;
+      const surface = resolveCourtyardSurface(px, pz);
+      interactionSfx?.playFootstep(surface, isRunning);
+      if (surface === 'grass') {
+        interactionSfx?.playGrassRustle(isRunning ? 0.95 : 0.55);
+      }
+      if (surface === 'water') {
+        water.triggerRipple(px, pz, lastElapsedTime, isRunning ? 1.25 : 0.86, 0.04);
       }
     },
   };
@@ -1422,6 +1504,19 @@ export function buildTestScene(
           step === 3 ? 16 : 9,
           'flame'
         );
+        dustAndSparks.emitImpactSparks(
+          pos.x + sfx * 1.15,
+          pos.y + 1.15,
+          pos.z + sfz * 1.15,
+          {
+            count: step === 3 ? 16 : 9,
+            palette: 'flame',
+            directionYaw: yaw,
+            spread: 0.95,
+            speedMin: 3.0,
+            speedMax: step === 3 ? 8.6 : 6.4,
+          }
+        );
         interactionSfx?.playSwordSlash(step);
         if (step === 3) {
           heroPlayer.spawnAfterimage(false);
@@ -1494,6 +1589,23 @@ export function buildTestScene(
         heroStateMachine.notifyDashStarted();
         heroPlayer.spawnAfterimage(true, true);
         slashFx.triggerGroundBurst(heroMovement.position, 0.92, 'dash');
+        interactionSfx?.playDashWhoosh();
+        dustAndSparks.emitImpactSparks(
+          heroMovement.position.x,
+          heroMovement.position.y + 0.45,
+          heroMovement.position.z,
+          {
+            count: 10,
+            palette: 'steel',
+            directionYaw: Math.atan2(-stepResult.dashDirX, -stepResult.dashDirZ),
+            spread: 0.85,
+            speedMin: 2.2,
+            speedMax: 5.4,
+            upwardBias: 1.6,
+            lifeMin: 0.16,
+            lifeMax: 0.32,
+          }
+        );
       }
       if (stepResult.jumpedThisStep) {
         heroPlayer.triggerSquash(-0.6);
@@ -1501,18 +1613,35 @@ export function buildTestScene(
       if (stepResult.landedThisStep) {
         heroStateMachine.notifyLanded(stepResult.landingImpactSpeed);
         heroPlayer.triggerSquash(Math.min(2.1, stepResult.landingImpactSpeed * 0.16));
+        const landSurface = resolveCourtyardSurface(
+          heroMovement.position.x,
+          heroMovement.position.z
+        );
+        interactionSfx?.playLanding(landSurface, stepResult.landingImpactSpeed);
         if (stepResult.landingImpactSpeed > 3.5) {
           slashFx.triggerGroundBurst(
             heroMovement.position,
             Math.min(1.0, stepResult.landingImpactSpeed / 12.0),
             'dust'
           );
+          if (landSurface !== 'water') {
+            dustAndSparks.emitImpactSparks(
+              heroMovement.position.x,
+              heroMovement.position.y + 0.08,
+              heroMovement.position.z,
+              {
+                count: Math.min(16, Math.round(stepResult.landingImpactSpeed * 1.4)),
+                palette: 'gold',
+                speedMin: 1.8,
+                speedMax: 4.8,
+                upwardBias: 1.9,
+                lifeMin: 0.18,
+                lifeMax: 0.36,
+              }
+            );
+          }
         }
-        const pondDist = Math.hypot(
-          heroMovement.position.x - POND_ORIGIN.x,
-          heroMovement.position.z - POND_ORIGIN.z
-        );
-        if (pondDist < POND_RADIUS + 0.45) {
+        if (landSurface === 'water') {
           water.triggerRipple(heroMovement.position.x, heroMovement.position.z, elapsedTime, 1.45, 0.03);
         }
       }
@@ -1688,6 +1817,8 @@ export function buildTestScene(
     foliage.update(dt, elapsedTime);
     glyphParticles.update(dt, elapsedTime);
     atmosphere.update(dt, elapsedTime);
+    dustAndSparks.setFocusPosition(hx, hy, hz);
+    dustAndSparks.update(dt, elapsedTime);
     water.update(dt, elapsedTime);
 
     _courtyardCamCtx.velocity = heroMovement.velocity;
@@ -1716,6 +1847,7 @@ export function buildTestScene(
     shrineWisp.setWireframe(isWire);
     gardenWisp.setWireframe(isWire);
     atmosphere.setWireframe(isWire);
+    dustAndSparks.setWireframe(isWire);
     water.setWireframe(isWire);
 
     for (let i = 0; i < wireframeTargets.length; i++) {
@@ -1887,6 +2019,7 @@ export function buildTestScene(
   const setWindIntensity = (intensity: number): void => {
     foliage.setWindIntensity(intensity);
     cinematicProps.setWindStrength(intensity * 0.72);
+    dustAndSparks.setWindVelocity(intensity * 0.55, intensity * 0.25);
   };
 
   const setGrassGlyphMode = (mode: GrassGlyphMode): void => {
@@ -2014,6 +2147,7 @@ export function buildTestScene(
     shrineWisp.dispose();
     gardenWisp.dispose();
     atmosphere.dispose();
+    dustAndSparks.dispose();
     water.dispose();
 
     slabsInstanced.dispose();

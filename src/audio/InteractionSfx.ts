@@ -1,17 +1,47 @@
 import { SurfaceType } from '../world/TerrainHeightfield';
 import { ProceduralAudioEngine } from './ProceduralAudioEngine';
 
+export type UiClickVariant = 'click' | 'confirm' | 'toggle' | 'close';
+
 /**
- * Procedural Gameplay, Interaction, Footstep & 3D Wildlife SFX Synthesizer:
+ * Computes footstep stride interval (seconds) synced to movement speed & sprint state.
+ */
+export function computeFootstepCadence(sprinting: boolean, horizontalSpeed: number): number {
+  if (sprinting) {
+    const speedNorm = Math.max(0.75, Math.min(1.25, horizontalSpeed / 8.8));
+    return 0.30 / speedNorm;
+  }
+  const walkNorm = Math.max(0.7, Math.min(1.18, horizontalSpeed / 5.2));
+  return 0.46 / walkNorm;
+}
+
+/**
+ * Clamps a random start offset within `[0, max(0, bufferDuration - playDuration - 0.05)]`
+ * so `AudioBufferSourceNode.start(when, offset, duration)` never overruns buffer length.
+ */
+export function computeSafeBufferOffset(
+  bufferDuration: number,
+  playDuration: number,
+  rand01 = Math.random()
+): number {
+  const maxOffset = Math.max(0, bufferDuration - playDuration - 0.05);
+  return Math.max(0, Math.min(maxOffset, rand01 * maxOffset));
+}
+
+/**
+ * Procedural Gameplay, Interaction, UI Click, Footstep & 3D Wildlife SFX Synthesizer:
  * - Adaptive footsteps per `SurfaceType` (`grass`, `stone`, `wood`, `water`, `dirt`)
+ * - Tactile UI click/toggle/confirm SFX routed to `uiGain`
  * - Soft grass `I` rustle while walking/running through fields
  * - Lantern ignite/extinguish, wooden gate creak, inharmonic FM temple bell,
  *   NPC dialogue blips, Crimson ability `[E]`, Matrix glitch `[M]`,
- *   and 3D spatial wildlife cues (`crow`, `deer`, `fox`).
+ *   and 3D spatial wildlife cues (`crow`, `deer`, `fox`, `wolf_*`, `flock_scatter`).
  */
 export class InteractionSfx {
   private readonly engine: ProceduralAudioEngine;
+  private readonly pendingTimers = new Set<ReturnType<typeof setTimeout>>();
   private stepAccum = 0;
+  private disposed = false;
 
   constructor(engine: ProceduralAudioEngine) {
     this.engine = engine;
@@ -27,15 +57,16 @@ export class InteractionSfx {
     sprinting: boolean,
     surface: SurfaceType
   ): void {
+    if (this.disposed) return;
     if (!grounded || horizontalSpeed < 0.55) {
       this.stepAccum = Math.min(this.stepAccum, 0.18);
       return;
     }
 
-    const cadence = sprinting ? 0.30 : 0.46;
-    this.stepAccum += dt;
+    const cadence = computeFootstepCadence(sprinting, horizontalSpeed);
+    this.stepAccum += Math.max(0, dt);
     if (this.stepAccum >= cadence) {
-      this.stepAccum -= cadence;
+      this.stepAccum %= cadence;
       this.playFootstep(surface, sprinting);
       if (surface === 'grass') {
         this.playGrassRustle(sprinting ? 0.95 : 0.55);
@@ -43,8 +74,71 @@ export class InteractionSfx {
     }
   }
 
+  /**
+   * Tactile obsidian/bamboo UI click sound for buttons, toggles, presets, and drawers.
+   * Automatically unlocks audio inside the user click gesture so the first click always sounds.
+   */
+  public playUiClick(variant: UiClickVariant = 'click'): void {
+    if (this.disposed) return;
+    if (!this.engine.canPlaySfx()) {
+      this.engine.unlock();
+    }
+    if (!this.engine.canPlaySfx()) return;
+    const ctx = this.engine.getContext();
+    const uiBus = this.engine.getUiBus();
+    const white = this.engine.getWhiteNoiseBuffer();
+    if (!ctx || !uiBus) return;
+
+    const now = ctx.currentTime;
+    const osc = ctx.createOscillator();
+    const gain = ctx.createGain();
+
+    if (variant === 'confirm') {
+      osc.type = 'sine';
+      osc.frequency.setValueAtTime(660, now);
+      osc.frequency.exponentialRampToValueAtTime(990, now + 0.055);
+      gain.gain.setValueAtTime(0.001, now);
+      gain.gain.linearRampToValueAtTime(0.11, now + 0.006);
+      gain.gain.exponentialRampToValueAtTime(0.0003, now + 0.09);
+    } else if (variant === 'toggle') {
+      osc.type = 'triangle';
+      osc.frequency.setValueAtTime(520, now);
+      osc.frequency.exponentialRampToValueAtTime(760, now + 0.045);
+      gain.gain.setValueAtTime(0.001, now);
+      gain.gain.linearRampToValueAtTime(0.095, now + 0.005);
+      gain.gain.exponentialRampToValueAtTime(0.0003, now + 0.07);
+    } else if (variant === 'close') {
+      osc.type = 'sine';
+      osc.frequency.setValueAtTime(540, now);
+      osc.frequency.exponentialRampToValueAtTime(320, now + 0.055);
+      gain.gain.setValueAtTime(0.001, now);
+      gain.gain.linearRampToValueAtTime(0.085, now + 0.005);
+      gain.gain.exponentialRampToValueAtTime(0.0003, now + 0.07);
+    } else {
+      osc.type = 'triangle';
+      osc.frequency.setValueAtTime(740, now);
+      osc.frequency.exponentialRampToValueAtTime(420, now + 0.036);
+      gain.gain.setValueAtTime(0.001, now);
+      gain.gain.linearRampToValueAtTime(0.09, now + 0.004);
+      gain.gain.exponentialRampToValueAtTime(0.0003, now + 0.048);
+    }
+
+    osc.connect(gain);
+    gain.connect(uiBus);
+    osc.onended = () => {
+      osc.disconnect();
+      gain.disconnect();
+    };
+    osc.start(now);
+    osc.stop(now + 0.095);
+
+    if (white) {
+      this.playNoiseBurst(ctx, uiBus, white, 3400, 3.2, 0.024, 0.042);
+    }
+  }
+
   public playFootstep(surface: SurfaceType, sprinting: boolean): void {
-    if (!this.engine.isReady()) return;
+    if (this.disposed || !this.engine.canPlaySfx()) return;
     const ctx = this.engine.getContext();
     const sfxBus = this.engine.getSfxBus();
     const pink = this.engine.getPinkNoiseBuffer();
@@ -106,7 +200,7 @@ export class InteractionSfx {
   }
 
   public playGrassRustle(intensity = 0.65): void {
-    if (!this.engine.isReady()) return;
+    if (this.disposed || !this.engine.canPlaySfx()) return;
     const ctx = this.engine.getContext();
     const sfxBus = this.engine.getSfxBus();
     const white = this.engine.getWhiteNoiseBuffer();
@@ -127,7 +221,7 @@ export class InteractionSfx {
    * Weighted surface-aware landing impact SFX scaled by fall velocity.
    */
   public playLanding(surface: SurfaceType, impactSpeed: number): void {
-    if (!this.engine.isReady()) return;
+    if (this.disposed || !this.engine.canPlaySfx()) return;
     const ctx = this.engine.getContext();
     const sfxBus = this.engine.getSfxBus();
     const pink = this.engine.getPinkNoiseBuffer();
@@ -167,7 +261,7 @@ export class InteractionSfx {
    * Synthesizes distinct katana slash air-cut + metallic shimmer per combo step (1, 2, 3).
    */
   public playSwordSlash(step: 1 | 2 | 3): void {
-    if (!this.engine.isReady()) return;
+    if (this.disposed || !this.engine.canPlaySfx()) return;
     const ctx = this.engine.getContext();
     const sfxBus = this.engine.getSfxBus();
     const white = this.engine.getWhiteNoiseBuffer();
@@ -196,7 +290,7 @@ export class InteractionSfx {
     src.connect(filter);
     filter.connect(noiseGain);
     noiseGain.connect(sfxBus);
-    src.start(now, Math.random() * Math.max(0.1, src.buffer.duration - dur - 0.1), dur + 0.03);
+    src.start(now, computeSafeBufferOffset(src.buffer.duration, dur + 0.03), dur + 0.03);
 
     // Subtle steel katana resonance shimmer
     const ring = ctx.createOscillator();
@@ -218,7 +312,7 @@ export class InteractionSfx {
    * Directional dash / agility dodge air burst.
    */
   public playDashWhoosh(): void {
-    if (!this.engine.isReady()) return;
+    if (this.disposed || !this.engine.canPlaySfx()) return;
     const ctx = this.engine.getContext();
     const sfxBus = this.engine.getSfxBus();
     const pink = this.engine.getPinkNoiseBuffer();
@@ -242,7 +336,7 @@ export class InteractionSfx {
     src.connect(filter);
     filter.connect(gain);
     gain.connect(sfxBus);
-    src.start(now, Math.random() * Math.max(0.1, pink.duration - 0.35), 0.28);
+    src.start(now, computeSafeBufferOffset(pink.duration, 0.28), 0.28);
 
     // Subtle low kinetic punch
     const punch = ctx.createOscillator();
@@ -259,7 +353,7 @@ export class InteractionSfx {
   }
 
   public playLanternToggle(lit: boolean): void {
-    if (!this.engine.isReady()) return;
+    if (this.disposed || !this.engine.canPlaySfx()) return;
     const ctx = this.engine.getContext();
     const sfxBus = this.engine.getSfxBus();
     const pink = this.engine.getPinkNoiseBuffer();
@@ -267,7 +361,6 @@ export class InteractionSfx {
 
     const now = ctx.currentTime;
     if (lit) {
-      // Warm flame ignition whoosh + delicate crackle
       this.playNoiseBurst(ctx, sfxBus, pink, 680, 0.9, 0.28, 0.22);
       const osc = ctx.createOscillator();
       const gain = ctx.createGain();
@@ -281,13 +374,12 @@ export class InteractionSfx {
       osc.start(now);
       osc.stop(now + 0.19);
     } else {
-      // Soft breath/extinguish hiss
       this.playNoiseBurst(ctx, sfxBus, pink, 1450, 1.5, 0.18, 0.14);
     }
   }
 
   public playGateSwing(opening: boolean): void {
-    if (!this.engine.isReady()) return;
+    if (this.disposed || !this.engine.canPlaySfx()) return;
     const ctx = this.engine.getContext();
     const sfxBus = this.engine.getSfxBus();
     if (!ctx || !sfxBus) return;
@@ -320,13 +412,13 @@ export class InteractionSfx {
    * Rich additive/FM bronze shrine bell (*bonsho*) with inharmonic overtones & long decay.
    */
   public playTempleBell(): void {
-    if (!this.engine.isReady()) return;
+    if (this.disposed || !this.engine.canPlaySfx()) return;
     const ctx = this.engine.getContext();
     const sfxBus = this.engine.getSfxBus();
     if (!ctx || !sfxBus) return;
 
     const now = ctx.currentTime;
-    const fundamental = 196.0; // G3 resonant bronze core
+    const fundamental = 196.0;
     const partials: Array<[number, number, number]> = [
       [1.0, 0.24, 4.2],
       [2.01, 0.14, 3.1],
@@ -353,7 +445,7 @@ export class InteractionSfx {
   }
 
   public playNpcDialogueBlip(): void {
-    if (!this.engine.isReady()) return;
+    if (this.disposed || !this.engine.canPlaySfx()) return;
     const ctx = this.engine.getContext();
     const uiBus = this.engine.getUiBus();
     if (!ctx || !uiBus) return;
@@ -379,14 +471,13 @@ export class InteractionSfx {
   }
 
   public playAbilityPulse(): void {
-    if (!this.engine.isReady()) return;
+    if (this.disposed || !this.engine.canPlaySfx()) return;
     const ctx = this.engine.getContext();
     const sfxBus = this.engine.getSfxBus();
     const pink = this.engine.getPinkNoiseBuffer();
     if (!ctx || !sfxBus || !pink) return;
 
     const now = ctx.currentTime;
-    // Sub-bass impact drop
     const sub = ctx.createOscillator();
     const subGain = ctx.createGain();
     sub.type = 'sine';
@@ -399,7 +490,6 @@ export class InteractionSfx {
     sub.start(now);
     sub.stop(now + 0.68);
 
-    // Ethereal upward spectral sweep
     const shimmer = ctx.createOscillator();
     const shimmerGain = ctx.createGain();
     shimmer.type = 'triangle';
@@ -418,10 +508,9 @@ export class InteractionSfx {
 
   /**
    * [Q] Onda / Muralha de Chamas ASCII:
-   * Deep roaring fire sweep + 5 staggered high-frequency ember crackles.
    */
   public playFlameCurtainSfx(): void {
-    if (!this.engine.isReady()) return;
+    if (this.disposed || !this.engine.canPlaySfx()) return;
     const ctx = this.engine.getContext();
     const sfxBus = this.engine.getSfxBus();
     const pink = this.engine.getPinkNoiseBuffer();
@@ -430,7 +519,6 @@ export class InteractionSfx {
 
     const now = ctx.currentTime;
 
-    // Deep billowing fire roar sweep
     const roarSrc = ctx.createBufferSource();
     roarSrc.buffer = pink;
     const roarFilter = ctx.createBiquadFilter();
@@ -448,9 +536,8 @@ export class InteractionSfx {
     roarSrc.connect(roarFilter);
     roarFilter.connect(roarGain);
     roarGain.connect(sfxBus);
-    roarSrc.start(now, Math.random() * Math.max(0.1, pink.duration - 1.1), 1.02);
+    roarSrc.start(now, computeSafeBufferOffset(pink.duration, 1.02), 1.02);
 
-    // Low thermal ignition punch
     const sub = ctx.createOscillator();
     const subGain = ctx.createGain();
     sub.type = 'sine';
@@ -463,7 +550,6 @@ export class InteractionSfx {
     sub.start(now);
     sub.stop(now + 0.44);
 
-    // 5 staggered advancing wall crackles
     for (let i = 0; i < 5; i++) {
       const t = now + i * 0.095;
       const src = ctx.createBufferSource();
@@ -479,16 +565,15 @@ export class InteractionSfx {
       src.connect(bp);
       bp.connect(g);
       g.connect(sfxBus);
-      src.start(t, Math.random() * Math.max(0.1, white.duration - 0.2), 0.16);
+      src.start(t, computeSafeBufferOffset(white.duration, 0.16), 0.16);
     }
   }
 
   /**
    * [E] Domo de Runas + Pilares Celestes:
-   * Resonant ethereal rune hum followed by 6 staggered crystalline-electric pillar strikes.
    */
   public playSpiritPillarsSfx(): void {
-    if (!this.engine.isReady()) return;
+    if (this.disposed || !this.engine.canPlaySfx()) return;
     const ctx = this.engine.getContext();
     const sfxBus = this.engine.getSfxBus();
     const white = this.engine.getWhiteNoiseBuffer();
@@ -496,7 +581,6 @@ export class InteractionSfx {
 
     const now = ctx.currentTime;
 
-    // Phase 1: Tactical rune dome metallic resonance hum (0..0.38s)
     const hum1 = ctx.createOscillator();
     const hum2 = ctx.createOscillator();
     const humGain = ctx.createGain();
@@ -517,12 +601,10 @@ export class InteractionSfx {
     hum1.stop(now + 0.48);
     hum2.stop(now + 0.48);
 
-    // Phase 2: 6 cascading celestial pillar impacts
     const chimeNotes = [1174.66, 1046.5, 1318.51, 987.77, 1396.91, 880.0];
     for (let i = 0; i < 6; i++) {
       const t = now + 0.24 + i * 0.078;
 
-      // Sub-impact drop
       const drop = ctx.createOscillator();
       const dGain = ctx.createGain();
       drop.type = 'sine';
@@ -536,7 +618,6 @@ export class InteractionSfx {
       drop.start(t);
       drop.stop(t + 0.28);
 
-      // Crystalline cyan/violet harmonic chime
       const chime = ctx.createOscillator();
       const cGain = ctx.createGain();
       chime.type = 'triangle';
@@ -551,7 +632,6 @@ export class InteractionSfx {
       chime.start(t);
       chime.stop(t + 0.38);
 
-      // Crisp electric spark crack
       const spark = ctx.createBufferSource();
       spark.buffer = white;
       const hp = ctx.createBiquadFilter();
@@ -565,16 +645,15 @@ export class InteractionSfx {
       spark.connect(hp);
       hp.connect(sGain);
       sGain.connect(sfxBus);
-      spark.start(t, Math.random() * Math.max(0.1, white.duration - 0.14), 0.11);
+      spark.start(t, computeSafeBufferOffset(white.duration, 0.11), 0.11);
     }
   }
 
   /**
    * [R] Selo de Impacto / Nova Rúnica:
-   * 0.35s ascending harmonic convergence charge culminating in a heavy sub-bass shockwave boom.
    */
   public playRuneNovaSfx(): void {
-    if (!this.engine.isReady()) return;
+    if (this.disposed || !this.engine.canPlaySfx()) return;
     const ctx = this.engine.getContext();
     const sfxBus = this.engine.getSfxBus();
     const pink = this.engine.getPinkNoiseBuffer();
@@ -583,7 +662,6 @@ export class InteractionSfx {
     const now = ctx.currentTime;
     const detonateAt = now + 0.35;
 
-    // Phase 1: Converging harmonic charge (0..0.35s)
     const charge1 = ctx.createOscillator();
     const charge2 = ctx.createOscillator();
     const chargeGain = ctx.createGain();
@@ -604,7 +682,6 @@ export class InteractionSfx {
     charge1.stop(detonateAt + 0.06);
     charge2.stop(detonateAt + 0.06);
 
-    // Phase 2: Sub-bass detonation shockwave at t + 0.35s
     const boom = ctx.createOscillator();
     const boomGain = ctx.createGain();
     boom.type = 'sine';
@@ -618,7 +695,6 @@ export class InteractionSfx {
     boom.start(detonateAt);
     boom.stop(detonateAt + 0.75);
 
-    // Metallic violet-silver ring resonance
     const ring = ctx.createOscillator();
     const ringGain = ctx.createGain();
     ring.type = 'triangle';
@@ -632,7 +708,6 @@ export class InteractionSfx {
     ring.start(detonateAt);
     ring.stop(detonateAt + 0.65);
 
-    // Wide shockwave air blast
     const blast = ctx.createBufferSource();
     blast.buffer = pink;
     const lp = ctx.createBiquadFilter();
@@ -646,14 +721,11 @@ export class InteractionSfx {
     blast.connect(lp);
     lp.connect(bGain);
     bGain.connect(sfxBus);
-    blast.start(detonateAt, Math.random() * Math.max(0.1, pink.duration - 0.8), 0.72);
+    blast.start(detonateAt, computeSafeBufferOffset(pink.duration, 0.72), 0.72);
   }
 
-  /**
-   * Metallic impact crunch + spark ping when sword or spell strikes an enemy.
-   */
   public playBladeHitImpact(heavy = false): void {
-    if (!this.engine.isReady()) return;
+    if (this.disposed || !this.engine.canPlaySfx()) return;
     const ctx = this.engine.getContext();
     const sfxBus = this.engine.getSfxBus();
     const white = this.engine.getWhiteNoiseBuffer();
@@ -684,14 +756,19 @@ export class InteractionSfx {
     clang.start(now);
     clang.stop(now + 0.17);
 
-    this.playNoiseBurst(ctx, sfxBus, white, heavy ? 2200 : 3100, 2.0, heavy ? 0.11 : 0.07, heavy ? 0.18 : 0.12);
+    this.playNoiseBurst(
+      ctx,
+      sfxBus,
+      white,
+      heavy ? 2200 : 3100,
+      2.0,
+      heavy ? 0.11 : 0.07,
+      heavy ? 0.18 : 0.12
+    );
   }
 
-  /**
-   * Seismic heavy cleave slam for the Iron Juggernaut.
-   */
   public playJuggernautSlamSfx(): void {
-    if (!this.engine.isReady()) return;
+    if (this.disposed || !this.engine.canPlaySfx()) return;
     const ctx = this.engine.getContext();
     const sfxBus = this.engine.getSfxBus();
     const pink = this.engine.getPinkNoiseBuffer();
@@ -725,11 +802,8 @@ export class InteractionSfx {
     this.playNoiseBurst(ctx, sfxBus, pink, 540, 1.1, 0.34, 0.26);
   }
 
-  /**
-   * Arcane violet pulse for Void Channeler casts and bursts.
-   */
   public playChannelerCastSfx(): void {
-    if (!this.engine.isReady()) return;
+    if (this.disposed || !this.engine.canPlaySfx()) return;
     const ctx = this.engine.getContext();
     const sfxBus = this.engine.getSfxBus();
     if (!ctx || !sfxBus) return;
@@ -757,11 +831,8 @@ export class InteractionSfx {
     osc2.stop(now + 0.36);
   }
 
-  /**
-   * Crisp harmonic time-slip chime when player evades an enemy hit during Dash i-frames.
-   */
   public playPerfectDodgeSfx(): void {
-    if (!this.engine.isReady()) return;
+    if (this.disposed || !this.engine.canPlaySfx()) return;
     const ctx = this.engine.getContext();
     const uiBus = this.engine.getUiBus();
     if (!ctx || !uiBus) return;
@@ -784,11 +855,8 @@ export class InteractionSfx {
     }
   }
 
-  /**
-   * Ascending glitchy ASCII shatter when an enemy dissolves at 0 HP.
-   */
   public playEnemyDissolveSfx(): void {
-    if (!this.engine.isReady()) return;
+    if (this.disposed || !this.engine.canPlaySfx()) return;
     const ctx = this.engine.getContext();
     const sfxBus = this.engine.getSfxBus();
     const white = this.engine.getWhiteNoiseBuffer();
@@ -813,11 +881,8 @@ export class InteractionSfx {
     this.playNoiseBurst(ctx, sfxBus, white, 2800, 1.8, 0.36, 0.14);
   }
 
-  /**
-   * Visceral low thud when the player takes combat damage.
-   */
   public playPlayerHurtSfx(): void {
-    if (!this.engine.isReady()) return;
+    if (this.disposed || !this.engine.canPlaySfx()) return;
     const ctx = this.engine.getContext();
     const sfxBus = this.engine.getSfxBus();
     const pink = this.engine.getPinkNoiseBuffer();
@@ -840,7 +905,7 @@ export class InteractionSfx {
   }
 
   public playMatrixGlitch(): void {
-    if (!this.engine.isReady()) return;
+    if (this.disposed || !this.engine.canPlaySfx()) return;
     const ctx = this.engine.getContext();
     const uiBus = this.engine.getUiBus();
     if (!ctx || !uiBus) return;
@@ -863,16 +928,13 @@ export class InteractionSfx {
     osc.stop(now + 0.19);
   }
 
-  /**
-   * 3D Spatial Wildlife Audio Cue (`PannerNode` positioned at the creature's world coords).
-   */
   public playWildlifeSpatialCue(
     species: 'deer' | 'fox' | 'crow' | 'wolf_howl' | 'wolf_snarl' | 'flock_scatter',
     x: number,
     y: number,
     z: number
   ): void {
-    if (!this.engine.isReady()) return;
+    if (this.disposed || !this.engine.canPlaySfx()) return;
     const ctx = this.engine.getContext();
     const maxDist = species === 'wolf_howl' ? 68.0 : 48.0;
     const panner = this.engine.createSpatialPanner(x, y, z, 3.8, maxDist, 'sfx');
@@ -881,7 +943,6 @@ export class InteractionSfx {
     const now = ctx.currentTime;
 
     if (species === 'wolf_howl') {
-      // Haunting nocturnal wolf pack howl: resonant glide up -> vibrato sustain -> fading descent
       const osc1 = ctx.createOscillator();
       const osc2 = ctx.createOscillator();
       const lfo = ctx.createOscillator();
@@ -929,9 +990,8 @@ export class InteractionSfx {
       osc1.stop(now + 2.5);
       osc2.stop(now + 2.5);
       lfo.stop(now + 2.5);
-      setTimeout(() => panner.disconnect(), 2650);
+      this.schedulePannerCleanup(panner, 2650);
     } else if (species === 'wolf_snarl') {
-      // Low guttural wolf pack warning growl / bark
       const osc = ctx.createOscillator();
       const filter = ctx.createBiquadFilter();
       const gain = ctx.createGain();
@@ -957,9 +1017,8 @@ export class InteractionSfx {
       if (pink) {
         this.playNoiseBurst(ctx, panner, pink, 540, 1.8, 0.34, 0.14);
       }
-      setTimeout(() => panner.disconnect(), 560);
+      this.schedulePannerCleanup(panner, 560);
     } else if (species === 'flock_scatter') {
-      // Layered rapid wingbeat flutters + staggered nocturnal bird calls
       const pink = this.engine.getPinkNoiseBuffer();
       if (pink) {
         for (let i = 0; i < 4; i++) {
@@ -977,7 +1036,7 @@ export class InteractionSfx {
           src.connect(filter);
           filter.connect(gain);
           gain.connect(panner);
-          src.start(t, (i * 0.31) % Math.max(0.2, pink.duration - 0.15), 0.14);
+          src.start(t, computeSafeBufferOffset(pink.duration, 0.14, (i * 0.23) % 1), 0.14);
         }
       }
       for (let c = 0; c < 2; c++) {
@@ -1000,9 +1059,8 @@ export class InteractionSfx {
         osc.start(t);
         osc.stop(t + 0.23);
       }
-      setTimeout(() => panner.disconnect(), 680);
+      this.schedulePannerCleanup(panner, 680);
     } else if (species === 'crow') {
-      // Brief nocturnal crow caw (raspy formant sawtooth)
       const osc = ctx.createOscillator();
       const filter = ctx.createBiquadFilter();
       const gain = ctx.createGain();
@@ -1023,9 +1081,8 @@ export class InteractionSfx {
       gain.connect(panner);
       osc.start(now);
       osc.stop(now + 0.28);
-      setTimeout(() => panner.disconnect(), 360);
+      this.schedulePannerCleanup(panner, 360);
     } else if (species === 'deer') {
-      // Quick bounding hoof cadence (3 muffled thuds)
       for (let i = 0; i < 3; i++) {
         const t = now + i * 0.12;
         const osc = ctx.createOscillator();
@@ -1040,9 +1097,8 @@ export class InteractionSfx {
         osc.start(t);
         osc.stop(t + 0.09);
       }
-      setTimeout(() => panner.disconnect(), 520);
+      this.schedulePannerCleanup(panner, 520);
     } else {
-      // Spirit fox ethereal high bell-chime
       const osc = ctx.createOscillator();
       const gain = ctx.createGain();
       osc.type = 'sine';
@@ -1055,8 +1111,21 @@ export class InteractionSfx {
       gain.connect(panner);
       osc.start(now);
       osc.stop(now + 0.58);
-      setTimeout(() => panner.disconnect(), 680);
+      this.schedulePannerCleanup(panner, 680);
     }
+  }
+
+  private schedulePannerCleanup(panner: PannerNode, delayMs: number): void {
+    const timer = setTimeout(() => {
+      this.pendingTimers.delete(timer);
+      if (this.disposed) return;
+      try {
+        panner.disconnect();
+      } catch {
+        // Ignore already disconnected nodes
+      }
+    }, delayMs);
+    this.pendingTimers.add(timer);
   }
 
   private playNoiseBurst(
@@ -1085,6 +1154,19 @@ export class InteractionSfx {
     src.connect(filter);
     filter.connect(gain);
     gain.connect(dest);
-    src.start(now, Math.random() * Math.max(0.1, buffer.duration - duration - 0.1), duration + 0.02);
+    src.onended = () => {
+      src.disconnect();
+      filter.disconnect();
+      gain.disconnect();
+    };
+    const playDur = duration + 0.02;
+    src.start(now, computeSafeBufferOffset(buffer.duration, playDur), playDur);
+  }
+
+  public dispose(): void {
+    if (this.disposed) return;
+    this.disposed = true;
+    this.pendingTimers.forEach((t) => clearTimeout(t));
+    this.pendingTimers.clear();
   }
 }

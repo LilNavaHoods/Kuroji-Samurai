@@ -10,12 +10,17 @@ import {
   AsciiCharsetId,
   AsciiColorMode,
   BloomConfig,
+  DEFAULT_ASCII_CALIBRATION,
   DEFAULT_BLOOM_CONFIG,
   computeAsciiGridDimensions,
   computeChromaticPulseEnvelope,
   computeGlitchPulseEnvelope,
 } from './asciiMath';
-import { GrainradSettings } from './grainradPresets';
+import {
+  GrainradSettings,
+  getGrainradPresetSettings,
+  sanitizeGrainradSettings,
+} from './grainradPresets';
 
 export type { BloomConfig, GrainradSettings };
 export { DEFAULT_BLOOM_CONFIG };
@@ -46,7 +51,7 @@ export const DEFAULT_FINAL_GRADE_CONFIG: FinalGradeConfig = {
   vignetteIntensity: 0.16,
   grainIntensity: 0.018,
   exposure: 1.08,
-  dofStrength: 0.34,
+  dofStrength: 0.0,
 };
 
 export interface RenderStats {
@@ -302,15 +307,15 @@ export function detectSoftwareWebGL(): boolean {
  */
 export class Renderer {
   public readonly webgl: THREE.WebGLRenderer;
-  public readonly asciiPostProcess: AsciiPostProcess;
   public readonly isSoftwareGl: boolean;
   public readonly msaaSamples: number;
 
-  private readonly asciiComposerTarget: THREE.WebGLRenderTarget;
-  private readonly asciiComposer: EffectComposer;
-  private readonly asciiScenePass: AsciiScenePass;
-  private readonly asciiBloomPass: UnrealBloomPass;
-  private readonly asciiFinalPass: ShaderPass;
+  private _asciiPostProcess: AsciiPostProcess | null = null;
+  private asciiComposerTarget: THREE.WebGLRenderTarget | null = null;
+  private asciiComposer: EffectComposer | null = null;
+  private asciiScenePass: AsciiScenePass | null = null;
+  private asciiBloomPass: UnrealBloomPass | null = null;
+  private asciiFinalPass: ShaderPass | null = null;
 
   private readonly legacyComposerTarget: THREE.WebGLRenderTarget;
   private readonly legacyComposer: EffectComposer;
@@ -319,11 +324,15 @@ export class Renderer {
   private readonly legacyFinalPass: ShaderPass;
 
   private readonly backgroundHex: number;
+  private readonly supportsHalfFloatRT: boolean;
 
   private renderMode: RenderMode = 'SURFACE_ASCII_3D';
   private lastNonMatrixMode: RenderMode = 'SURFACE_ASCII_3D';
   private bloomConfig: BloomConfig = { ...DEFAULT_BLOOM_CONFIG };
   private gradeConfig: FinalGradeConfig = { ...DEFAULT_FINAL_GRADE_CONFIG };
+  private cachedCalibration: AsciiCalibrationConfig = { ...DEFAULT_ASCII_CALIBRATION };
+  private cachedGrainradSettings: GrainradSettings = getGrainradPresetSettings('dark_fantasy');
+  private cachedZoomCellScale = 1.0;
   private contextLost = false;
   private lastDrawCalls = 0;
   private lastTriangles = 0;
@@ -388,7 +397,7 @@ export class Renderer {
 
     const gl = this.webgl.getContext();
     const isWebGL2 = this.webgl.capabilities.isWebGL2;
-    const supportsHalfFloatRT =
+    this.supportsHalfFloatRT =
       isWebGL2 && Boolean(gl.getExtension('EXT_color_buffer_float'));
 
     const maxSamples = isWebGL2
@@ -399,57 +408,20 @@ export class Renderer {
     const targetW = Math.max(1, Math.floor(this.width * pixelRatio));
     const targetH = Math.max(1, Math.floor(this.height * pixelRatio));
 
-    this.asciiPostProcess = new AsciiPostProcess({
-      width: this.width,
-      height: this.height,
-      pixelRatio,
-      backgroundHex: 0x030508,
-      useHalfFloat: supportsHalfFloatRT,
-      isSoftwareGl: this.isSoftwareGl,
-    });
-
-    this.asciiComposerTarget = new THREE.WebGLRenderTarget(targetW, targetH, {
-      minFilter: THREE.LinearFilter,
-      magFilter: THREE.LinearFilter,
-      format: THREE.RGBAFormat,
-      type: supportsHalfFloatRT ? THREE.HalfFloatType : THREE.UnsignedByteType,
-      depthBuffer: false,
-      stencilBuffer: false,
-    });
-
     const dummyScene = new THREE.Scene();
     const dummyCamera = new THREE.PerspectiveCamera();
-
-    this.asciiComposer = new EffectComposer(this.webgl, this.asciiComposerTarget);
-    this.asciiComposer.setPixelRatio(pixelRatio);
-    this.asciiComposer.setSize(this.width, this.height);
-
-    this.asciiScenePass = new AsciiScenePass(this.asciiPostProcess, dummyScene, dummyCamera);
 
     const bloomRes = new THREE.Vector2(
       Math.max(1, Math.floor(this.width * 0.5)),
       Math.max(1, Math.floor(this.height * 0.5))
     );
     const selectiveThreshold = Math.max(0.88, this.bloomConfig.threshold);
-    this.asciiBloomPass = new UnrealBloomPass(
-      bloomRes,
-      this.bloomConfig.strength,
-      this.bloomConfig.radius,
-      selectiveThreshold
-    );
-
-    this.asciiFinalPass = new ShaderPass(FinalAsciiOutputShader);
-    (this.asciiFinalPass.uniforms.uResolution.value as THREE.Vector2).set(targetW, targetH);
-
-    this.asciiComposer.addPass(this.asciiScenePass);
-    this.asciiComposer.addPass(this.asciiBloomPass);
-    this.asciiComposer.addPass(this.asciiFinalPass);
 
     this.legacyComposerTarget = new THREE.WebGLRenderTarget(targetW, targetH, {
       minFilter: THREE.LinearFilter,
       magFilter: THREE.LinearFilter,
       format: THREE.RGBAFormat,
-      type: supportsHalfFloatRT ? THREE.HalfFloatType : THREE.UnsignedByteType,
+      type: this.supportsHalfFloatRT ? THREE.HalfFloatType : THREE.UnsignedByteType,
       samples: this.msaaSamples,
       depthBuffer: true,
       stencilBuffer: false,
@@ -461,7 +433,7 @@ export class Renderer {
 
     this.legacyRenderPass = new RenderPass(dummyScene, dummyCamera);
     this.legacyBloomPass = new UnrealBloomPass(
-      bloomRes.clone(),
+      bloomRes,
       this.bloomConfig.strength,
       this.bloomConfig.radius,
       selectiveThreshold
@@ -493,6 +465,85 @@ export class Renderer {
     }
   }
 
+  public get asciiPostProcess(): AsciiPostProcess {
+    return this.ensureAsciiPostProcess();
+  }
+
+  private ensureAsciiPostProcess(): AsciiPostProcess {
+    if (this._asciiPostProcess) {
+      return this._asciiPostProcess;
+    }
+
+    const pixelRatio = this.webgl.getPixelRatio();
+    const targetW = Math.max(1, Math.floor(this.width * pixelRatio));
+    const targetH = Math.max(1, Math.floor(this.height * pixelRatio));
+
+    const post = new AsciiPostProcess({
+      width: this.width,
+      height: this.height,
+      pixelRatio,
+      backgroundHex: 0x030508,
+      calibration: this.cachedCalibration,
+      useHalfFloat: this.supportsHalfFloatRT,
+      isSoftwareGl: this.isSoftwareGl,
+    });
+    post.updateGrainradSettings(this.cachedGrainradSettings);
+    post.setZoomCellScale(this.cachedZoomCellScale);
+    post.setMatrixMix(this.matrixCurrent);
+    post.setGlitchIntensity(this.manualGlitchBase);
+
+    const composerTarget = new THREE.WebGLRenderTarget(targetW, targetH, {
+      minFilter: THREE.LinearFilter,
+      magFilter: THREE.LinearFilter,
+      format: THREE.RGBAFormat,
+      type: this.supportsHalfFloatRT ? THREE.HalfFloatType : THREE.UnsignedByteType,
+      depthBuffer: false,
+      stencilBuffer: false,
+    });
+
+    const dummyScene = new THREE.Scene();
+    const dummyCamera = new THREE.PerspectiveCamera();
+
+    const composer = new EffectComposer(this.webgl, composerTarget);
+    composer.setPixelRatio(pixelRatio);
+    composer.setSize(this.width, this.height);
+
+    const scenePass = new AsciiScenePass(post, dummyScene, dummyCamera);
+
+    const bloomRes = new THREE.Vector2(
+      Math.max(1, Math.floor(this.width * 0.5)),
+      Math.max(1, Math.floor(this.height * 0.5))
+    );
+    const selectiveThreshold = Math.max(0.88, this.bloomConfig.threshold);
+    const bloomPass = new UnrealBloomPass(
+      bloomRes,
+      this.bloomConfig.strength,
+      this.bloomConfig.radius,
+      selectiveThreshold
+    );
+
+    const finalPass = new ShaderPass(FinalAsciiOutputShader);
+    (finalPass.uniforms.uResolution.value as THREE.Vector2).set(targetW, targetH);
+    finalPass.uniforms.uVignetteIntensity.value = this.gradeConfig.vignetteIntensity;
+    finalPass.uniforms.uExposure.value = this.gradeConfig.exposure;
+    finalPass.uniforms.uGrainIntensity.value = this.gradeConfig.grainIntensity;
+    finalPass.uniforms.uDofStrength.value = this.gradeConfig.dofStrength;
+    finalPass.uniforms.uMatrixMix.value = this.matrixCurrent;
+
+    composer.addPass(scenePass);
+    composer.addPass(bloomPass);
+    composer.addPass(finalPass);
+
+    this._asciiPostProcess = post;
+    this.asciiComposerTarget = composerTarget;
+    this.asciiComposer = composer;
+    this.asciiScenePass = scenePass;
+    this.asciiBloomPass = bloomPass;
+    this.asciiFinalPass = finalPass;
+
+    return post;
+  }
+
   public getRenderMode(): RenderMode {
     return this.renderMode;
   }
@@ -506,11 +557,17 @@ export class Renderer {
     this.renderMode = mode;
     this.matrixTarget = nextIsMatrix ? 1.0 : 0.0;
 
+    if (mode === 'PURE_ASCII' || nextIsMatrix) {
+      this.ensureAsciiPostProcess();
+    }
+
     if (prevWasMatrix !== nextIsMatrix) {
       if (this.isSoftwareGl) {
         this.matrixCurrent = this.matrixTarget;
-        this.asciiPostProcess.setMatrixMix(this.matrixCurrent);
-        this.asciiFinalPass.uniforms.uMatrixMix.value = this.matrixCurrent;
+        this._asciiPostProcess?.setMatrixMix(this.matrixCurrent);
+        if (this.asciiFinalPass) {
+          this.asciiFinalPass.uniforms.uMatrixMix.value = this.matrixCurrent;
+        }
         this.triggerGlitchPulse(0.08);
       } else {
         this.triggerGlitchPulse(0.35);
@@ -528,23 +585,27 @@ export class Renderer {
     this.glitchPulseDuration = Math.max(0.08, duration);
     this.glitchPulseTimer = 0.0;
     const peak = Math.max(this.manualGlitchBase, 0.92);
-    this.asciiPostProcess.setGlitchIntensity(peak);
+    this._asciiPostProcess?.setGlitchIntensity(peak);
   }
 
   public triggerChromaticPulse(strength = 0.012, duration = 0.30): void {
     this.chromaticPulseStrength = Math.max(0.0, Math.min(0.035, strength));
     this.chromaticPulseDuration = Math.max(0.08, duration);
     this.chromaticPulseTimer = 0.0;
-    this.asciiFinalPass.uniforms.uChromaticAberration.value = this.chromaticPulseStrength;
+    if (this.asciiFinalPass) {
+      this.asciiFinalPass.uniforms.uChromaticAberration.value = this.chromaticPulseStrength;
+    }
     this.legacyFinalPass.uniforms.uChromaticAberration.value = this.chromaticPulseStrength;
   }
 
   public triggerDimensionalSlice(duration = 0.42): void {
     this.sliceGlitchDuration = Math.max(0.12, duration);
     this.sliceGlitchTimer = 0.0;
-    this.sliceGlitchSeed = (this.sliceGlitchSeed + 7.31) % 97.0 + 1.0;
-    this.asciiFinalPass.uniforms.uSliceGlitch.value = 1.0;
-    this.asciiFinalPass.uniforms.uSliceSeed.value = this.sliceGlitchSeed;
+    this.sliceGlitchSeed = ((this.sliceGlitchSeed + 7.31) % 97.0) + 1.0;
+    if (this.asciiFinalPass) {
+      this.asciiFinalPass.uniforms.uSliceGlitch.value = 1.0;
+      this.asciiFinalPass.uniforms.uSliceSeed.value = this.sliceGlitchSeed;
+    }
     this.legacyFinalPass.uniforms.uSliceGlitch.value = 1.0;
     this.legacyFinalPass.uniforms.uSliceSeed.value = this.sliceGlitchSeed;
     if (typeof document !== 'undefined' && this.lastSliceGlitchDataset !== '1.00') {
@@ -556,7 +617,7 @@ export class Renderer {
   public setManualGlitchIntensity(intensity: number): void {
     this.manualGlitchBase = Math.max(0, Math.min(1, intensity));
     if (this.glitchPulseTimer < 0) {
-      this.asciiPostProcess.setGlitchIntensity(this.manualGlitchBase);
+      this._asciiPostProcess?.setGlitchIntensity(this.manualGlitchBase);
     }
   }
 
@@ -565,11 +626,11 @@ export class Renderer {
   }
 
   public setCharset(charset: AsciiCharsetId): void {
-    this.asciiPostProcess.updateCalibration({ charset });
+    this.updateCalibration({ charset });
   }
 
   public setColorMode(colorMode: AsciiColorMode): void {
-    this.asciiPostProcess.updateCalibration({ colorMode });
+    this.updateCalibration({ colorMode });
     if (colorMode === 'matrix') {
       if (this.renderMode !== 'MATRIX') {
         this.setRenderMode('MATRIX');
@@ -580,7 +641,7 @@ export class Renderer {
   }
 
   public setRenderScale(renderScale: number): void {
-    this.asciiPostProcess.updateCalibration({
+    this.updateCalibration({
       renderScale: Math.max(0.5, Math.min(1.5, renderScale)),
     });
   }
@@ -600,9 +661,11 @@ export class Renderer {
     this.bloomConfig = { ...this.bloomConfig, ...partial };
     const safeThreshold = Math.max(0.88, this.bloomConfig.threshold);
     this.bloomConfig.threshold = safeThreshold;
-    this.asciiBloomPass.threshold = safeThreshold;
-    this.asciiBloomPass.strength = this.bloomConfig.strength;
-    this.asciiBloomPass.radius = this.bloomConfig.radius;
+    if (this.asciiBloomPass) {
+      this.asciiBloomPass.threshold = safeThreshold;
+      this.asciiBloomPass.strength = this.bloomConfig.strength;
+      this.asciiBloomPass.radius = this.bloomConfig.radius;
+    }
 
     this.legacyBloomPass.threshold = safeThreshold;
     this.legacyBloomPass.strength = this.bloomConfig.strength;
@@ -615,16 +678,18 @@ export class Renderer {
 
   public updateFinalGradeConfig(partial: Partial<FinalGradeConfig>): void {
     this.gradeConfig = { ...this.gradeConfig, ...partial };
-    this.asciiFinalPass.uniforms.uVignetteIntensity.value = this.gradeConfig.vignetteIntensity;
-    this.asciiFinalPass.uniforms.uExposure.value = this.gradeConfig.exposure;
-    this.asciiFinalPass.uniforms.uGrainIntensity.value = this.gradeConfig.grainIntensity;
-    this.asciiFinalPass.uniforms.uDofStrength.value = this.gradeConfig.dofStrength;
+    if (this.asciiFinalPass) {
+      this.asciiFinalPass.uniforms.uVignetteIntensity.value = this.gradeConfig.vignetteIntensity;
+      this.asciiFinalPass.uniforms.uExposure.value = this.gradeConfig.exposure;
+      this.asciiFinalPass.uniforms.uGrainIntensity.value = this.gradeConfig.grainIntensity;
+      this.asciiFinalPass.uniforms.uDofStrength.value = this.gradeConfig.dofStrength;
+    }
     this.legacyFinalPass.uniforms.uVignetteIntensity.value = this.gradeConfig.vignetteIntensity;
     this.legacyFinalPass.uniforms.uExposure.value = this.gradeConfig.exposure;
     this.legacyFinalPass.uniforms.uGrainIntensity.value = this.gradeConfig.grainIntensity;
     this.legacyFinalPass.uniforms.uDofStrength.value = this.gradeConfig.dofStrength;
     if (typeof partial.grainIntensity === 'number') {
-      this.asciiPostProcess.updateCalibration({ grainIntensity: partial.grainIntensity });
+      this.updateCalibration({ grainIntensity: partial.grainIntensity });
     }
   }
 
@@ -638,7 +703,7 @@ export class Renderer {
   }
 
   public isMatrixMode(): boolean {
-    return this.renderMode === 'MATRIX' || this.asciiPostProcess.getColorMode() === 'matrix';
+    return this.renderMode === 'MATRIX' || this.getCalibration().colorMode === 'matrix';
   }
 
   public isWireframeEnabled(): boolean {
@@ -646,22 +711,37 @@ export class Renderer {
   }
 
   public updateCalibration(partial: Partial<AsciiCalibrationConfig>): void {
-    this.asciiPostProcess.updateCalibration(partial);
+    this.cachedCalibration = { ...this.cachedCalibration, ...partial };
+    if (this._asciiPostProcess) {
+      this._asciiPostProcess.updateCalibration(partial);
+      this.cachedCalibration = this._asciiPostProcess.getCalibration();
+    }
   }
 
   public getCalibration(): AsciiCalibrationConfig {
-    return this.asciiPostProcess.getCalibration();
+    return this._asciiPostProcess
+      ? this._asciiPostProcess.getCalibration()
+      : { ...this.cachedCalibration };
   }
 
   public getGrainradSettings(): GrainradSettings {
-    return this.asciiPostProcess.getGrainradSettings();
+    return this._asciiPostProcess
+      ? this._asciiPostProcess.getGrainradSettings()
+      : { ...this.cachedGrainradSettings };
   }
 
   public updateGrainradSettings(
     partial: Partial<GrainradSettings>,
     autoActivateAscii = false
   ): void {
-    this.asciiPostProcess.updateGrainradSettings(partial);
+    this.cachedGrainradSettings = sanitizeGrainradSettings({
+      ...this.cachedGrainradSettings,
+      ...partial,
+    });
+    if (this._asciiPostProcess) {
+      this._asciiPostProcess.updateGrainradSettings(partial);
+      this.cachedGrainradSettings = this._asciiPostProcess.getGrainradSettings();
+    }
     if (
       autoActivateAscii &&
       this.renderMode !== 'PURE_ASCII' &&
@@ -672,11 +752,12 @@ export class Renderer {
   }
 
   public resetTemporalHistory(): void {
-    this.asciiPostProcess.resetTemporalHistory();
+    this._asciiPostProcess?.resetTemporalHistory();
   }
 
   public setZoomCellScale(scale: number): void {
-    this.asciiPostProcess.setZoomCellScale(scale);
+    this.cachedZoomCellScale = Math.max(0.72, Math.min(1.65, scale));
+    this._asciiPostProcess?.setZoomCellScale(this.cachedZoomCellScale);
   }
 
   public resize(width: number, height: number): void {
@@ -691,22 +772,24 @@ export class Renderer {
     this.webgl.setPixelRatio(pixelRatio);
     this.webgl.setSize(safeW, safeH, false);
 
-    this.asciiComposer.setPixelRatio(pixelRatio);
-    this.asciiComposer.setSize(safeW, safeH);
     this.legacyComposer.setPixelRatio(pixelRatio);
     this.legacyComposer.setSize(safeW, safeH);
 
     const bw = Math.max(1, Math.floor(safeW * 0.5));
     const bh = Math.max(1, Math.floor(safeH * 0.5));
-    this.asciiBloomPass.resolution.set(bw, bh);
     this.legacyBloomPass.resolution.set(bw, bh);
 
     const resW = Math.max(1, Math.floor(safeW * pixelRatio));
     const resH = Math.max(1, Math.floor(safeH * pixelRatio));
-    (this.asciiFinalPass.uniforms.uResolution.value as THREE.Vector2).set(resW, resH);
     (this.legacyFinalPass.uniforms.uResolution.value as THREE.Vector2).set(resW, resH);
 
-    this.asciiPostProcess.setSize(safeW, safeH, pixelRatio);
+    if (this._asciiPostProcess && this.asciiComposer && this.asciiBloomPass && this.asciiFinalPass) {
+      this.asciiComposer.setPixelRatio(pixelRatio);
+      this.asciiComposer.setSize(safeW, safeH);
+      this.asciiBloomPass.resolution.set(bw, bh);
+      (this.asciiFinalPass.uniforms.uResolution.value as THREE.Vector2).set(resW, resH);
+      this._asciiPostProcess.setSize(safeW, safeH, pixelRatio);
+    }
   }
 
   private updateEffectTransitions(elapsedTime: number): void {
@@ -714,7 +797,7 @@ export class Renderer {
     this.lastRenderTime = elapsedTime;
 
     const effectiveTarget =
-      this.renderMode === 'MATRIX' || this.asciiPostProcess.getColorMode() === 'matrix'
+      this.renderMode === 'MATRIX' || this.getCalibration().colorMode === 'matrix'
         ? 1.0
         : this.matrixTarget;
 
@@ -723,8 +806,10 @@ export class Renderer {
     if (Math.abs(effectiveTarget - this.matrixCurrent) < 0.003) {
       this.matrixCurrent = effectiveTarget;
     }
-    this.asciiPostProcess.setMatrixMix(this.matrixCurrent);
-    this.asciiFinalPass.uniforms.uMatrixMix.value = this.matrixCurrent;
+    this._asciiPostProcess?.setMatrixMix(this.matrixCurrent);
+    if (this.asciiFinalPass) {
+      this.asciiFinalPass.uniforms.uMatrixMix.value = this.matrixCurrent;
+    }
 
     let pulseLevel = 0.0;
     if (this.glitchPulseTimer >= 0) {
@@ -735,7 +820,7 @@ export class Renderer {
         pulseLevel = 0.0;
       }
     }
-    this.asciiPostProcess.setGlitchIntensity(Math.max(this.manualGlitchBase, pulseLevel));
+    this._asciiPostProcess?.setGlitchIntensity(Math.max(this.manualGlitchBase, pulseLevel));
 
     let chroma = 0.0;
     if (this.chromaticPulseTimer >= 0) {
@@ -748,7 +833,9 @@ export class Renderer {
         chroma = 0.0;
       }
     }
-    this.asciiFinalPass.uniforms.uChromaticAberration.value = chroma;
+    if (this.asciiFinalPass) {
+      this.asciiFinalPass.uniforms.uChromaticAberration.value = chroma;
+    }
     this.legacyFinalPass.uniforms.uChromaticAberration.value = chroma;
 
     let sliceLevel = 0.0;
@@ -772,7 +859,9 @@ export class Renderer {
         }
       }
     }
-    this.asciiFinalPass.uniforms.uSliceGlitch.value = sliceLevel;
+    if (this.asciiFinalPass) {
+      this.asciiFinalPass.uniforms.uSliceGlitch.value = sliceLevel;
+    }
     this.legacyFinalPass.uniforms.uSliceGlitch.value = sliceLevel;
   }
 
@@ -780,19 +869,27 @@ export class Renderer {
     if (this.contextLost || this.disposed) return;
 
     this.updateEffectTransitions(elapsedTime);
-    this.asciiFinalPass.uniforms.uTime.value = elapsedTime;
+    if (this.asciiFinalPass) {
+      this.asciiFinalPass.uniforms.uTime.value = elapsedTime;
+    }
     this.legacyFinalPass.uniforms.uTime.value = elapsedTime;
 
     if (this.renderMode === 'PURE_ASCII' || this.renderMode === 'MATRIX') {
-      this.asciiScenePass.scene = scene;
-      this.asciiScenePass.camera = camera;
-      this.asciiScenePass.elapsedTime = elapsedTime;
+      this.ensureAsciiPostProcess();
+      const scenePass = this.asciiScenePass!;
+      const bloomPass = this.asciiBloomPass!;
+      const composer = this.asciiComposer!;
+      this.asciiFinalPass!.uniforms.uTime.value = elapsedTime;
 
-      this.asciiBloomPass.enabled = this.bloomConfig.strength > 0.005;
-      this.asciiComposer.render();
+      scenePass.scene = scene;
+      scenePass.camera = camera;
+      scenePass.elapsedTime = elapsedTime;
 
-      this.lastDrawCalls = this.asciiScenePass.lastDrawCalls;
-      this.lastTriangles = this.asciiScenePass.lastTriangles;
+      bloomPass.enabled = this.bloomConfig.strength > 0.005;
+      composer.render();
+
+      this.lastDrawCalls = scenePass.lastDrawCalls;
+      this.lastTriangles = scenePass.lastTriangles;
       return;
     }
 
@@ -821,7 +918,7 @@ export class Renderer {
 
   public getStats(): RenderStats {
     const pr = this.webgl.getPixelRatio();
-    const cal = this.asciiPostProcess.getCalibration();
+    const cal = this.getCalibration();
     const grid = computeAsciiGridDimensions(
       this.width,
       this.height,
@@ -857,17 +954,17 @@ export class Renderer {
       window.removeEventListener(DIMENSIONAL_SLICE_EVENT, this.onDimensionalSliceHandler);
     }
 
-    this.asciiBloomPass.dispose();
-    this.asciiFinalPass.dispose();
-    this.asciiComposer.dispose();
-    this.asciiComposerTarget.dispose();
+    this.asciiBloomPass?.dispose();
+    this.asciiFinalPass?.dispose();
+    this.asciiComposer?.dispose();
+    this.asciiComposerTarget?.dispose();
+    this._asciiPostProcess?.dispose();
 
     this.legacyBloomPass.dispose();
     this.legacyFinalPass.dispose();
     this.legacyComposer.dispose();
     this.legacyComposerTarget.dispose();
 
-    this.asciiPostProcess.dispose();
     this.webgl.dispose();
 
     if (dom.parentElement) {

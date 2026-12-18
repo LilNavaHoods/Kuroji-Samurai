@@ -95,6 +95,7 @@ export default function AsciiEngineHost() {
       if (event.code !== 'KeyG') return;
 
       event.preventDefault();
+      engineRef.current?.playUiClick('toggle');
       if (event.shiftKey) {
         setStudioOpen(false);
         setDriveOpen((prev) => !prev);

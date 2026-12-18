@@ -43,10 +43,10 @@ test('ThirdPersonCamera enforces ARPG telephoto isometric framing, dynamic pitch
     { x: 10.0, z: 10.0, radius: 3.0 },
   ];
   const cam = new ThirdPersonCamera(16 / 9, () => 0, blockingObstacles, false, { distance: 28.0 });
-  const expectedIsoPitch = 0.78;
+  const expectedIsoPitch = 0.74;
   const expectedIsoYaw = Math.PI * 0.25;
   assert.equal(cam.camera.far, 260, 'expected ARPG camera far plane of 260');
-  assert.ok(Math.abs(cam.getPitch() - expectedIsoPitch) < 1e-5, `expected initial isometric pitch 0.78, got ${cam.getPitch()}`);
+  assert.ok(Math.abs(cam.getPitch() - expectedIsoPitch) < 1e-5, `expected initial isometric pitch 0.74, got ${cam.getPitch()}`);
   assert.ok(Math.abs(cam.getYaw() - expectedIsoYaw) < 1e-5, `expected isometric yaw PI/4, got ${cam.getYaw()}`);
 
   // Rotation attempts must not unlock the isometric yaw
@@ -94,16 +94,16 @@ test('ThirdPersonCamera enforces ARPG telephoto isometric framing, dynamic pitch
     `expected camera distance to settle back to ${baseDist.toFixed(2)}, got ${cam.getActiveDistance().toFixed(2)}`
   );
 
-  // Dynamic zoom-coupled pitch: zooming in to 16m lowers pitch toward 0.64, zooming out to 44m raises pitch toward 0.86
+  // Dynamic zoom-coupled pitch: zooming in to 16m lowers pitch toward 0.66, zooming out to 44m raises pitch toward 0.785
   cam.applyZoomDelta(-2000); // 0.012 * -2000 = -24 -> clamps to minDistance 16.0
   for (let i = 0; i < 120; i++) cam.update(0.016, anchor);
   assert.ok(Math.abs(cam.getDistance() - 16.0) < 0.1, `expected min zoom 16.0, got ${cam.getDistance()}`);
-  assert.ok(Math.abs(cam.getPitch() - 0.64) < 0.02, `expected close-up pitch ~0.64, got ${cam.getPitch()}`);
+  assert.ok(Math.abs(cam.getPitch() - 0.66) < 0.02, `expected close-up pitch ~0.66, got ${cam.getPitch()}`);
 
   cam.applyZoomDelta(3000); // 0.012 * 3000 = +36 -> clamps to maxDistance 44.0
   for (let i = 0; i < 120; i++) cam.update(0.016, anchor);
   assert.ok(Math.abs(cam.getDistance() - 44.0) < 0.1, `expected max zoom 44.0, got ${cam.getDistance()}`);
-  assert.ok(Math.abs(cam.getPitch() - 0.86) < 0.02, `expected tactical pitch ~0.86, got ${cam.getPitch()}`);
+  assert.ok(Math.abs(cam.getPitch() - 0.785) < 0.02, `expected tactical pitch ~0.785, got ${cam.getPitch()}`);
 
   // Explicit unlocked mode still honors resetBehindYaw when requested
   const freeCam = new ThirdPersonCamera(16 / 9, () => 0, [], false, {

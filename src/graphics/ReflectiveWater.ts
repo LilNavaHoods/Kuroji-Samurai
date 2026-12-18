@@ -16,7 +16,7 @@ export interface ReflectiveWaterOptions {
   maxAnisotropy?: number;
 }
 
-const WATER_MIRROR_ASCII_RAMP = ' .:-=+oaeX8#HG@';
+const WATER_MIRROR_ASCII_RAMP = ' .:-=+oOaeX8#HG@';
 
 const DARK_WATER_REFLECTOR_SHADER = {
   uniforms: {
@@ -136,16 +136,23 @@ const DARK_WATER_REFLECTOR_SHADER = {
       return smoothstep(0.30, 0.54, raw);
     }
 
-    // Maps concentric ripple intensity [0..1] onto crisp dense glyphs: @, #, 8, X, =, +, .
+    // Maps concentric ripple intensity [0..1] onto crisp expanding characters: '.', 'o', 'O', '@'
     float selectRippleGlyphIndex(float intensity) {
-      if (uWaterGlyphCount >= 14.5) {
-        if (intensity >= 0.84) return 14.0; // '@'
-        if (intensity >= 0.70) return 11.0; // '#'
-        if (intensity >= 0.56) return 10.0; // '8'
-        if (intensity >= 0.42) return 9.0;  // 'X'
-        if (intensity >= 0.28) return 4.0;  // '='
-        if (intensity >= 0.16) return 5.0;  // '+'
+      if (uWaterGlyphCount >= 15.5) {
+        if (intensity >= 0.82) return 15.0; // '@' peak crest
+        if (intensity >= 0.62) return 7.0;  // 'O' upper crown
+        if (intensity >= 0.40) return 6.0;  // 'o' mid wave
+        if (intensity >= 0.22) return 1.0;  // '.' leading/trailing shimmer
         return 1.0;                         // '.'
+      }
+      if (uWaterGlyphCount >= 14.5) {
+        if (intensity >= 0.84) return 14.0;
+        if (intensity >= 0.70) return 11.0;
+        if (intensity >= 0.56) return 10.0;
+        if (intensity >= 0.42) return 9.0;
+        if (intensity >= 0.28) return 4.0;
+        if (intensity >= 0.16) return 5.0;
+        return 1.0;
       }
       // Fallback for shorter custom atlas strips
       float maxIdx = max(uWaterGlyphCount - 1.0, 1.0);
@@ -164,7 +171,7 @@ const DARK_WATER_REFLECTOR_SHADER = {
       if (shoreMask < 0.01) discard;
 
       // 2. Strict Monospace Character Grid Quantization over Pure #010204 Obsidian Black Mirror
-      // WATER_MIRROR_ASCII_RAMP = ' .:-=+oaeX8#HG@'
+      // WATER_MIRROR_ASCII_RAMP = ' .:-=+oOaeX8#HG@'
       vec2 cellScale = vec2(9.2, 6.2);
       vec2 charGrid = vWorldPos.xz * cellScale;
       vec2 cellId = floor(charGrid);
@@ -315,15 +322,31 @@ const DARK_WATER_REFLECTOR_SHADER = {
       float rB = evalRainRingCell(cellWorldXZ + vec2(3.7, -2.1), 0.82, 0.56, 19.3);
       float rainRipple = clamp((rA + rB * 0.7) * (0.4 + 0.6 * shoreMask), 0.0, 1.0);
 
-      // 5. Quantize EVERYTHING onto Pure Obsidian Black Mirror (#010204) + Crisp Monospace Glyphs
+      // 5. Quantize EVERYTHING onto Pure Obsidian Black Mirror (#010204) + Fresnel Planar ASCII + Close-Depth Bed
       vec3 waterCol = color;
 
-      // Filter dim ambient reflections so only bright lights, protagonist, and aura materialize as clean ASCII
-      float brightRefl = smoothstep(0.08, 0.72, reflLum);
-      float reflStrength = clamp(brightRefl * 1.32, 0.0, 1.0);
+      // View-dependent Fresnel term + close-distance riverbed ASCII reveal
+      vec3 viewDir = normalize(cameraPosition - vWorldPos);
+      float ndotv = clamp(viewDir.y, 0.0, 1.0);
+      float fresnel = mix(0.28, 0.94, pow(1.0 - ndotv, 2.8));
+      float closeDepthReveal = clamp(0.16 + 0.56 * exp(-vViewDist / 7.0), 0.12, 0.85);
+
+      // Subtle dark slate/teal submerged riverbed ASCII stones visible near shore/close range
+      float bedStone = vnoise(cellWorldXZ * 1.45 + 7.2) * 0.65 + vnoise(cellWorldXZ * 3.1 - 2.4) * 0.35;
+      float bedDepthMask = mix(0.32, 0.88, smoothstep(0.42, 0.92, noisyEdge)) * closeDepthReveal * (1.0 - fresnel * 0.45);
+      if (bedDepthMask > 0.10 && bedStone > 0.36) {
+        float bedIdx = bedStone > 0.72 ? 2.0 : 1.0; // ':' or '.'
+        float bedMask = sampleWaterGlyph(bedIdx, cellUv);
+        vec3 bedTint = mix(vec3(0.03, 0.07, 0.09), vec3(0.07, 0.13, 0.16), bedStone);
+        waterCol = mix(waterCol, bedTint, bedMask * bedDepthMask);
+      }
+
+      // Filter dim ambient reflections so bright lights, skyline, protagonist, and aura materialize as clean ASCII
+      float brightRefl = smoothstep(0.06, 0.68, reflLum);
+      float reflStrength = clamp(brightRefl * (0.85 + 0.72 * fresnel), 0.0, 1.0);
       float totalActorOrRefl = max(max(reflStrength, actorEnergy), actorAuraEnergy);
 
-      if (totalActorOrRefl > 0.06) {
+      if (totalActorOrRefl > 0.05) {
         float rowWave = 0.5 + 0.5 * sin(cellId.y * 0.9 - uTime * 2.4 + hash21(cellId) * 1.8);
         float isActor = step(reflStrength, actorEnergy);
         float isAuraOnly = step(max(reflStrength, actorEnergy), actorAuraEnergy);
@@ -347,12 +370,13 @@ const DARK_WATER_REFLECTOR_SHADER = {
         );
         vec3 glyphInk = mix(envReflCol, actorTint, isActor);
         glyphInk = mix(glyphInk, uAuraColor * 1.18, isAuraOnly);
-        float inkVis = clamp(0.38 + totalActorOrRefl * 0.70, 0.0, 1.0);
+        float fresnelVis = mix(0.68, 1.0, fresnel);
+        float inkVis = clamp((0.36 + totalActorOrRefl * 0.72) * mix(fresnelVis, 1.0, max(isActor, isAuraOnly)), 0.0, 1.0);
         waterCol = mix(waterCol, glyphInk * inkVis, reflMask);
       }
 
-      // Reinforced concentric ripple crown pass mapped directly to '@', '#', '8', 'X', '=', '+', '.'
-      float combinedRipples = clamp(footRippleEnergy * 1.38 + rainRipple * 0.24, 0.0, 1.0);
+      // Reinforced concentric ripple crown pass mapped across '.', 'o', 'O', '@', '.'
+      float combinedRipples = clamp(footRippleEnergy * 1.38 + rainRipple * 0.28, 0.0, 1.0);
       if (combinedRipples > 0.08) {
         float ripIdx = selectRippleGlyphIndex(combinedRipples);
         float ripMask = sampleWaterGlyph(ripIdx, cellUv);

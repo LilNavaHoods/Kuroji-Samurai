@@ -1,7 +1,6 @@
 import * as THREE from 'three';
-import { AmbientSoundscape } from './audio/AmbientSoundscape';
-import { InteractionSfx } from './audio/InteractionSfx';
-import { ProceduralAudioEngine } from './audio/ProceduralAudioEngine';
+import { SoundManager } from './audio/SoundManager';
+import { UiClickVariant } from './audio/InteractionSfx';
 import { EventBus, KurojiEventMap } from './core/EventBus';
 import {
   resolveSceneIdFromSearch,
@@ -51,6 +50,7 @@ export interface AsciiEngineHandle {
   toggleWireframe: () => void;
   updateHybridCalibration: (partial: Partial<HybridCalibrationState>) => void;
   resetHeroCamera: () => void;
+  playUiClick: (variant?: UiClickVariant) => void;
   dispose: () => void;
 }
 
@@ -70,10 +70,15 @@ export function mountAsciiEngine(container: HTMLElement): AsciiEngineHandle {
   const input = new InputManager();
   input.attach(window, renderer.webgl.domElement, document);
 
-  const audioEngine = new ProceduralAudioEngine();
-  audioEngine.bindUserGestureUnlock(window);
-  const ambientSoundscape = new AmbientSoundscape(audioEngine);
-  const interactionSfx = new InteractionSfx(audioEngine);
+  const soundManager = new SoundManager({ autoBindGestureUnlock: true });
+  const audioEngine = soundManager.engine;
+  const ambientSoundscape = soundManager.ambient;
+  const interactionSfx = soundManager.sfx;
+  if (typeof document !== 'undefined' && document.body) {
+    soundManager.bindUiClickSounds(document.body);
+  } else {
+    soundManager.bindUiClickSounds(container);
+  }
 
   let currentWorldSeed = resolveWorldSeedFromSearch(window.location.search, DEFAULT_WORLD_SEED);
 
@@ -90,6 +95,7 @@ export function mountAsciiEngine(container: HTMLElement): AsciiEngineHandle {
         isSoftwareGl: renderer.isSoftwareGl,
         input,
         eventBus,
+        interactionSfx,
       })
   );
   sceneManager.register(
@@ -255,19 +261,6 @@ export function mountAsciiEngine(container: HTMLElement): AsciiEngineHandle {
 
   const unsubChromaticPulse = eventBus.on('vfx:chromaticPulse', ({ strength, duration }) => {
     renderer.triggerChromaticPulse(strength, duration);
-  });
-
-  const unsubSurvivalSpellSfx = eventBus.on('combat:spellCast', (payload) => {
-    if (sceneManager.getActiveSceneId() !== 'survival') return;
-    if (payload.type === 'sword_slash' && payload.comboStep) {
-      interactionSfx.playSwordSlash(payload.comboStep);
-    } else if (payload.type === 'flame_curtain') {
-      interactionSfx.playFlameCurtainSfx();
-    } else if (payload.type === 'spirit_pillars') {
-      interactionSfx.playSpiritPillarsSfx();
-    } else if (payload.type === 'rune_nova') {
-      interactionSfx.playRuneNovaSfx();
-    }
   });
 
   const toggleAudioMute = (): void => {
@@ -684,9 +677,7 @@ export function mountAsciiEngine(container: HTMLElement): AsciiEngineHandle {
     window.removeEventListener('resize', handleResize);
     unsubAudioState();
     unsubChromaticPulse();
-    unsubSurvivalSpellSfx();
-    ambientSoundscape.dispose();
-    audioEngine.dispose();
+    soundManager.dispose();
     input.dispose();
     if (survivalHud) {
       survivalHud.dispose();
@@ -717,6 +708,7 @@ export function mountAsciiEngine(container: HTMLElement): AsciiEngineHandle {
     toggleWireframe,
     updateHybridCalibration,
     resetHeroCamera,
+    playUiClick: (variant) => soundManager.playUiClick(variant),
     dispose,
   };
 }

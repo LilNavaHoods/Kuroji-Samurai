@@ -38,6 +38,8 @@ import {
   getNextAuraPreset,
 } from '../graphics/EmissiveFxBuilder';
 import { GlyphAtlasGenerator, SurfaceAtlasBundle } from '../graphics/GlyphAtlasGenerator';
+import { DustAndSparksSystem } from '../graphics/DustAndSparksSystem';
+import { FakeShadowCaster, FakeShadowMap } from '../graphics/FakeShadowMap';
 import { AsciiWillOTheWisp, AtmosphericParticlesSystem } from '../graphics/GlyphParticleSystem';
 import { PlayerFollowGrassCarpet } from '../graphics/OrganicFoliageSystem';
 import { ProceduralTextureLibrary } from '../graphics/ProceduralTextureLibrary';
@@ -126,17 +128,32 @@ export class OpenWorldScene implements IGameScene {
   private readonly allySummon: AllySummonSystem;
   private readonly grassCarpet: PlayerFollowGrassCarpet;
   private readonly atmosphere: AtmosphericParticlesSystem;
+  private readonly dustAndSparks: DustAndSparksSystem;
   private readonly sanctuaryWisp: AsciiWillOTheWisp;
   private readonly companionWisp: AsciiWillOTheWisp;
 
   private readonly fog: THREE.FogExp2;
   private readonly hemiLight: THREE.HemisphereLight;
   private readonly moonLight: THREE.DirectionalLight;
+  private readonly fakeShadowMap: FakeShadowMap;
   private readonly dynamicLanterns: DynamicLanternSlot[] = [];
 
   // Pre-allocated scratch buffers (zero per-frame GC)
   private readonly nearbyObstaclesScratch: CylinderObstacle[] = [];
   private readonly cameraObstaclesScratch: CylinderObstacle[] = [];
+  private readonly fakeShadowCastersScratch: FakeShadowCaster[] = [];
+  private readonly fakeShadowDynamicPool: FakeShadowCaster[] = [];
+  private readonly fakeShadowAllyPosPool: Array<{ x: number; z: number }> = [];
+  private readonly fakeShadowAllyPosOut: Array<{ x: number; z: number }> = [];
+  private readonly fakeShadowPlayerCaster: FakeShadowCaster = {
+    x: 0,
+    z: 0,
+    radius: 0.95,
+    opacity: 0.65,
+    height: 1.8,
+  };
+  private readonly moonDirNormalized = new THREE.Vector3(-22, 34, -18).normalize();
+  private fakeShadowUpdateTimer = 0;
   private readonly nearbyLanternsScratch: Array<{
     x: number;
     y: number;
@@ -210,30 +227,18 @@ export class OpenWorldScene implements IGameScene {
 
     this.scene = new THREE.Scene();
     this.scene.background = new THREE.Color(0x060d14);
-    this.fog = new THREE.FogExp2(0x060d14, 0.0042);
+    this.fog = new THREE.FogExp2(0x060d14, 0.0155);
     this.scene.fog = this.fog;
 
     // 1. Deterministic Heightfield
     this.heightfield = new TerrainHeightfield(this.worldSeed);
 
     // 2. Nocturnal Moonlight & Light Registry
-    this.hemiLight = new THREE.HemisphereLight(0x7eb2dc, 0x1c2c26, 1.18);
+    this.hemiLight = new THREE.HemisphereLight(0x7eb2dc, 0x1c2c26, 0.62);
     this.scene.add(this.hemiLight);
 
-    this.moonLight = new THREE.DirectionalLight(0xd4ebff, 2.25);
+    this.moonLight = new THREE.DirectionalLight(0xd4ebff, 1.25);
     this.moonLight.position.set(-22, 34, -18);
-    if (!options.isSoftwareGl) {
-      this.moonLight.castShadow = true;
-      this.moonLight.shadow.mapSize.set(2048, 2048);
-      this.moonLight.shadow.camera.near = 2;
-      this.moonLight.shadow.camera.far = 128;
-      const d = 46;
-      this.moonLight.shadow.camera.left = -d;
-      this.moonLight.shadow.camera.right = d;
-      this.moonLight.shadow.camera.top = d;
-      this.moonLight.shadow.camera.bottom = -d;
-      this.moonLight.shadow.bias = -0.0007;
-    }
     this.scene.add(this.moonLight);
     this.scene.add(this.moonLight.target);
 
@@ -247,9 +252,16 @@ export class OpenWorldScene implements IGameScene {
     this.pbrTextures = new ProceduralTextureLibrary({ maxAnisotropy: maxAniso, size: 512 });
 
     this.lightRegistry = new SceneLightRegistry();
-    this.lightRegistry.setDirectionalLight(new THREE.Vector3(-22, 34, -18), 0xd4ebff, 2.25);
-    this.lightRegistry.setHemisphereLight(0x7eb2dc, 0x1c2c26, 1.18);
-    this.lightRegistry.setFog(0x060d14, 0.0042);
+    this.lightRegistry.setDirectionalLight(new THREE.Vector3(-22, 34, -18), 0xd4ebff, 1.25);
+    this.lightRegistry.setHemisphereLight(0x7eb2dc, 0x1c2c26, 0.62);
+    this.lightRegistry.setFog(0x060d14, 0.0155);
+
+    this.fakeShadowMap = new FakeShadowMap(256, 64.0);
+    this.lightRegistry.setFakeShadowMap(
+      this.fakeShadowMap.texture,
+      this.fakeShadowMap.center,
+      this.fakeShadowMap.extent
+    );
 
     // Dynamic warm lantern pool synced to both Three.js lights and SceneLightRegistry
     for (let i = 0; i < MAX_DYNAMIC_LANTERN_LIGHTS; i++) {
@@ -359,17 +371,45 @@ export class OpenWorldScene implements IGameScene {
           ev.heavy ? 12 : 7,
           palette
         );
+        this.dustAndSparks.emitImpactSparks(ev.x, ev.y + 0.9, ev.z, {
+          count: ev.heavy ? 20 : 12,
+          palette,
+          directionYaw: this.movement.yaw,
+          spread: 1.05,
+          speedMin: ev.heavy ? 4.4 : 3.2,
+          speedMax: ev.heavy ? 9.6 : 7.4,
+        });
       },
-      onEnemyKilled: () => {
+      onEnemyKilled: (ev) => {
         this.interactionSfx?.playEnemyDissolveSfx();
         this.thirdPersonCamera.addShake(0.16, 0.22);
+        this.dustAndSparks.emitImpactSparks(ev.x, ev.y + 0.85, ev.z, {
+          count: 26,
+          palette: 'crimson',
+          speedMin: 3.4,
+          speedMax: 8.8,
+          upwardBias: 3.6,
+        });
       },
       onEnemyAttackExecute: (enemy) => {
         if (enemy.archetype === 'iron_juggernaut') {
           this.interactionSfx?.playJuggernautSlamSfx();
           this.thirdPersonCamera.addShake(0.14, 0.2);
+          this.dustAndSparks.emitImpactSparks(enemy.x, enemy.y + 0.2, enemy.z, {
+            count: 24,
+            palette: 'gold',
+            speedMin: 4.5,
+            speedMax: 9.8,
+            upwardBias: 3.2,
+          });
         } else if (enemy.archetype === 'void_channeler') {
           this.interactionSfx?.playChannelerCastSfx();
+          this.dustAndSparks.emitImpactSparks(enemy.x, enemy.y + 1.1, enemy.z, {
+            count: 14,
+            palette: 'violet',
+            speedMin: 2.8,
+            speedMax: 6.4,
+          });
         } else {
           this.interactionSfx?.playSwordSlash(2);
         }
@@ -378,6 +418,12 @@ export class OpenWorldScene implements IGameScene {
         if (ev.perfectDodge) {
           this.survival.rewardPerfectDodge(24);
           this.interactionSfx?.playPerfectDodgeSfx();
+          this.dustAndSparks.emitImpactSparks(ev.x, ev.y + 1.0, ev.z, {
+            count: 18,
+            palette: 'steel',
+            speedMin: 3.8,
+            speedMax: 8.2,
+          });
           this.eventBus.emit('interaction:feedback', {
             message: 'ESQUIVA PERFEITA · +24 STAMINA',
           });
@@ -397,6 +443,12 @@ export class OpenWorldScene implements IGameScene {
         if (dealt <= 0) return;
         this.interactionSfx?.playPlayerHurtSfx();
         this.thirdPersonCamera.addShake(0.16, 0.24);
+        this.dustAndSparks.emitImpactSparks(ev.x, ev.y + 1.0, ev.z, {
+          count: 14,
+          palette: 'crimson',
+          speedMin: 3.0,
+          speedMax: 7.2,
+        });
         const remaining = this.survival.vitals.getHealth();
         this.eventBus.emit('combat:playerDamaged', {
           amount: dealt,
@@ -471,9 +523,25 @@ export class OpenWorldScene implements IGameScene {
       onNovaDetonate: () => {
         this.thirdPersonCamera.addShake(0.28, 0.36);
         this.eventBus.emit('vfx:chromaticPulse', { strength: 0.015, duration: 0.34 });
+        const p = this.movement.position;
+        this.dustAndSparks.emitImpactSparks(p.x, p.y + 0.5, p.z, {
+          count: 34,
+          palette: 'violet',
+          speedMin: 5.2,
+          speedMax: 11.4,
+          upwardBias: 4.2,
+        });
       },
       onPillarImpact: () => {
         this.thirdPersonCamera.addShake(0.08, 0.11);
+        const p = this.movement.position;
+        this.dustAndSparks.emitImpactSparks(p.x + Math.sin(this.movement.yaw) * 3.0, p.y + 0.25, p.z + Math.cos(this.movement.yaw) * 3.0, {
+          count: 14,
+          palette: 'cyan',
+          speedMin: 3.6,
+          speedMax: 7.8,
+          upwardBias: 3.6,
+        });
       },
     });
     this.scene.add(this.spellVfx.group);
@@ -560,15 +628,15 @@ export class OpenWorldScene implements IGameScene {
       },
     });
 
-    // 5b. 1-DC Toroidal Player-Follow Dense Moss-Green Grass Carpet (~24.6×24.6m continuous carpet)
+    // 5b. 1-DC Toroidal Player-Follow Dense Moss-Green Grass Carpet (~32×32m continuous carpet)
     this.grassCarpet = new PlayerFollowGrassCarpet({
       lightRegistry: this.lightRegistry,
       foliageAtlas: this.foliageAtlas,
-      gridSide: options.isSoftwareGl ? 36 : 56,
-      cellSpacing: 0.44,
+      gridSide: options.isSoftwareGl ? 40 : 64,
+      cellSpacing: 0.50,
       seed: this.heightfield.seed + 2311,
-      baseColorHex: 0x1a301e,
-      tipColorHex: 0x7aa362,
+      baseColorHex: 0x0b1610,
+      tipColorHex: 0x3b5932,
       getHeight: (x, z) => this.heightfield.getHeight(x, z),
       isExcluded: (x, z) => {
         const s = this.heightfield.sampleTerrainInto(x, z, this.grassSampleScratch);
@@ -585,19 +653,32 @@ export class OpenWorldScene implements IGameScene {
     this.lightRegistry.setPlayerWorldPosition(spawnX, spawnY, spawnZ);
     this.scene.add(this.grassCarpet.mesh);
 
-    // 6. Subtle Slanted Character Rain & Spores following the player
+    // 6. Subtle Slanted Character Rain, Spores & Floating Dust Motes / Impact Sparks following the player
     this.atmosphere = new AtmosphericParticlesSystem({
       foliageAtlas: this.foliageAtlas,
       rainCount: options.isSoftwareGl ? 160 : 320,
       rainAreaRadius: 24.0,
       rainHeight: 16.0,
       sporeCount: options.isSoftwareGl ? 24 : 48,
-      sporeAnchor: new THREE.Vector3(spawnX, spawnY + 2.4, spawnZ - 4.0),
+      sporeAnchor: new THREE.Vector3(0, 2.4, -4.0),
       sporeRadius: 10.0,
       seed: this.heightfield.seed + 1409,
     });
+    this.atmosphere.group.position.set(spawnX, spawnY, spawnZ);
     this.atmosphere.setRainIntensity(0.25);
     this.scene.add(this.atmosphere.group);
+
+    this.dustAndSparks = new DustAndSparksSystem({
+      dustCount: options.isSoftwareGl ? 72 : 148,
+      dustHalfExtent: 16.5,
+      dustHeightSpan: 6.8,
+      maxSparks: options.isSoftwareGl ? 96 : 192,
+      groundHeightSampler: (x, z) => this.heightfield.getHeight(x, z),
+      seed: this.heightfield.seed + 4409,
+      maxAnisotropy: maxAniso,
+    });
+    this.dustAndSparks.setFocusPosition(spawnX, spawnY, spawnZ);
+    this.scene.add(this.dustAndSparks.group);
 
     // 6b. Dynamic ASCII Will-o'-the-Wisps (sanctuary clearing + gentle player companion)
     this.sanctuaryWisp = new AsciiWillOTheWisp({
@@ -686,6 +767,16 @@ export class OpenWorldScene implements IGameScene {
         this.interactionSfx?.playLanding(inWater ? 'water' : sample.surfaceType, impactSpeed);
         if (inWater) {
           this.chunkManager.triggerWaterRipple(x, z, this.lastElapsedTime, 1.48, 0.03);
+        } else if (impactSpeed > 4.2) {
+          this.dustAndSparks.emitImpactSparks(x, y + 0.08, z, {
+            count: Math.min(16, Math.round(impactSpeed * 1.4)),
+            palette: 'gold',
+            speedMin: 1.8,
+            speedMax: 4.8,
+            upwardBias: 1.9,
+            lifeMin: 0.18,
+            lifeMax: 0.36,
+          });
         }
       }),
       this.eventBus.on('player:attack', ({ step }) => {
@@ -694,8 +785,19 @@ export class OpenWorldScene implements IGameScene {
           this.abilityStimulusTimer = Math.max(this.abilityStimulusTimer, 0.75);
         }
       }),
-      this.eventBus.on('player:dash', () => {
+      this.eventBus.on('player:dash', ({ x, y, z, dirX, dirZ }) => {
         this.interactionSfx?.playDashWhoosh();
+        this.dustAndSparks.emitImpactSparks(x, y + 0.45, z, {
+          count: 10,
+          palette: 'steel',
+          directionYaw: Math.atan2(-dirX, -dirZ),
+          spread: 0.85,
+          speedMin: 2.2,
+          speedMax: 5.4,
+          upwardBias: 1.6,
+          lifeMin: 0.16,
+          lifeMax: 0.32,
+        });
       }),
       this.eventBus.on('dialogue:changed', ({ dialogue }) => {
         if (!dialogue && this.activeDialogue) {
@@ -1012,6 +1114,7 @@ export class OpenWorldScene implements IGameScene {
     this.sanctuaryWisp.setWireframe(isWire);
     this.companionWisp.setWireframe(isWire);
     this.atmosphere.setWireframe(isWire);
+    this.dustAndSparks.setWireframe(isWire);
   }
 
   public setTileDensity(multiplier: number): void {
@@ -1203,6 +1306,28 @@ export class OpenWorldScene implements IGameScene {
     out.push(slot);
   }
 
+  private pushDynamicShadowCaster(
+    x: number,
+    z: number,
+    radius: number,
+    opacity: number,
+    height: number,
+    poolIdx: number
+  ): number {
+    let slot = this.fakeShadowDynamicPool[poolIdx];
+    if (!slot) {
+      slot = { x: 0, z: 0, radius: 1, opacity: 0.5, height: 1.7 };
+      this.fakeShadowDynamicPool.push(slot);
+    }
+    slot.x = x;
+    slot.z = z;
+    slot.radius = radius;
+    slot.opacity = opacity;
+    slot.height = height;
+    this.fakeShadowCastersScratch.push(slot);
+    return poolIdx + 1;
+  }
+
   private emitMinimapSnapshot(
     playerX: number,
     playerZ: number,
@@ -1308,11 +1433,6 @@ export class OpenWorldScene implements IGameScene {
     this.lightRegistry.setPlayerWorldPosition(pos.x, pos.y, pos.z);
     const terrainSample = this.heightfield.sampleTerrainInto(pos.x, pos.z, this.terrainSampleScratch);
 
-    // Keep moonlight shadow frustum centered on the moving player
-    this.moonLight.position.set(pos.x - 22, pos.y + 34, pos.z - 18);
-    this.moonLight.target.position.set(pos.x, pos.y, pos.z);
-    this.moonLight.target.updateMatrixWorld();
-
     const horizSpeedNow = Math.hypot(this.movement.velocity.x, this.movement.velocity.z);
     this.chunkManager.setPlayerWaterState(
       pos.x,
@@ -1322,8 +1442,17 @@ export class OpenWorldScene implements IGameScene {
       horizSpeedNow,
       this.player.getWeaponCombatIntensity()
     );
-    this.chunkManager.update(dt, elapsedTime, pos.x, pos.y, pos.z);
+    this.chunkManager.update(
+      dt,
+      elapsedTime,
+      pos.x,
+      pos.y,
+      pos.z,
+      this.movement.velocity.x,
+      this.movement.velocity.z
+    );
     this.grassCarpet.setPlayerPosition(pos.x, pos.y, pos.z);
+    this.grassCarpet.setPlayerVelocity(this.movement.velocity.x, this.movement.velocity.z);
     this.grassCarpet.update(dt, elapsedTime);
     this.wadeSplashCooldown = Math.max(0, this.wadeSplashCooldown - dt);
     if ((terrainSample.waterDepth > 0.02 || pos.y <= OPEN_WORLD_WATER_LEVEL + 0.12) && this.movement.grounded) {
@@ -1431,6 +1560,76 @@ export class OpenWorldScene implements IGameScene {
     this.companionWisp.setFollowTarget(pos.x, pos.y + 2.35, pos.z);
     this.sanctuaryWisp.update(dt, elapsedTime);
     this.companionWisp.update(dt, elapsedTime);
+
+    this.fakeShadowUpdateTimer -= dt;
+    if (this.fakeShadowUpdateTimer <= 0) {
+      this.fakeShadowUpdateTimer = 0.066;
+      const shadowRange = 34.0;
+      const shadowRangeSq = shadowRange * shadowRange;
+      this.chunkManager.collectFakeShadowCasters(
+        pos.x,
+        pos.z,
+        shadowRange,
+        this.fakeShadowCastersScratch
+      );
+
+      this.fakeShadowPlayerCaster.x = pos.x;
+      this.fakeShadowPlayerCaster.z = pos.z;
+      this.fakeShadowCastersScratch.push(this.fakeShadowPlayerCaster);
+
+      let poolIdx = 0;
+      this.allySummon.collectActivePositions(
+        pos.x,
+        pos.z,
+        shadowRangeSq,
+        this.fakeShadowAllyPosPool,
+        this.fakeShadowAllyPosOut
+      );
+      for (let i = 0; i < this.fakeShadowAllyPosOut.length; i++) {
+        const a = this.fakeShadowAllyPosOut[i];
+        poolIdx = this.pushDynamicShadowCaster(a.x, a.z, 0.85, 0.55, 1.7, poolIdx);
+      }
+
+      const enemies = this.enemySystem.combat.enemies;
+      for (let i = 0; i < enemies.length; i++) {
+        const e = enemies[i];
+        if (!e.active) continue;
+        const dx = e.x - pos.x;
+        const dz = e.z - pos.z;
+        if (dx * dx + dz * dz <= shadowRangeSq) {
+          poolIdx = this.pushDynamicShadowCaster(e.x, e.z, 0.85, 0.55, 1.75, poolIdx);
+        }
+      }
+
+      for (let i = 0; i < allNpcs.length; i++) {
+        const npc = allNpcs[i];
+        const dx = npc.snapshot.x - pos.x;
+        const dz = npc.snapshot.z - pos.z;
+        if (dx * dx + dz * dz <= shadowRangeSq) {
+          poolIdx = this.pushDynamicShadowCaster(
+            npc.snapshot.x,
+            npc.snapshot.z,
+            0.78,
+            0.50,
+            1.7,
+            poolIdx
+          );
+        }
+      }
+
+      this.fakeShadowMap.update(
+        pos.x,
+        pos.z,
+        this.moonDirNormalized,
+        this.fakeShadowCastersScratch
+      );
+      this.lightRegistry.setFakeShadowMap(
+        this.fakeShadowMap.texture,
+        this.fakeShadowMap.center,
+        this.fakeShadowMap.extent
+      );
+    }
+
     this.lightRegistry.update(dt, elapsedTime);
     this.moonLight.color.copy(this.lightRegistry.dirLightColor);
     this.hemiLight.color.copy(this.lightRegistry.hemiSkyColor);
@@ -1439,6 +1638,12 @@ export class OpenWorldScene implements IGameScene {
 
     this.atmosphere.group.position.set(pos.x, pos.y, pos.z);
     this.atmosphere.update(dt, elapsedTime);
+    this.dustAndSparks.setFocusPosition(pos.x, pos.y, pos.z);
+    this.dustAndSparks.setWindVelocity(
+      this.currentWindSpeed * 0.6,
+      this.currentWindSpeed * 0.28
+    );
+    this.dustAndSparks.update(dt, elapsedTime);
 
     // Emit topographic minimap snapshot at ~6.6 Hz (0.15s) with zero per-frame allocations
     this.minimapEmitTimer -= dt;
@@ -1547,12 +1752,14 @@ export class OpenWorldScene implements IGameScene {
     this.sanctuaryWisp.dispose();
     this.companionWisp.dispose();
     this.atmosphere.dispose();
+    this.dustAndSparks.dispose();
     this.materialFactory.dispose();
     this.pbrTextures.dispose();
     this.surfaceBundle.dispose();
     this.spellAtlas.dispose();
     this.foliageAtlas.dispose();
     this.atlas.dispose();
+    this.fakeShadowMap.dispose();
     this.lightRegistry.dispose();
     this.scene.clear();
   }

@@ -76,6 +76,10 @@ uniform float uCameraFadeEnabled;
 uniform vec3 uPlayerWorldPos;
 uniform float uFadeRadius;
 
+uniform sampler2D uFakeShadowMap;
+uniform vec2 uFakeShadowCenter;
+uniform float uFakeShadowExtent;
+
 varying vec2 vUv;
 varying vec3 vWorldPos;
 varying vec3 vWorldNormal;
@@ -130,6 +134,16 @@ float terrainOrganicNoise(vec2 wp) {
   float n1 = valueNoise2D(wp * 0.34);
   float n2 = valueNoise2D(wp * 1.15 + vec2(13.7, 29.1));
   return n1 * 0.64 + n2 * 0.36;
+}
+
+float sampleFakeShadow(vec2 worldXZ) {
+  vec2 rel = (worldXZ - uFakeShadowCenter) / max(uFakeShadowExtent, 0.001);
+  vec2 suv = rel + 0.5;
+  float edgeDist = max(abs(rel.x), abs(rel.y));
+  float borderMask = 1.0 - smoothstep(0.42, 0.50, edgeDist);
+  if (borderMask <= 0.001) return 1.0;
+  float s = texture2D(uFakeShadowMap, clamp(suv, vec2(0.004), vec2(0.996))).r;
+  return mix(1.0, s, borderMask);
 }
 
 // Analytic cotangent-frame normal perturbation via screen-space derivatives (no tangent buffer needed)
@@ -252,9 +266,15 @@ void main() {
   float specDir = pow(max(dot(N, Hdir), 0.0), mix(18.0, 38.0, 1.0 - roughSample)) * wetFactor;
   vec3 specLight = uDirLightColor * specDir * 0.52;
 
-  // 2. Nocturnal Hemisphere Ambient Fill
+  // 2. Nocturnal Hemisphere Ambient Fill + Projected Fake Shadow Modulation
   float hemiMix = N.y * 0.5 + 0.5;
   vec3 ambientLight = mix(uHemiGroundColor, uHemiSkyColor, hemiMix) * uHemiIntensity;
+
+  float fakeShadow = sampleFakeShadow(vWorldPos.xz);
+  float shadowMul = mix(0.28, 1.0, fakeShadow);
+  ambientLight *= shadowMul;
+  directLight *= shadowMul;
+  specLight *= shadowMul;
 
   // Wet reflective flagstone puddle mask (smooth wet pools catch warm braziers & cyan/violet spells)
   float puddleMask = 0.0;
@@ -268,7 +288,7 @@ void main() {
       vec3 puddleN = normalize(mix(N, vec3(0.0, 1.0, 0.0), 0.78));
       vec3 puddleHdir = normalize(Ldir + V);
       float moonPuddleSpec = pow(max(dot(puddleN, puddleHdir), 1e-4), 76.0);
-      puddleReflectSum += uDirLightColor * moonPuddleSpec * 0.42 * puddleMask;
+      puddleReflectSum += uDirLightColor * moonPuddleSpec * 0.42 * puddleMask * shadowMul;
     }
   }
 
@@ -472,31 +492,36 @@ void main() {
     materialUnderlay = min(materialUnderlay, vec3(underlayCap));
   }
 
-  // Break up regular dot-grid repetition on dark open-world ground while preserving crisp stone pavers
+  // Continuous world-space ASCII terrain texture with readable organic luminance floor
   float terrainBreakup = 0.0;
-  if (uMappingMode > 0.5 && uMappingMode < 1.5 && uLumScale < 0.42) {
+  float terrainFloorLuma = 0.0;
+  if (uMappingMode > 0.5 && uMappingMode < 1.5 && uLumScale < 0.45) {
     float org = terrainOrganicNoise(vWorldPos.xz);
     float micro = hash21(cellId + floor(vWorldPos.xz * 0.5));
-    terrainBreakup = (org - 0.56) * 0.44 + (micro - 0.5) * 0.18;
+    terrainBreakup = (org - 0.50) * 0.16 + (micro - 0.5) * 0.08;
+    terrainFloorLuma = mix(0.07, 0.15, fakeShadow) * (0.65 + 0.35 * org);
   }
 
   // Calibrated luminance respects PBR albedo contrast + specular glint + soft highlight knee + fold relief
   vec3 glyphLitSurface = litSurface + metallicHighlight * 0.42 + specLight * 0.32;
   float rawLuma = dot(glyphLitSurface, vec3(0.2126, 0.7152, 0.0722));
   float kneeLuma = uClothFolds > 0.0001 ? rawLuma / (1.0 + rawLuma * 0.30) : rawLuma;
-  float warmBoost = clamp(warmEnergy * 0.24, 0.0, 0.28);
+  float warmBoost = clamp(warmEnergy * 0.48, 0.0, 0.52);
   float reliefBoost = edgeRelief * 0.32 * (0.38 + 0.62 * clarity);
   float foldLumaShift = uClothFolds > 0.0001 ? (foldCrestPos * 0.24 - foldTrough * 0.52) * uFoldContrast : 0.0;
   float baseCalibrated = pow(max(kneeLuma, 1e-4), uGamma) * uContrast;
-  float calibratedLuma = clamp(
-    mix(baseCalibrated * 0.86, baseCalibrated + warmBoost + reliefBoost, 0.50 + 0.50 * clarity) +
-      foldLumaShift +
-      polarWeave +
-      odoshiMod +
-      terrainBreakup +
-      cellNoise,
-    0.0,
-    1.0
+  float calibratedLuma = max(
+    terrainFloorLuma,
+    clamp(
+      mix(baseCalibrated * 0.86, baseCalibrated + warmBoost + reliefBoost, 0.50 + 0.50 * clarity) +
+        foldLumaShift +
+        polarWeave +
+        odoshiMod +
+        terrainBreakup +
+        cellNoise,
+      0.0,
+      1.0
+    )
   );
 
   // Micro-dither Bayer 4x4 over calibratedLuma for silky shadow transitions on walls & ground

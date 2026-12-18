@@ -7,7 +7,9 @@ import {
   stepWeaponCombatStance,
   WEAPON_COMBAT_HOLD_SECONDS,
 } from '../gameplay/player/PlayerStateMachine';
+import * as THREE from 'three';
 import { DEFAULT_BLOOM_CONFIG, wrapToroidalCoord } from './asciiMath';
+import { FakeShadowMap } from './FakeShadowMap';
 
 test('DEFAULT_BLOOM_CONFIG stays within calibrated selective-bloom bounds (zero hat blowout)', () => {
   assert.ok(
@@ -72,26 +74,26 @@ test('wrapToroidalCoord maps every slot bijectively inside centered window acros
   }
 });
 
-test('GAME_CONFIG.camera uses ARPG telephoto isometric framing with 16m-44m zoom and 0.64-0.86 dynamic pitch', () => {
+test('GAME_CONFIG.camera uses ARPG telephoto isometric framing with 16m-44m zoom and 0.66-0.785 dynamic pitch', () => {
   assert.equal(GAME_CONFIG.defaultScene, 'openworld');
   assert.equal(GAME_CONFIG.camera.isometricLocked, true);
   assert.equal(GAME_CONFIG.camera.distance, 28.0);
   assert.equal(GAME_CONFIG.camera.minDistance, 16.0);
   assert.equal(GAME_CONFIG.camera.maxDistance, 44.0);
-  assert.equal(GAME_CONFIG.camera.minPitch, 0.64);
-  assert.equal(GAME_CONFIG.camera.maxPitch, 0.86);
-  assert.equal(GAME_CONFIG.camera.fixedPitch, 0.78);
-  assert.equal(GAME_CONFIG.camera.baseFov, 27);
+  assert.equal(GAME_CONFIG.camera.minPitch, 0.66);
+  assert.equal(GAME_CONFIG.camera.maxPitch, 0.785);
+  assert.equal(GAME_CONFIG.camera.fixedPitch, 0.74);
+  assert.equal(GAME_CONFIG.camera.baseFov, 34);
 });
 
-test('Module 02 Tilt-Shift DoF, underlayCap lift, Bayer 4x4 micro-dither, and micro-ASCII scale are configured', () => {
+test('Module 02 crisp DoF-free ASCII output, underlayCap lift, Bayer 4x4 micro-dither, and micro-ASCII scale are configured', () => {
   const graphicsDir = path.resolve(process.cwd(), 'src/graphics');
   const rendererSrc = fs.readFileSync(path.join(graphicsDir, 'Renderer.ts'), 'utf8');
   const fragSrc = fs.readFileSync(path.join(graphicsDir, 'shaders/asciiSurface.frag.glsl'), 'utf8');
   const matSrc = fs.readFileSync(path.join(graphicsDir, 'AsciiSurfaceMaterial.ts'), 'utf8');
 
-  // Renderer Tilt-Shift DoF uniforms, default config & 4-tap blur
-  assert.ok(rendererSrc.includes('dofStrength: 0.34'));
+  // Renderer crisp viewport ASCII (Tilt-Shift blur disabled)
+  assert.ok(rendererSrc.includes('dofStrength: 0.0'));
   assert.ok(rendererSrc.includes('uDofFocusY: { value: 0.48 }'));
   assert.ok(rendererSrc.includes('uDofBandWidth: { value: 0.24 }'));
   assert.ok(rendererSrc.includes('uResolution: { value: new THREE.Vector2(1, 1) }'));
@@ -100,7 +102,7 @@ test('Module 02 Tilt-Shift DoF, underlayCap lift, Bayer 4x4 micro-dither, and mi
   // Surface ASCII shader underlayCap, solidFillWeight, terrainBreakup & Bayer micro-dither
   assert.ok(fragSrc.includes('float solidFillWeight = effZoneId > 0.5 ? 0.18 : 0.14;'));
   assert.ok(fragSrc.includes('float underlayCap = effZoneId > 0.5 ? 0.36 : 0.24;'));
-  assert.ok(fragSrc.includes('uLumScale < 0.42'));
+  assert.ok(fragSrc.includes('uLumScale < 0.45'));
   assert.ok(fragSrc.includes('calibratedLuma = clamp(calibratedLuma + (bayer4x4(cellId) - 0.5) * 0.12, 0.0, 1.0);'));
 
   // Fine Micro-ASCII presets
@@ -109,4 +111,29 @@ test('Module 02 Tilt-Shift DoF, underlayCap lift, Bayer 4x4 micro-dither, and mi
   assert.ok(matSrc.includes('triplanarScale: 10.0'));
   assert.ok(matSrc.includes('baseColor: 0x4c6858'));
   assert.ok(matSrc.includes('underlayColor: 0x0b1612'));
+});
+
+test('FakeShadowMap updates safely and SceneLightRegistry wires fake shadow uniforms', () => {
+  const shadowMap = new FakeShadowMap(128, 64.0);
+  const lightDir = new THREE.Vector3(-0.4, 0.8, 0.35).normalize();
+  shadowMap.update(12.5, -8.25, lightDir, [
+    { x: 12.5, z: -8.25, radius: 1.0, opacity: 0.65, height: 1.8 },
+    { x: 16.0, z: -4.0, radius: 3.2, opacity: 0.72, height: 5.5 },
+  ]);
+
+  assert.equal(shadowMap.center.x, 12.5);
+  assert.equal(shadowMap.center.y, -8.25);
+  assert.equal(shadowMap.extent, 64.0);
+  assert.ok(shadowMap.texture instanceof THREE.Texture);
+  assert.equal(shadowMap.texture.flipY, false);
+  assert.equal(shadowMap.texture.generateMipmaps, false);
+
+  const graphicsDir = path.resolve(process.cwd(), 'src/graphics');
+  const matSrc = fs.readFileSync(path.join(graphicsDir, 'AsciiSurfaceMaterial.ts'), 'utf8');
+  assert.ok(matSrc.includes('setFakeShadowMap('));
+  assert.ok(matSrc.includes('uFakeShadowMap'));
+  assert.ok(matSrc.includes('uFakeShadowCenter'));
+  assert.ok(matSrc.includes('uFakeShadowExtent'));
+
+  shadowMap.dispose();
 });

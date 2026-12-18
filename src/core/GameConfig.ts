@@ -108,21 +108,21 @@ export const GAME_CONFIG = {
     maxDistance: 44.0,     // Visão tática do mapa ao redor (Diablo 4 / PoE 2 / BG3)
     heightOffset: 1.15,
     lookAtHeightOffset: 1.05,
-    minPitch: 0.64,
-    maxPitch: 0.86,
+    minPitch: 0.66,        // ~37.8° close-up pitch
+    maxPitch: 0.785,       // ~45.0° tactical isometric pitch
     mouseSensitivity: 0.0,
     positionDamping: 7.5,  // Seguir sedoso com leve inércia cinematográfica
     targetDamping: 10.5,
     collisionPadding: 0.45,
     groundClearance: 1.6,
-    baseFov: 27,           // Telefoto baixo: elimina distorção de perspectiva (efeito 2D->3D)
+    baseFov: 34,           // Telefoto suave (32°–38°): leitura clara de profundidade sem distorção
     runFovBoost: 1.2,
     dashFovBoost: 2.0,
     lookAheadDistance: 3.4, // Antecipa o terreno na direção do caminhar
     terrainRaySamples: 6,
     isometricLocked: true,
     fixedYaw: Math.PI * 0.25,
-    fixedPitch: 0.78,      // ~44.7° (ângulo isométrico clássico ARPG)
+    fixedPitch: 0.74,      // ~42.4° (ângulo isométrico elevado ARPG)
   } satisfies ThirdPersonCameraConfig,
   survival: {
     initialHealth: 100,

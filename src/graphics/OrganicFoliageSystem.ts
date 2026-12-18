@@ -101,6 +101,9 @@ function makeLightUniforms(lightRegistry: SceneLightRegistry) {
     uPointLightDecay: { value: new Float32Array(MAX_SURFACE_POINT_LIGHTS).fill(1.5) },
     uFogColor: { value: lightRegistry.fogColor.clone() },
     uFogDensity: { value: lightRegistry.fogDensity },
+    uFakeShadowMap: { value: lightRegistry.fakeShadowTexture },
+    uFakeShadowCenter: { value: lightRegistry.fakeShadowCenter.clone() },
+    uFakeShadowExtent: { value: lightRegistry.fakeShadowExtent },
   };
 }
 
@@ -166,15 +169,34 @@ const CHAR_GRASS_VERT = /* glsl */ `
   uniform float uBladeScale;
   uniform float uMaxDistance;
   uniform vec3 uPlayerPos;
+  uniform vec2 uPlayerVelXZ;
   uniform float uPlayerDeflectRadius;
   uniform float uCarpetFadeRadius;
 
   varying vec2 vUv;
   varying float vHeightT;
   varying float vSeed;
+  varying float vMacroPatch;
   varying vec3 vWorldPos;
   varying vec3 vInstanceColor;
   varying float vViewDist;
+
+  float hash21(vec2 p) {
+    vec3 p3 = fract(vec3(p.xyx) * 0.1031);
+    p3 += dot(p3, p3.yzx + 33.33);
+    return fract((p3.x + p3.y) * p3.z);
+  }
+
+  float valueNoise2D(vec2 p) {
+    vec2 i = floor(p);
+    vec2 f = fract(p);
+    vec2 u = f * f * (3.0 - 2.0 * f);
+    float a = hash21(i);
+    float b = hash21(i + vec2(1.0, 0.0));
+    float c = hash21(i + vec2(0.0, 1.0));
+    float d = hash21(i + vec2(1.0, 1.0));
+    return mix(mix(a, b, u.x), mix(c, d, u.x), u.y);
+  }
 
   void main() {
     vUv = uv;
@@ -201,6 +223,7 @@ const CHAR_GRASS_VERT = /* glsl */ `
       vWorldPos = worldBase;
       vInstanceColor = instCol;
       vSeed = 0.0;
+      vMacroPatch = 0.5;
       gl_Position = vec4(2.0, 2.0, 2.0, 1.0);
       return;
     }
@@ -210,6 +233,12 @@ const CHAR_GRASS_VERT = /* glsl */ `
     #endif
 
     vSeed = fract(tuftSeed + aCardParams.z * 0.371);
+
+    // Deterministic 2-scale biome macro noise in world XZ
+    float n1 = valueNoise2D(worldBase.xz * 0.11);
+    float n2 = valueNoise2D(worldBase.xz * 0.29 + vec2(17.3, -9.1));
+    float macroPatch = clamp(n1 * 0.68 + n2 * 0.32, 0.0, 1.0);
+    vMacroPatch = macroPatch;
 
     // Cylindrical Y-axis billboard right vector so every character stays upright and legible from any angle
     vec3 camRightXZ = vec3(viewMatrix[0][0], 0.0, viewMatrix[2][0]);
@@ -234,12 +263,15 @@ const CHAR_GRASS_VERT = /* glsl */ `
     // Slight natural fan tilt per sub-card so overlapping dense blades visibly layer into a continuous carpet
     float fanLean = (aCardParams.z - 3.5) * 0.034 * vHeightT;
 
-    // Smooth physical radial deflection around player position + organic perimeter feather for PlayerFollowGrassCarpet
+    // Organic perimeter feather (eliminates circular cookie-cutter edge) + natural clearings
     vec2 away = worldBase.xz - uPlayerPos.xz;
     float distPlayer = length(away);
-    float carpetFade = 1.0;
+    float clearingFactor = mix(0.25, 1.0, smoothstep(0.18, 0.32, macroPatch));
+    float carpetFade = clearingFactor;
     if (uCarpetFadeRadius > 0.5) {
-      carpetFade = 1.0 - smoothstep(uCarpetFadeRadius * 0.72, uCarpetFadeRadius, distPlayer);
+      float edgeWarp = (n1 - 0.5) * (uCarpetFadeRadius * 0.34) + (n2 - 0.5) * (uCarpetFadeRadius * 0.16);
+      float warpedDist = max(0.0, distPlayer + edgeWarp);
+      carpetFade = (1.0 - smoothstep(uCarpetFadeRadius * 0.56, uCarpetFadeRadius, warpedDist)) * clearingFactor;
       if (carpetFade <= 0.01) {
         vViewDist = baseDist;
         vWorldPos = worldBase;
@@ -250,18 +282,23 @@ const CHAR_GRASS_VERT = /* glsl */ `
       }
     }
     w *= (0.45 + 0.55 * carpetFade);
-    h *= carpetFade;
-    float deflectRadius = max(uPlayerDeflectRadius, 0.45);
-    float deflectT = 1.0 - smoothstep(0.18, deflectRadius, distPlayer);
-    vec2 deflectDir = distPlayer > 0.001 ? (away / distPlayer) : vec2(1.0, 0.0);
+    h *= mix(0.68, 1.32, macroPatch) * carpetFade;
+
+    // Gentle directional opening around player (eliminates radial crater under feet)
+    float deflectRadius = clamp(uPlayerDeflectRadius, 0.55, 1.35);
+    float deflectT = 1.0 - smoothstep(0.16, deflectRadius, distPlayer);
+    vec2 radialDir = distPlayer > 0.001 ? (away / distPlayer) : vec2(1.0, 0.0);
+    float velLen = length(uPlayerVelXZ);
+    vec2 velDir = velLen > 0.08 ? (uPlayerVelXZ / velLen) : radialDir;
+    vec2 deflectDir = normalize(mix(radialDir, velDir, clamp(velLen * 0.18, 0.0, 0.62)));
     float smoothDeflect = deflectT * deflectT * (3.0 - 2.0 * deflectT);
-    float deflectAmt = smoothDeflect * 0.58 * bend;
+    float deflectAmt = smoothDeflect * 0.34 * bend;
 
     vec3 worldPos = worldBase;
     worldPos += camRightXZ * (aCardCorner.x * w + fanLean);
     worldPos.x += sway + deflectDir.x * deflectAmt;
     worldPos.z += sway * 0.58 + deflectDir.y * deflectAmt;
-    worldPos.y += vHeightT * h - (abs(sway) * 0.14 + deflectAmt * 0.34);
+    worldPos.y += vHeightT * h - (abs(sway) * 0.14 + deflectAmt * 0.16);
 
     vWorldPos = worldPos;
     vInstanceColor = instCol;
@@ -283,6 +320,10 @@ const CHAR_GRASS_FRAG = /* glsl */ `
   uniform sampler2D uSceneDepthTexture;
   uniform vec2 uCompositeResolution;
   uniform float uUseExternalDepth;
+
+  uniform sampler2D uFakeShadowMap;
+  uniform vec2 uFakeShadowCenter;
+  uniform float uFakeShadowExtent;
 
   uniform vec3 uBaseColor;
   uniform vec3 uTipColor;
@@ -307,9 +348,20 @@ const CHAR_GRASS_FRAG = /* glsl */ `
   varying vec2 vUv;
   varying float vHeightT;
   varying float vSeed;
+  varying float vMacroPatch;
   varying vec3 vWorldPos;
   varying vec3 vInstanceColor;
   varying float vViewDist;
+
+  float sampleFakeShadow(vec2 worldXZ) {
+    vec2 rel = (worldXZ - uFakeShadowCenter) / max(uFakeShadowExtent, 0.001);
+    vec2 suv = rel + 0.5;
+    float edgeDist = max(abs(rel.x), abs(rel.y));
+    float borderMask = 1.0 - smoothstep(0.42, 0.50, edgeDist);
+    if (borderMask <= 0.001) return 1.0;
+    float s = texture2D(uFakeShadowMap, clamp(suv, vec2(0.004), vec2(0.996))).r;
+    return mix(1.0, s, borderMask);
+  }
 
   void main() {
     // Exact Layer-2 3D occlusion against Layer-1 structural geometry depth buffer
@@ -319,14 +371,20 @@ const CHAR_GRASS_FRAG = /* glsl */ `
       if (gl_FragCoord.z > sceneDepth + 0.00018) discard;
     }
 
-    // Select character index in FOLIAGE_GLYPH_CHARS ('I|i/\^*v~+:'')
+    // Select character index in FOLIAGE_GLYPH_CHARS ('I|i/\\^*v~+:'')
     float glyphIdx = 0.0; // 'I'
     if (uGlyphMode > 0.5 && uGlyphMode < 1.5) {
       // 'I', '|', 'i'
       glyphIdx = vSeed < 0.54 ? 0.0 : (vSeed < 0.80 ? 1.0 : 2.0);
     } else if (uGlyphMode >= 1.5) {
-      // 'I', '|', '/', '\'
+      // 'I', '|', '/', '\\'
       glyphIdx = vSeed < 0.42 ? 0.0 : (vSeed < 0.66 ? 1.0 : (vSeed < 0.84 ? 3.0 : 4.0));
+    }
+
+    // ~2.8% nocturnal micro-flowers on tall macro patches using '*' (6) and '+' (9)
+    bool isFlower = (vSeed > 0.972 && vMacroPatch > 0.54);
+    if (isFlower) {
+      glyphIdx = fract(vSeed * 37.0) < 0.5 ? 6.0 : 9.0;
     }
 
     vec2 safeUv = mix(vec2(0.05), vec2(0.95), vUv);
@@ -335,16 +393,26 @@ const CHAR_GRASS_FRAG = /* glsl */ `
     float glyphAlpha = smoothstep(0.20, 0.48, rawInk);
     if (glyphAlpha < 0.28) discard;
 
-    // Lush olive-emerald vertical gradient: deep shaded root -> rich olive body -> moonlit emerald tip
-    vec3 albedo = mix(uBaseColor, uTipColor, pow(vHeightT, 0.74)) * vInstanceColor;
-    float rootAo = mix(0.36, 1.0, smoothstep(0.0, 0.55, vHeightT));
+    // Biome hue variation + deep root AO blending organically into dark soil
+    vec3 patchTint = mix(vec3(0.76, 0.90, 0.78), vec3(1.12, 1.06, 0.84), vMacroPatch);
+    vec3 albedo = mix(uBaseColor, uTipColor, pow(vHeightT, 0.78)) * vInstanceColor * patchTint;
+    if (isFlower) {
+      vec3 flowerCol = fract(vSeed * 37.0) < 0.5 ? vec3(0.46, 0.58, 0.52) : vec3(0.60, 0.50, 0.30);
+      albedo = mix(albedo, flowerCol, smoothstep(0.48, 0.92, vHeightT));
+    }
+    float rootAo = mix(0.10, 1.0, vHeightT * vHeightT);
+
+    float fakeShadow = sampleFakeShadow(vWorldPos.xz);
+    float shadowMul = mix(0.22, 1.0, fakeShadow);
 
     vec3 Ldir = normalize(uDirLightDir);
     float upLight = clamp(0.45 + Ldir.y * 0.52, 0.0, 1.0);
-    vec3 lighting = uDirLightColor * uDirLightIntensity * (0.38 + upLight * 0.62);
-    lighting += mix(uHemiGroundColor, uHemiSkyColor, vHeightT) * (uHemiIntensity * 1.08);
+    vec3 envLighting = uDirLightColor * uDirLightIntensity * (0.34 + upLight * 0.66);
+    envLighting += mix(uHemiGroundColor, uHemiSkyColor, vHeightT) * (uHemiIntensity * 1.04);
+    vec3 lighting = envLighting * shadowMul;
 
     // Dynamic reaction to SceneLightRegistry point lights (lanterns, Will-o'-the-Wisp, katana glow, spells)
+    // Point lights bypass fake shadows to carve warm contrast pools beneath trees
     vec3 pointTipGlow = vec3(0.0);
     for (int i = 0; i < MAX_POINT_LIGHTS; i++) {
       if (i >= uPointLightCount) break;
@@ -365,10 +433,10 @@ const CHAR_GRASS_FRAG = /* glsl */ `
     }
 
     float tipMask = smoothstep(0.42, 1.0, vHeightT);
-    vec3 coolRim = vec3(0.18, 0.22, 0.11) * tipMask * 0.07;
-    vec3 linearLit = max(albedo * lighting * rootAo * 1.12 + coolRim + pointTipGlow * tipMask, vec3(0.0));
-    // Display-space curve keeps lush nocturnal olive-khaki tones velvety and natural against black stone
-    vec3 lit = min(pow(linearLit, vec3(0.80)), vec3(0.68));
+    vec3 coolRim = vec3(0.14, 0.18, 0.10) * tipMask * 0.06 * shadowMul;
+    vec3 linearLit = max(albedo * lighting * rootAo + coolRim + pointTipGlow * tipMask, vec3(0.0));
+    // Strict linear output (FinalAsciiOutputShader applies 1/2.2 gamma) capped so Samurai/VFX dominate hierarchy
+    vec3 lit = min(linearLit, vec3(0.42));
 
     // Distance fade into calibrated atmospheric fog
     float distFade = 1.0 - exp(-uFogDensity * uFogDensity * vViewDist * vViewDist * 1.15);
@@ -436,7 +504,7 @@ const CHAR_CANOPY_VERT = /* glsl */ `
     vec3 camRight = vec3(viewMatrix[0][0], viewMatrix[1][0], viewMatrix[2][0]);
     vec3 camUp = vec3(viewMatrix[0][1], viewMatrix[1][1], viewMatrix[2][1]);
     float nearFade = smoothstep(2.6, 5.2, centerDist);
-    float sz = min(instScale * uGlyphScale * nearFade, centerDist * 0.033);
+    float sz = min(instScale * uGlyphScale * nearFade, centerDist * 0.055);
     vec3 worldPos = centerWorld + camRight * (position.x * sz) + camUp * (position.y * sz * 1.14);
 
     vLocalY = localY;
@@ -479,6 +547,7 @@ const CHAR_CANOPY_FRAG = /* glsl */ `
   uniform float uPointLightDistance[MAX_POINT_LIGHTS];
   uniform float uPointLightDecay[MAX_POINT_LIGHTS];
 
+  uniform vec3 uFogColor;
   uniform float uFogDensity;
   uniform float uCameraFadeEnabled;
   uniform vec3 uPlayerWorldPos;
@@ -540,19 +609,19 @@ const CHAR_CANOPY_FRAG = /* glsl */ `
     vec2 safeUv = mix(vec2(0.05), vec2(0.95), vUv);
     float u = (floor(vGlyphIdx) + safeUv.x) / max(uAtlasCount, 1.0);
     float rawInk = texture2D(uFoliageAtlas, vec2(u, safeUv.y)).r;
-    float glyphAlpha = smoothstep(0.38, 0.60, rawInk);
-    if (glyphAlpha < 0.45) discard;
+    float glyphAlpha = smoothstep(0.24, 0.48, rawInk);
+    if (glyphAlpha < 0.30) discard;
 
     float verticalT = clamp((vLocalY - uMinHeightY) / max(uHeightSpanY, 0.5), 0.0, 1.0);
     float crownLight = clamp(verticalT * 0.56 + vCanopyAO * 0.56 - 0.08, 0.0, 1.0);
     // Deep nocturnal petrol inner core -> dark pine midtone -> crisp moonlit cyan-silver outer tips
-    vec3 deepCore = vec3(0.010, 0.038, 0.054);
-    vec3 midCrown = mix(uBaseColor, uTipColor, pow(crownLight, 1.2));
-    vec3 albedo = mix(deepCore, midCrown, 0.16 + 0.84 * crownLight) * vInstanceColor;
+    vec3 deepCore = vec3(0.022, 0.058, 0.068);
+    vec3 midCrown = mix(uBaseColor, uTipColor, pow(crownLight, 1.15));
+    vec3 albedo = mix(deepCore, midCrown, 0.22 + 0.78 * crownLight) * vInstanceColor;
 
-    float aoShade = mix(0.26, 1.06, vCanopyAO);
-    vec3 lighting = uDirLightColor * uDirLightIntensity * (0.20 + crownLight * 0.72) * aoShade;
-    lighting += mix(uHemiGroundColor, uHemiSkyColor, crownLight) * (uHemiIntensity * (0.58 + 0.40 * vCanopyAO));
+    float aoShade = mix(0.28, 1.08, vCanopyAO);
+    vec3 lighting = uDirLightColor * uDirLightIntensity * (0.24 + crownLight * 0.74) * aoShade;
+    lighting += mix(uHemiGroundColor, uHemiSkyColor, crownLight) * (uHemiIntensity * (0.62 + 0.42 * vCanopyAO));
 
     for (int i = 0; i < MAX_POINT_LIGHTS; i++) {
       if (i >= uPointLightCount) break;
@@ -567,10 +636,10 @@ const CHAR_CANOPY_FRAG = /* glsl */ `
       }
     }
 
-    vec3 moonRim = vec3(0.32, 0.50, 0.46) * pow(crownLight, 1.8) * 0.14;
-    vec3 lit = min(albedo * lighting * 0.92 + moonRim, vec3(0.58));
+    vec3 moonRim = vec3(0.32, 0.50, 0.46) * pow(crownLight, 1.65) * 0.18;
+    vec3 lit = min(albedo * lighting * 1.02 + moonRim, vec3(0.68));
     float distFade = 1.0 - exp(-uFogDensity * uFogDensity * vViewDist * vViewDist * 0.95);
-    vec3 finalCol = mix(lit, vec3(0.0005, 0.001, 0.0018), clamp(distFade, 0.0, 0.92));
+    vec3 finalCol = mix(lit, uFogColor, clamp(distFade, 0.0, 0.92));
 
     gl_FragColor = vec4(finalCol, 1.0);
   }
@@ -629,7 +698,8 @@ export class CharacterGrassField {
         uBladeScale: { value: 1.04 },
         uMaxDistance: { value: options.maxDrawDistance ?? 46.0 },
         uPlayerPos: { value: new THREE.Vector3(0, -100, 0) },
-        uPlayerDeflectRadius: { value: 2.15 },
+        uPlayerVelXZ: { value: new THREE.Vector2(0, 0) },
+        uPlayerDeflectRadius: { value: 1.15 },
         uCarpetFadeRadius: { value: 0.0 },
         uBaseColor: { value: new THREE.Color(options.baseColorHex ?? 0x16200d) },
         uTipColor: { value: new THREE.Color(options.tipColorHex ?? 0x6b7c42) },
@@ -738,6 +808,10 @@ export class CharacterGrassField {
     (this.material.uniforms.uPlayerPos.value as THREE.Vector3).set(x, y, z);
   }
 
+  public setPlayerVelocity(vx: number, vz: number): void {
+    (this.material.uniforms.uPlayerVelXZ.value as THREE.Vector2).set(vx, vz);
+  }
+
   public setWireframe(wireframe: boolean): void {
     this.material.wireframe = wireframe;
   }
@@ -811,7 +885,7 @@ export class CharacterCanopyCloud {
         uUseExternalDepth: { value: 0.0 },
         uTime: { value: 0.0 },
         uWindIntensity: { value: 0.85 },
-        uGlyphScale: { value: options.glyphScale ?? 0.22 },
+        uGlyphScale: { value: options.glyphScale ?? 0.42 },
         uMaxDistance: { value: options.maxDrawDistance ?? 90.0 },
         uBaseColor: { value: new THREE.Color(options.baseColorHex ?? 0x12241e) },
         uTipColor: { value: new THREE.Color(options.tipColorHex ?? 0x5a8272) },
@@ -1052,7 +1126,7 @@ export class OrganicFoliageSystem {
       seed: (options.seed ?? 7713) + 101,
       minHeightY: 2.55,
       heightSpanY: 2.9,
-      glyphScale: 0.22,
+      glyphScale: 0.42,
     });
     this.heroTreeGroup.add(this.canopyCloud.mesh);
 
@@ -1073,6 +1147,10 @@ export class OrganicFoliageSystem {
 
   public setPlayerPosition(x: number, y: number, z: number): void {
     this.grassField.setPlayerPosition(x, y, z);
+  }
+
+  public setPlayerVelocity(vx: number, vz: number): void {
+    this.grassField.setPlayerVelocity(vx, vz);
   }
 
   public setWindIntensity(intensity: number): void {
@@ -1192,7 +1270,8 @@ export class PlayerFollowGrassCarpet {
         uBladeScale: { value: 1.06 },
         uMaxDistance: { value: maxDist },
         uPlayerPos: { value: new THREE.Vector3(0, -100, 0) },
-        uPlayerDeflectRadius: { value: 2.15 },
+        uPlayerVelXZ: { value: new THREE.Vector2(0, 0) },
+        uPlayerDeflectRadius: { value: 1.15 },
         uCarpetFadeRadius: { value: this.gridSide * this.cellSpacing * 0.48 },
         uBaseColor: { value: new THREE.Color(options.baseColorHex ?? 0x16261a) },
         uTipColor: { value: new THREE.Color(options.tipColorHex ?? 0x5c7d4c) },
@@ -1297,6 +1376,11 @@ export class PlayerFollowGrassCarpet {
     this.centerCellZ = cz;
     this.mesh.instanceMatrix.needsUpdate = true;
     if (this.mesh.instanceColor) this.mesh.instanceColor.needsUpdate = true;
+  }
+
+  public setPlayerVelocity(vx: number, vz: number): void {
+    if (this.disposed) return;
+    (this.material.uniforms.uPlayerVelXZ.value as THREE.Vector2).set(vx, vz);
   }
 
   public setGlyphMode(mode: GrassGlyphMode): void {
