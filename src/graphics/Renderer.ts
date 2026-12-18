@@ -48,9 +48,9 @@ export interface FinalGradeConfig {
 }
 
 export const DEFAULT_FINAL_GRADE_CONFIG: FinalGradeConfig = {
-  vignetteIntensity: 0.16,
-  grainIntensity: 0.018,
-  exposure: 1.08,
+  vignetteIntensity: 0.14,
+  grainIntensity: 0.016,
+  exposure: 1.10,
   dofStrength: 0.0,
 };
 
@@ -70,12 +70,6 @@ export interface RenderStats {
   msaaSamples: number;
 }
 
-/**
- * Post-ASCII Final Output Shader:
- * Preserves razor-sharp Micro-ASCII strokes & Layer-2 3D characters with exact #030508
- * (or #000402 Matrix) dark void, smoothly compresses post-ASCII bloomed HDR highlights,
- * and applies subtle edge vignette.
- */
 const DIMENSIONAL_SLICE_EVENT = 'kuroji:dimensionalSlice';
 
 /**
@@ -91,6 +85,18 @@ export function requestDimensionalSlice(duration = 0.42): void {
   );
 }
 
+// ============================================================================
+// COLOR-SPACE CONTRACT (Single Final Display Grade — FinalAsciiOutputShader):
+// - Input:  Linear HDR buffer from `EffectComposer` (post-ASCII + UnrealBloomPass).
+// - Owns (SINGLE SOURCE OF TRUTH):
+//     1. `uExposure` (default 1.10; linear display exposure)
+//     2. `softHdrShoulder` (C1-continuous shoulder, knee = 0.82, h = 0.18)
+//     3. Linear -> sRGB display encoding (`pow(..., 1.0 / 2.2)`)
+//     4. `uVignetteIntensity` (default 0.14; smoothstep(0.54, 1.04), cap 0.58)
+//     5. `uGrainIntensity` (default 0.016; sRGB monochrome grain, Pass 5 = 0.0)
+// - Upstream shaders (`asciiSurface.frag.glsl`, `STABILIZE_GRADE_FRAG`) MUST NOT
+//   duplicate display exposure, shoulder compression, vignette, or film grain.
+// ============================================================================
 const FinalAsciiOutputShader = {
   uniforms: {
     tDiffuse: { value: null as THREE.Texture | null },
@@ -145,12 +151,13 @@ const FinalAsciiOutputShader = {
 
     vec3 softHdrShoulder(vec3 x) {
       float peak = max(x.r, max(x.g, x.b));
-      float knee = 0.76;
+      float knee = 0.82;
       if (peak <= knee) return x;
+      float h = 1.0 - knee; // 0.18 -> C1-continuous derivative = 1.0 at peak == knee
       float over = peak - knee;
-      float compressedPeak = knee + (over / (1.0 + over * 1.15)) * 0.24;
+      float compressedPeak = knee + (h * over) / (h + over);
       vec3 huePreserved = x * (compressedPeak / max(peak, 1e-4));
-      return mix(huePreserved, vec3(compressedPeak), smoothstep(1.5, 3.2, peak) * 0.22);
+      return mix(huePreserved, vec3(compressedPeak), smoothstep(1.75, 3.6, peak) * 0.18);
     }
 
     void main() {
@@ -238,11 +245,11 @@ const FinalAsciiOutputShader = {
 
       vec3 voidBg = mix(uBackgroundSrgb, uMatrixBgSrgb, uMatrixMix);
 
-      float dist = length(centered * vec2(1.08, 1.0));
-      float vig = smoothstep(0.48, 0.99, dist) * uVignetteIntensity;
-      srgb = mix(srgb, voidBg, clamp(vig, 0.0, 0.72));
+      float dist = length(centered * vec2(1.06, 1.0));
+      float vig = smoothstep(0.54, 1.04, dist) * uVignetteIntensity;
+      srgb = mix(srgb, voidBg, clamp(vig, 0.0, 0.58));
 
-      // Subtle monochrome Grainrad film grain over illuminated areas post-tonemap
+      // Single-owner monochrome Grainrad film grain over illuminated areas post-tonemap
       srgb += (fract(sin(dot(gl_FragCoord.xy + uTime * 37.0, vec2(12.9898, 78.233))) * 43758.5453) - 0.5) * uGrainIntensity * smoothstep(0.04, 0.25, dot(srgb, vec3(0.299, 0.587, 0.114)));
       srgb = clamp(srgb, 0.0, 1.0);
 
@@ -299,7 +306,8 @@ export function detectSoftwareWebGL(): boolean {
 /**
  * WebGL2 Micro-HD Pure-ASCII + 3D Character Overlay Renderer:
  * - PURE_ASCII (default): 5-pass Layer-1 Micro-ASCII + Layer-2 depth-occluded 3D characters
- *   -> Unified Color/Matrix/Glitch/Scanlines/Grain -> Selective Post-ASCII Bloom -> Crisp sRGB output.
+ *   -> Unified Color/Matrix/Glitch/Scanlines -> Selective Post-ASCII Bloom -> FinalAsciiOutputShader
+ *   (single-owner Exposure / C1 softHdrShoulder / sRGB / Vignette / Film Grain).
  * - MATRIX: Same 100% character pipeline with unified neon-green phosphor + digital void rain + glitch burst.
  * - RAW_3D: Direct un-filtered 3D lighting & material inspection input.
  * - LEGACY_SURFACE: Legacy surface-projected 3D ASCII + bloom comparison mode.
@@ -400,10 +408,33 @@ export class Renderer {
     this.supportsHalfFloatRT =
       isWebGL2 && Boolean(gl.getExtension('EXT_color_buffer_float'));
 
-    const maxSamples = isWebGL2
-      ? Number((gl as WebGL2RenderingContext).getParameter((gl as WebGL2RenderingContext).MAX_SAMPLES) || 0)
-      : 0;
-    this.msaaSamples = !this.isSoftwareGl && isWebGL2 ? Math.min(4, maxSamples) : 0;
+    let safeSamples = 0;
+    if (!this.isSoftwareGl && isWebGL2) {
+      const gl2 = gl as WebGL2RenderingContext;
+      const maxSamples = Number(gl2.getParameter(gl2.MAX_SAMPLES) || 0);
+      if (this.supportsHalfFloatRT && typeof gl2.getInternalformatParameter === 'function') {
+        try {
+          const supported = gl2.getInternalformatParameter(
+            gl2.RENDERBUFFER,
+            gl2.RGBA16F,
+            gl2.SAMPLES
+          ) as Int32Array | null;
+          if (supported && supported.length > 0) {
+            for (let i = 0; i < supported.length; i++) {
+              const s = supported[i];
+              if (s <= 4 && s > safeSamples) {
+                safeSamples = s;
+              }
+            }
+          }
+        } catch {
+          safeSamples = 0;
+        }
+      } else {
+        safeSamples = Math.min(4, maxSamples);
+      }
+    }
+    this.msaaSamples = safeSamples;
 
     const targetW = Math.max(1, Math.floor(this.width * pixelRatio));
     const targetH = Math.max(1, Math.floor(this.height * pixelRatio));
@@ -417,6 +448,7 @@ export class Renderer {
     );
     const selectiveThreshold = Math.max(0.88, this.bloomConfig.threshold);
 
+    // Note: MSAA render target intentionally has NO depthTexture attached (hardware resolve required in WebGL2).
     this.legacyComposerTarget = new THREE.WebGLRenderTarget(targetW, targetH, {
       minFilter: THREE.LinearFilter,
       magFilter: THREE.LinearFilter,
@@ -425,7 +457,9 @@ export class Renderer {
       samples: this.msaaSamples,
       depthBuffer: true,
       stencilBuffer: false,
+      generateMipmaps: false,
     });
+    this.legacyComposerTarget.texture.generateMipmaps = false;
 
     this.legacyComposer = new EffectComposer(this.webgl, this.legacyComposerTarget);
     this.legacyComposer.setPixelRatio(pixelRatio);
@@ -440,6 +474,10 @@ export class Renderer {
     );
     this.legacyFinalPass = new ShaderPass(FinalAsciiOutputShader);
     (this.legacyFinalPass.uniforms.uResolution.value as THREE.Vector2).set(targetW, targetH);
+    this.legacyFinalPass.uniforms.uVignetteIntensity.value = this.gradeConfig.vignetteIntensity;
+    this.legacyFinalPass.uniforms.uExposure.value = this.gradeConfig.exposure;
+    this.legacyFinalPass.uniforms.uGrainIntensity.value = this.gradeConfig.grainIntensity;
+    this.legacyFinalPass.uniforms.uDofStrength.value = this.gradeConfig.dofStrength;
 
     this.legacyComposer.addPass(this.legacyRenderPass);
     this.legacyComposer.addPass(this.legacyBloomPass);
@@ -478,18 +516,29 @@ export class Renderer {
     const targetW = Math.max(1, Math.floor(this.width * pixelRatio));
     const targetH = Math.max(1, Math.floor(this.height * pixelRatio));
 
+    const effectiveMatrix =
+      this.renderMode === 'MATRIX' || this.cachedCalibration.colorMode === 'matrix'
+        ? this.isSoftwareGl
+          ? 1.0
+          : this.matrixCurrent
+        : this.matrixCurrent;
+
+    // Pass 5 grainIntensity is explicitly zeroed because FinalAsciiOutputShader owns film grain.
     const post = new AsciiPostProcess({
       width: this.width,
       height: this.height,
       pixelRatio,
       backgroundHex: 0x030508,
-      calibration: this.cachedCalibration,
+      calibration: {
+        ...this.cachedCalibration,
+        grainIntensity: 0,
+      },
       useHalfFloat: this.supportsHalfFloatRT,
       isSoftwareGl: this.isSoftwareGl,
     });
     post.updateGrainradSettings(this.cachedGrainradSettings);
     post.setZoomCellScale(this.cachedZoomCellScale);
-    post.setMatrixMix(this.matrixCurrent);
+    post.setMatrixMix(effectiveMatrix);
     post.setGlitchIntensity(this.manualGlitchBase);
 
     const composerTarget = new THREE.WebGLRenderTarget(targetW, targetH, {
@@ -499,7 +548,9 @@ export class Renderer {
       type: this.supportsHalfFloatRT ? THREE.HalfFloatType : THREE.UnsignedByteType,
       depthBuffer: false,
       stencilBuffer: false,
+      generateMipmaps: false,
     });
+    composerTarget.texture.generateMipmaps = false;
 
     const dummyScene = new THREE.Scene();
     const dummyCamera = new THREE.PerspectiveCamera();
@@ -521,6 +572,7 @@ export class Renderer {
       this.bloomConfig.radius,
       selectiveThreshold
     );
+    bloomPass.enabled = this.bloomConfig.strength > 0.005;
 
     const finalPass = new ShaderPass(FinalAsciiOutputShader);
     (finalPass.uniforms.uResolution.value as THREE.Vector2).set(targetW, targetH);
@@ -528,7 +580,12 @@ export class Renderer {
     finalPass.uniforms.uExposure.value = this.gradeConfig.exposure;
     finalPass.uniforms.uGrainIntensity.value = this.gradeConfig.grainIntensity;
     finalPass.uniforms.uDofStrength.value = this.gradeConfig.dofStrength;
-    finalPass.uniforms.uMatrixMix.value = this.matrixCurrent;
+    finalPass.uniforms.uMatrixMix.value = effectiveMatrix;
+    finalPass.uniforms.uChromaticAberration.value =
+      this.legacyFinalPass.uniforms.uChromaticAberration.value;
+    finalPass.uniforms.uSliceGlitch.value = this.legacyFinalPass.uniforms.uSliceGlitch.value;
+    finalPass.uniforms.uSliceSeed.value = this.legacyFinalPass.uniforms.uSliceSeed.value;
+    finalPass.uniforms.uTime.value = this.lastRenderTime;
 
     composer.addPass(scenePass);
     composer.addPass(bloomPass);
@@ -557,13 +614,16 @@ export class Renderer {
     this.renderMode = mode;
     this.matrixTarget = nextIsMatrix ? 1.0 : 0.0;
 
+    if (prevWasMatrix !== nextIsMatrix && this.isSoftwareGl) {
+      this.matrixCurrent = this.matrixTarget;
+    }
+
     if (mode === 'PURE_ASCII' || nextIsMatrix) {
       this.ensureAsciiPostProcess();
     }
 
     if (prevWasMatrix !== nextIsMatrix) {
       if (this.isSoftwareGl) {
-        this.matrixCurrent = this.matrixTarget;
         this._asciiPostProcess?.setMatrixMix(this.matrixCurrent);
         if (this.asciiFinalPass) {
           this.asciiFinalPass.uniforms.uMatrixMix.value = this.matrixCurrent;
@@ -688,9 +748,6 @@ export class Renderer {
     this.legacyFinalPass.uniforms.uExposure.value = this.gradeConfig.exposure;
     this.legacyFinalPass.uniforms.uGrainIntensity.value = this.gradeConfig.grainIntensity;
     this.legacyFinalPass.uniforms.uDofStrength.value = this.gradeConfig.dofStrength;
-    if (typeof partial.grainIntensity === 'number') {
-      this.updateCalibration({ grainIntensity: partial.grainIntensity });
-    }
   }
 
   public isAsciiEnabled(): boolean {
@@ -713,14 +770,24 @@ export class Renderer {
   public updateCalibration(partial: Partial<AsciiCalibrationConfig>): void {
     this.cachedCalibration = { ...this.cachedCalibration, ...partial };
     if (this._asciiPostProcess) {
-      this._asciiPostProcess.updateCalibration(partial);
-      this.cachedCalibration = this._asciiPostProcess.getCalibration();
+      // Keep Pass 5 film grain at 0 so FinalAsciiOutputShader remains the sole grain owner.
+      this._asciiPostProcess.updateCalibration({
+        ...partial,
+        grainIntensity: 0,
+      });
+      this.cachedCalibration = {
+        ...this._asciiPostProcess.getCalibration(),
+        grainIntensity: this.cachedCalibration.grainIntensity,
+      };
     }
   }
 
   public getCalibration(): AsciiCalibrationConfig {
     return this._asciiPostProcess
-      ? this._asciiPostProcess.getCalibration()
+      ? {
+          ...this._asciiPostProcess.getCalibration(),
+          grainIntensity: this.cachedCalibration.grainIntensity,
+        }
       : { ...this.cachedCalibration };
   }
 
@@ -734,10 +801,14 @@ export class Renderer {
     partial: Partial<GrainradSettings>,
     autoActivateAscii = false
   ): void {
-    this.cachedGrainradSettings = sanitizeGrainradSettings({
-      ...this.cachedGrainradSettings,
-      ...partial,
-    });
+    const switchingPreset =
+      partial.presetId !== undefined && partial.presetId !== this.cachedGrainradSettings.presetId;
+    this.cachedGrainradSettings = switchingPreset
+      ? sanitizeGrainradSettings(partial)
+      : sanitizeGrainradSettings({
+          ...this.cachedGrainradSettings,
+          ...partial,
+        });
     if (this._asciiPostProcess) {
       this._asciiPostProcess.updateGrainradSettings(partial);
       this.cachedGrainradSettings = this._asciiPostProcess.getGrainradSettings();
@@ -894,6 +965,8 @@ export class Renderer {
     }
 
     if (this.renderMode === 'SURFACE_ASCII_3D' || this.renderMode === 'LEGACY_SURFACE') {
+      this.webgl.autoClear = true;
+      this.webgl.setClearColor(this.backgroundHex, 1);
       this.legacyRenderPass.scene = scene;
       this.legacyRenderPass.camera = camera;
       this.legacyBloomPass.enabled = this.bloomConfig.strength > 0.005;
@@ -907,6 +980,7 @@ export class Renderer {
     }
 
     // RAW_3D and WIREFRAME direct rendering of clean underlying 3D input
+    this.webgl.autoClear = true;
     this.webgl.setClearColor(this.backgroundHex, 1);
     this.webgl.info.reset();
     this.webgl.setRenderTarget(null);

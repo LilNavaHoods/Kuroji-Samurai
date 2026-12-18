@@ -86,24 +86,64 @@ test('GAME_CONFIG.camera uses ARPG telephoto isometric framing with 16m-44m zoom
   assert.equal(GAME_CONFIG.camera.baseFov, 34);
 });
 
-test('Module 02 crisp DoF-free ASCII output, underlayCap lift, Bayer 4x4 micro-dither, and micro-ASCII scale are configured', () => {
+test('Module 02 crisp DoF-free ASCII output, single centered Bayer 4x4, nocturnal shadow floor, and WebGL2 pipeline invariants', () => {
   const graphicsDir = path.resolve(process.cwd(), 'src/graphics');
   const rendererSrc = fs.readFileSync(path.join(graphicsDir, 'Renderer.ts'), 'utf8');
+  const postSrc = fs.readFileSync(path.join(graphicsDir, 'AsciiPostProcess.ts'), 'utf8');
   const fragSrc = fs.readFileSync(path.join(graphicsDir, 'shaders/asciiSurface.frag.glsl'), 'utf8');
+  const vertSrc = fs.readFileSync(path.join(graphicsDir, 'shaders/asciiSurface.vert.glsl'), 'utf8');
   const matSrc = fs.readFileSync(path.join(graphicsDir, 'AsciiSurfaceMaterial.ts'), 'utf8');
 
-  // Renderer crisp viewport ASCII (Tilt-Shift blur disabled)
+  // Renderer single-owner final grade defaults, C1 shoulder, outer-only vignette & crisp DoF-free output
+  assert.ok(rendererSrc.includes('vignetteIntensity: 0.14'));
+  assert.ok(rendererSrc.includes('grainIntensity: 0.016'));
+  assert.ok(rendererSrc.includes('exposure: 1.10'));
   assert.ok(rendererSrc.includes('dofStrength: 0.0'));
+  assert.ok(rendererSrc.includes('float knee = 0.82;'));
+  assert.ok(rendererSrc.includes('float vig = smoothstep(0.54, 1.04, dist) * uVignetteIntensity;'));
+  assert.ok(rendererSrc.includes('srgb = mix(srgb, voidBg, clamp(vig, 0.0, 0.58));'));
   assert.ok(rendererSrc.includes('uDofFocusY: { value: 0.48 }'));
   assert.ok(rendererSrc.includes('uDofBandWidth: { value: 0.24 }'));
   assert.ok(rendererSrc.includes('uResolution: { value: new THREE.Vector2(1, 1) }'));
   assert.ok(rendererSrc.includes('float coc = smoothstep(0.0, 0.34, focusDist) * uDofStrength;'));
 
-  // Surface ASCII shader underlayCap, solidFillWeight, terrainBreakup & Bayer micro-dither
+  // Renderer WebGL2 MSAA safety and decoupled updateFinalGradeConfig (no circular updateCalibration call)
+  assert.ok(rendererSrc.includes('gl2.getInternalformatParameter'));
+  const updateFinalGradeMatch = rendererSrc.match(
+    /public updateFinalGradeConfig\([\s\S]*?\n  \}/
+  );
+  assert.ok(updateFinalGradeMatch, 'updateFinalGradeConfig method must exist');
+  assert.ok(
+    !updateFinalGradeMatch[0].includes('updateCalibration'),
+    'updateFinalGradeConfig must not call updateCalibration'
+  );
+
+  // AsciiPostProcess ping-pong clear, Pass 5 grain=0.0 delegation, and try/finally restoration
+  assert.ok(postSrc.includes('private needsStabilizeClear = true;'));
+  assert.ok(postSrc.includes('uGrainIntensity: { value: 0.0 }'));
+  assert.ok(postSrc.includes('g.uGrainIntensity.value = 0.0;'));
+  assert.ok(postSrc.includes('renderer.autoClear = prevAutoClear;'));
+  assert.ok(postSrc.includes('if (u.uUseExternalDepth) u.uUseExternalDepth.value = 0.0;'));
+
+  // Surface fragment shader: single centered Bayer 4x4, nocturnal shadow floor, early-out lights, clamped folds
+  assert.ok(fragSrc.includes('return (v + 0.5) / 16.0;'));
+  assert.ok(fragSrc.includes('float shadowMul = mix(0.36, 1.0, fakeShadow);'));
+  assert.ok(fragSrc.includes('if (distSq >= maxDist * maxDist) continue;'));
+  assert.ok(fragSrc.includes('if (atten <= 1e-4) continue;'));
+  assert.ok(fragSrc.includes('float haloFalloff = smoothFalloff * smoothstep(1.0, 0.06, normDist);'));
+  assert.ok(fragSrc.includes('clamp(1.0 + (foldCrestPos * 0.34 - foldTrough * 0.78) * safeFoldContrast, 0.16, 1.44)'));
+  assert.ok(fragSrc.includes('clamp((foldCrestPos * 0.22 - foldTrough * 0.44) * safeFoldContrast, -0.45, 0.35)'));
   assert.ok(fragSrc.includes('float solidFillWeight = effZoneId > 0.5 ? 0.18 : 0.14;'));
   assert.ok(fragSrc.includes('float underlayCap = effZoneId > 0.5 ? 0.36 : 0.24;'));
   assert.ok(fragSrc.includes('uLumScale < 0.45'));
-  assert.ok(fragSrc.includes('calibratedLuma = clamp(calibratedLuma + (bayer4x4(cellId) - 0.5) * 0.12, 0.0, 1.0);'));
+  assert.ok(fragSrc.includes('float bayerOffset = (bayer4x4(cellId) - 0.5)'));
+  assert.ok(!fragSrc.includes('calibratedLuma = clamp(calibratedLuma + (bayer4x4(cellId) - 0.5) * 0.12, 0.0, 1.0);'));
+
+  // Surface vertex shader: NaN-safe normal/radial guards & clamped fold crest
+  assert.ok(vertSrc.includes('vec3 safeNormalize(vec3 v, vec3 fallback)'));
+  assert.ok(vertSrc.includes('float safeRXZ = max(rXZ, 0.0001);'));
+  assert.ok(vertSrc.includes('float swayRadialMask = smoothstep(0.005, 0.06, rXZ);'));
+  assert.ok(vertSrc.includes('vFoldCrest = clamp(foldWave * crestWeight, -1.0, 1.0);'));
 
   // Fine Micro-ASCII presets
   assert.ok(matSrc.includes('triplanarScale: 9.5'));

@@ -35,6 +35,7 @@ export interface AsciiPostProcessOptions {
 const _viewUpNormal = new THREE.Vector3();
 const _worldUp = new THREE.Vector3(0, 1, 0);
 const _normalMat3 = new THREE.Matrix3();
+const _savedClearColor = new THREE.Color();
 const _noOpRender = (): void => {};
 
 function colorModeToInt(mode: AsciiColorMode): number {
@@ -51,6 +52,16 @@ function colorModeToInt(mode: AsciiColorMode): number {
   }
 }
 
+// ============================================================================
+// COLOR-SPACE CONTRACT (Pass 2.5 — STABILIZE_GRADE_FRAG):
+// - Input:  Linear HDR scene buffer (`sceneColorTarget`).
+// - Applies: Pre-grid unsharp mask, HDR-only bloom (> 1.0), and perceptual
+//            pre-grading (`uGamma`, `uContrast`, `uBrightness`, `uSaturation`,
+//            `uHue`) with shadow-toe protection before converting back to
+//            linear HDR for Pass 3 (`ascii.frag.glsl`) + temporal ping-pong.
+// - Does NOT apply display `uExposure`, `softHdrShoulder`, `vignette`, or
+//   `grain` (owned exclusively by `FinalAsciiOutputShader` in `Renderer.ts`).
+// ============================================================================
 const STABILIZE_GRADE_FRAG = /* glsl */ `
 precision highp float;
 
@@ -89,24 +100,42 @@ void main() {
   vec3 blur4 = (n + s + w + e) * 0.25;
   vec3 c = max(center + (center - blur4) * (uSharpness * 0.75), vec3(0.0));
 
-  // 2. Wide Pre-Grid Intermediate Bloom (4 diagonals + blur4) for luminous halos before ASCII cells
+  // 2. Wide Pre-Grid Intermediate Bloom focused strictly on HDR emissives (> 1.0)
+  //    Prevents SDR terrain/foliage midtones from blooming into a milky haze.
   vec2 bpx = px * 2.5;
   vec3 ne = texture2D(uSceneTexture, clamp(vUv + vec2(bpx.x, bpx.y), uvMin, uvMax)).rgb;
   vec3 nw = texture2D(uSceneTexture, clamp(vUv + vec2(-bpx.x, bpx.y), uvMin, uvMax)).rgb;
   vec3 se = texture2D(uSceneTexture, clamp(vUv + vec2(bpx.x, -bpx.y), uvMin, uvMax)).rgb;
   vec3 sw = texture2D(uSceneTexture, clamp(vUv + vec2(-bpx.x, -bpx.y), uvMin, uvMax)).rgb;
   vec3 glow = (blur4 + (ne + nw + se + sw) * 0.25) * 0.5;
-  c += max(glow - vec3(0.36), vec3(0.0)) * (uBloom * 1.15);
+  float glowPeak = max(glow.r, max(glow.g, glow.b));
+  float hdrBloomMask = smoothstep(0.95, 1.35, glowPeak);
+  c += max(glow - vec3(0.92), vec3(0.0)) * hdrBloomMask * (uBloom * 0.68);
 
   // 3. Separate HDR emissive headroom (> 1.0) so selective UnrealBloomPass keeps reacting to lanterns/spells
   vec3 hdrEnergy = max(c - vec3(1.0), vec3(0.0));
   vec3 ldrLinear = clamp(c, 0.0, 1.0);
 
-  // 4. Tonality Curve in perceptual sRGB space: Gamma -> Contrast/Brightness -> Saturation -> Hue Rotation
+  // 4. Shadow-Protected Tonality Curve in perceptual sRGB space:
+  //    Gamma -> Toe-Protected Contrast/Brightness -> Saturation -> Hue Rotation
+  //    Preserves nocturnal terrain/stone shadows while keeping the #030508 void untouched.
   vec3 srgb = pow(max(ldrLinear, vec3(1e-5)), vec3(1.0 / 2.2));
-  srgb = pow(max(srgb, vec3(1e-5)), vec3(max(0.35, uGamma)));
-  srgb = (srgb - 0.5) * uContrast + 0.5 + uBrightness;
+  float rawLuma = dot(srgb, vec3(0.2126, 0.7152, 0.0722));
+  float shadowToeGuard = smoothstep(0.03, 0.24, rawLuma);
+
+  float targetGamma = max(0.35, uGamma);
+  float safeGamma = mix(min(targetGamma, 1.04), targetGamma, shadowToeGuard);
+  srgb = pow(max(srgb, vec3(1e-5)), vec3(safeGamma));
+
+  float effContrast = mix(1.0 + (uContrast - 1.0) * 0.42, uContrast, shadowToeGuard);
+  float contrastPivot = 0.44;
+  srgb = (srgb - contrastPivot) * effContrast + contrastPivot + uBrightness * mix(0.35, 1.0, shadowToeGuard);
   srgb = clamp(srgb, 0.0, 1.0);
+
+  // Protect subtle dark detail on lit geometry without lifting #030508 void (rawLuma ~0.019)
+  float nonVoidMask = smoothstep(0.035, 0.095, rawLuma);
+  srgb = max(srgb, vec3(0.018, 0.024, 0.032) * nonVoidMask * step(0.01, uContrast));
+
   float luma = dot(srgb, vec3(0.2126, 0.7152, 0.0722));
   srgb = mix(vec3(luma), srgb, uSaturation);
   if (abs(uHue) > 0.001) {
@@ -117,7 +146,7 @@ void main() {
   vec3 gradedHdrEnergy = abs(uHue) > 0.001
     ? max(rotateHue(hdrEnergy, radians(uHue)), vec3(0.0))
     : hdrEnergy;
-  vec3 graded = gradedLinear + gradedHdrEnergy * 0.85;
+  vec3 graded = gradedLinear + gradedHdrEnergy * 0.92;
 
   // 5. Crisp Motion-Responsive Temporal Stabilization (smooths static sub-pixel shimmer with zero smear on movement)
   vec3 stabilized = graded;
@@ -133,6 +162,14 @@ void main() {
   gl_FragColor = vec4(max(stabilized, vec3(0.0)), 1.0);
 }
 `;
+
+// ============================================================================
+// COLOR-SPACE CONTRACT (Pass 5 — COMPOSITE_GRADE_FRAG):
+// - Input/Output: Linear HDR (`compositeTarget` -> `EffectComposer` buffer).
+// - Applies: Color Mode grading, Matrix Vision, Glitch tearing, CRT Scanlines.
+// - Note: `uGrainIntensity` is locked to `0.0` in Pass 5 so film grain is
+//         applied ONCE in sRGB space inside `FinalAsciiOutputShader`.
+// ============================================================================
 
 const COMPOSITE_GRADE_FRAG = /* glsl */ `
 precision highp float;
@@ -302,7 +339,7 @@ function isRenderableLeaf(obj: THREE.Object3D): boolean {
  * 3. `ascii.frag.glsl` -> `compositeTarget` (full display resolution HalfFloat HDR + depth): Layer-1 Micro-ASCII.
  * 4. Layer-2 Pass (`compositeTarget`, depth cleared only): Renders 3D overlapping characters (`I` grass, canopy,
  *    rain, glyph particles) with exact 3D occlusion against `sceneColorTarget`'s `depthTexture`.
- * 5. `compositeGradeMaterial` -> `outputTarget`: Unified Color Mode, Saturation, Matrix Vision, Glitch, Scanlines & Grain.
+ * 5. `compositeGradeMaterial` -> `outputTarget`: Unified Color Mode, Saturation, Matrix Vision, Glitch & Scanlines (grain delegated to FinalAsciiOutputShader).
  */
 export class AsciiPostProcess {
   public readonly sceneColorTarget: THREE.WebGLRenderTarget;
@@ -321,6 +358,7 @@ export class AsciiPostProcess {
   private stabilizePongTarget: THREE.WebGLRenderTarget;
   private stabilizeToggle = 0;
   private hasStabilizeHistory = false;
+  private needsStabilizeClear = true;
 
   private readonly stabilizeScene: THREE.Scene;
   private readonly asciiScene: THREE.Scene;
@@ -554,7 +592,8 @@ export class AsciiPostProcess {
       },
     });
 
-    // Pass 5 Material: Unified Color Mode / Matrix / Glitch / Scanlines / Grain over Layer 1 + Layer 2
+    // Pass 5 Material: Unified Color Mode / Matrix / Glitch / Scanlines over Layer 1 + Layer 2
+    // (uGrainIntensity locked to 0.0; film grain is owned exclusively by FinalAsciiOutputShader)
     this.compositeGradeMaterial = new THREE.ShaderMaterial({
       vertexShader: asciiVertShader,
       fragmentShader: COMPOSITE_GRADE_FRAG,
@@ -579,7 +618,7 @@ export class AsciiPostProcess {
         uMatrixMix: { value: 0.0 },
         uGlitchIntensity: { value: 0.0 },
         uScanlineIntensity: { value: this.calibration.scanlineIntensity },
-        uGrainIntensity: { value: this.calibration.grainIntensity },
+        uGrainIntensity: { value: 0.0 },
         uTime: { value: 0.0 },
       },
     });
@@ -647,6 +686,7 @@ export class AsciiPostProcess {
   public resetTemporalHistory(): void {
     this.hasStabilizeHistory = false;
     this.stabilizeToggle = 0;
+    this.needsStabilizeClear = true;
   }
 
   private syncGrainradUniforms(): void {
@@ -727,11 +767,12 @@ export class AsciiPostProcess {
     g.uColorMode.value = colorModeToInt(this.calibration.colorMode);
     g.uSaturation.value = this.calibration.saturation;
     g.uScanlineIntensity.value = this.calibration.scanlineIntensity;
-    g.uGrainIntensity.value = this.calibration.grainIntensity;
+    // Film grain is delegated exclusively to FinalAsciiOutputShader (Renderer.ts)
+    g.uGrainIntensity.value = 0.0;
   }
 
   public setZoomCellScale(scale: number): void {
-    const clamped = Math.max(0.75, Math.min(1.25, scale));
+    const clamped = Math.max(0.72, Math.min(1.65, scale));
     if (Math.abs(clamped - this.zoomCellScale) > 0.002) {
       this.zoomCellScale = clamped;
       this.syncCellUniforms();
@@ -785,6 +826,7 @@ export class AsciiPostProcess {
     );
     this.hasStabilizeHistory = false;
     this.stabilizeToggle = 0;
+    this.needsStabilizeClear = true;
 
     const normalScale = 0.85;
     this.normalTarget.setSize(
@@ -832,22 +874,29 @@ export class AsciiPostProcess {
     this.mutedReflectorHandlers.length = 0;
     this.depthOccludedMaterials.length = 0;
 
-    // Partition visible renderable leaves into Layer 1 (structural) and Layer 2 (3D overlapping characters)
-    scene.traverseVisible(this.partitionObject);
-
-    // Pass 1: Clean Layer-1 3D HDR Color + Hardware DepthTexture (updates shadowMap once if enabled)
-    renderer.info.reset();
-    renderer.setRenderTarget(this.sceneColorTarget);
-    renderer.setClearColor(0x030508, 1);
-    renderer.clear(true, true, false);
-    renderer.render(scene, camera);
-
-    // Prevent Pass 2 (normals) and Pass 4 (Layer-2 characters with Layer-1 hidden) from
-    // redundantly re-rendering or wiping the shadow map on hardware GPUs.
+    // Save all mutated renderer/scene state before entering try/finally
     const prevShadowAutoUpdate = renderer.shadowMap.autoUpdate;
-    renderer.shadowMap.autoUpdate = false;
+    const prevOverrideMaterial = scene.overrideMaterial;
+    const prevSceneBackground = scene.background;
+    const prevAutoClear = renderer.autoClear;
+    renderer.getClearColor(_savedClearColor);
+    const prevClearAlpha = renderer.getClearAlpha();
 
     try {
+      // Partition visible renderable leaves into Layer 1 (structural) and Layer 2 (3D overlapping characters)
+      scene.traverseVisible(this.partitionObject);
+
+      // Pass 1: Clean Layer-1 3D HDR Color + Hardware DepthTexture (updates shadowMap once if enabled)
+      renderer.info.reset();
+      renderer.setRenderTarget(this.sceneColorTarget);
+      renderer.setClearColor(0x030508, 1);
+      renderer.clear(true, true, false);
+      renderer.render(scene, camera);
+
+      // Prevent Pass 2 (normals) and Pass 4 (Layer-2 characters with Layer-1 hidden) from
+      // redundantly re-rendering or wiping the shadow map on hardware GPUs.
+      renderer.shadowMap.autoUpdate = false;
+
       // Pass 2: Layer-1 View-Space Normals (skip transparent particles & mute recursive Reflectors)
       for (let i = 0; i < this.hiddenLayer1Objects.length; i++) {
         const obj = this.hiddenLayer1Objects[i];
@@ -861,8 +910,6 @@ export class AsciiPostProcess {
         }
       }
 
-      const prevOverride = scene.overrideMaterial;
-      const prevBg = scene.background;
       scene.overrideMaterial = this.normalOverrideMaterial;
       scene.background = null;
 
@@ -871,8 +918,8 @@ export class AsciiPostProcess {
       renderer.clear(true, true, false);
       renderer.render(scene, camera);
 
-      scene.overrideMaterial = prevOverride;
-      scene.background = prevBg;
+      scene.overrideMaterial = prevOverrideMaterial;
+      scene.background = prevSceneBackground;
 
       for (let i = 0; i < this.hiddenNormalPassObjects.length; i++) {
         this.hiddenNormalPassObjects[i].visible = true;
@@ -884,6 +931,19 @@ export class AsciiPostProcess {
       }
       this.mutedReflectorObjs.length = 0;
       this.mutedReflectorHandlers.length = 0;
+
+      // Pass 2.5: Explicit ping-pong clear after boot / resize / temporal reset (zero stale VRAM reads)
+      if (this.needsStabilizeClear) {
+        renderer.setRenderTarget(this.stabilizePingTarget);
+        renderer.setClearColor(0x030508, 1);
+        renderer.clear(true, false, false);
+        renderer.setRenderTarget(this.stabilizePongTarget);
+        renderer.setClearColor(0x030508, 1);
+        renderer.clear(true, false, false);
+        this.hasStabilizeHistory = false;
+        this.stabilizeToggle = 0;
+        this.needsStabilizeClear = false;
+      }
 
       // Pass 2.5: Grainrad Motion-Aware Temporal Stabilization & Pre-Grading (Ping-Pong)
       const readTarget =
@@ -941,32 +1001,38 @@ export class AsciiPostProcess {
           if (u.uUseExternalDepth) u.uUseExternalDepth.value = 1.0;
         }
 
-        const prevSceneBg = scene.background;
-        const prevAutoClear = renderer.autoClear;
         scene.background = null;
         renderer.autoClear = false;
         renderer.setRenderTarget(this.compositeTarget);
         // Clear depth buffer ONLY so Layer-2 self-sorts while preserving Layer-1 Micro-ASCII color!
         renderer.clear(false, true, false);
         renderer.render(scene, camera);
-        renderer.autoClear = prevAutoClear;
-        scene.background = prevSceneBg;
 
-        // Disable external depth occlusion when returning to normal rendering (RAW_3D / Legacy)
-        for (let i = 0; i < this.depthOccludedMaterials.length; i++) {
-          const u = this.depthOccludedMaterials[i].uniforms;
-          if (u.uUseExternalDepth) u.uUseExternalDepth.value = 0.0;
-        }
-        for (let i = 0; i < this.hiddenLayer1Objects.length; i++) {
-          this.hiddenLayer1Objects[i].visible = true;
-        }
-      } else {
-        for (let i = 0; i < this.layer2Objects.length; i++) {
-          this.layer2Objects[i].visible = true;
-        }
+        renderer.autoClear = prevAutoClear;
+        scene.background = prevSceneBackground;
       }
+
+      // Pass 5: Unified Color Mode / Matrix / Glitch / Scanlines -> `outputTarget`
+      this.compositeGradeMaterial.uniforms.uTime.value = elapsedTime;
+      renderer.setRenderTarget(outputTarget);
+      renderer.setClearColor(0x030508, 1);
+      renderer.clear(true, false, false);
+      renderer.render(this.gradeScene, this.postCamera);
+
+      this.renderStatsScratch.drawCalls = renderer.info.render.calls;
+      this.renderStatsScratch.triangles = renderer.info.render.triangles;
     } finally {
+      // Unconditionally restore all mutated WebGL2/scene states & depth-occlusion flags
       renderer.shadowMap.autoUpdate = prevShadowAutoUpdate;
+      renderer.autoClear = prevAutoClear;
+      scene.overrideMaterial = prevOverrideMaterial;
+      scene.background = prevSceneBackground;
+      renderer.setClearColor(_savedClearColor, prevClearAlpha);
+
+      for (let i = 0; i < this.depthOccludedMaterials.length; i++) {
+        const u = this.depthOccludedMaterials[i].uniforms;
+        if (u.uUseExternalDepth) u.uUseExternalDepth.value = 0.0;
+      }
       for (let i = 0; i < this.hiddenNormalPassObjects.length; i++) {
         this.hiddenNormalPassObjects[i].visible = true;
       }
@@ -987,15 +1053,6 @@ export class AsciiPostProcess {
       this.depthOccludedMaterials.length = 0;
     }
 
-    // Pass 5: Unified Color Mode / Matrix / Glitch / Scanlines / Grain -> `outputTarget`
-    this.compositeGradeMaterial.uniforms.uTime.value = elapsedTime;
-    renderer.setRenderTarget(outputTarget);
-    renderer.setClearColor(0x030508, 1);
-    renderer.clear(true, false, false);
-    renderer.render(this.gradeScene, this.postCamera);
-
-    this.renderStatsScratch.drawCalls = renderer.info.render.calls;
-    this.renderStatsScratch.triangles = renderer.info.render.triangles;
     return this.renderStatsScratch;
   }
 

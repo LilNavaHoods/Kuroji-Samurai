@@ -1,5 +1,11 @@
 precision highp float;
 
+// Color-Space Contract (Kuroji-Samurai):
+// - Evaluates lighting and outputs linear HDR values (`toneMapped: false`).
+// - Per-material `uGamma` and `uContrast` calibrate ASCII glyph-ramp selection luminance ONLY.
+// - Final `uExposure`, `softHdrShoulder`, `uVignetteIntensity`, `uGrainIntensity`, and
+//   linear->sRGB encoding (`pow(1/2.2)`) are applied once in `FinalAsciiOutputShader` (`Renderer.ts`).
+
 #define MAX_POINT_LIGHTS 12
 
 uniform sampler2D uGlyphAtlas;
@@ -99,28 +105,34 @@ float hash21(vec2 p) {
   return fract(p.x * p.y);
 }
 
-// Ordered 4x4 Bayer dithering matrix (Grainrad-style smooth tonal quantization without banding)
+// Ordered 4x4 Bayer dithering matrix centered in (0, 1) (mean = 0.5, zero bias on centered offset)
 float bayer4x4(vec2 cell) {
   vec2 c = mod(floor(cell), 4.0);
   int x = int(c.x);
   int y = int(c.y);
   int idx = y * 4 + x;
-  if (idx == 0)  return  0.0 / 16.0;
-  if (idx == 1)  return  8.0 / 16.0;
-  if (idx == 2)  return  2.0 / 16.0;
-  if (idx == 3)  return 10.0 / 16.0;
-  if (idx == 4)  return 12.0 / 16.0;
-  if (idx == 5)  return  4.0 / 16.0;
-  if (idx == 6)  return 14.0 / 16.0;
-  if (idx == 7)  return  6.0 / 16.0;
-  if (idx == 8)  return  3.0 / 16.0;
-  if (idx == 9)  return 11.0 / 16.0;
-  if (idx == 10) return  1.0 / 16.0;
-  if (idx == 11) return  9.0 / 16.0;
-  if (idx == 12) return 15.0 / 16.0;
-  if (idx == 13) return  7.0 / 16.0;
-  if (idx == 14) return 13.0 / 16.0;
-  return 5.0 / 16.0;
+  float v = 5.0;
+  if (idx == 0)       v =  0.0;
+  else if (idx == 1)  v =  8.0;
+  else if (idx == 2)  v =  2.0;
+  else if (idx == 3)  v = 10.0;
+  else if (idx == 4)  v = 12.0;
+  else if (idx == 5)  v =  4.0;
+  else if (idx == 6)  v = 14.0;
+  else if (idx == 7)  v =  6.0;
+  else if (idx == 8)  v =  3.0;
+  else if (idx == 9)  v = 11.0;
+  else if (idx == 10) v =  1.0;
+  else if (idx == 11) v =  9.0;
+  else if (idx == 12) v = 15.0;
+  else if (idx == 13) v =  7.0;
+  else if (idx == 14) v = 13.0;
+  return (v + 0.5) / 16.0;
+}
+
+vec3 safeNormalize(vec3 v, vec3 fallback) {
+  float lenSq = dot(v, v);
+  return lenSq > 1e-8 ? v * inversesqrt(lenSq) : fallback;
 }
 
 float valueNoise2D(vec2 p) {
@@ -150,7 +162,7 @@ float sampleFakeShadow(vec2 worldXZ) {
   return mix(1.0, s, borderMask);
 }
 
-// Analytic cotangent-frame normal perturbation via screen-space derivatives (no tangent buffer needed)
+// Analytic cotangent-frame normal perturbation via screen-space derivatives (seam-safe for .glb meshes)
 vec3 perturbNormalScreenSpace(vec3 geomN, vec3 worldPos, vec2 texUv, vec3 mapNormal, float scale) {
   vec3 dPosX = dFdx(worldPos);
   vec3 dPosY = dFdy(worldPos);
@@ -162,10 +174,12 @@ vec3 perturbNormalScreenSpace(vec3 geomN, vec3 worldPos, vec2 texUv, vec3 mapNor
   vec3 T = dp2perp * dUvX.x + dp1perp * dUvY.x;
   vec3 B = dp2perp * dUvX.y + dp1perp * dUvY.y;
 
-  float invMax = inversesqrt(max(dot(T, T), dot(B, B)) + 1e-6);
+  float maxTB = max(dot(T, T), dot(B, B));
+  if (maxTB < 1e-8) return geomN;
+  float invMax = inversesqrt(maxTB + 1e-6);
   vec3 nSample = mapNormal * 2.0 - 1.0;
-  nSample.xy *= scale;
-  return normalize(geomN + (T * nSample.x + B * nSample.y) * invMax);
+  nSample.xy *= clamp(scale, 0.0, 2.5);
+  return safeNormalize(geomN + (T * nSample.x + B * nSample.y) * invMax, geomN);
 }
 
 vec2 computeSurfaceCoords(
@@ -238,7 +252,7 @@ void main() {
     }
   }
 
-  vec3 geomN = normalize(vWorldNormal);
+  vec3 geomN = safeNormalize(vWorldNormal, vec3(0.0, 1.0, 0.0));
   if (!gl_FrontFacing) geomN = -geomN;
 
   vec2 texUv = uMappingMode > 0.5 && uMappingMode < 1.5
@@ -253,7 +267,7 @@ void main() {
     N = perturbNormalScreenSpace(geomN, vWorldPos, texUv, mapN, uNormalScale);
   }
 
-  vec3 V = normalize(cameraPosition - vWorldPos);
+  vec3 V = safeNormalize(cameraPosition - vWorldPos, vec3(0.0, 0.0, 1.0));
 
   float roughSample = 0.65;
   if (uHasRoughnessMap > 0.5) {
@@ -267,21 +281,21 @@ void main() {
   }
 
   // 1. Directional Moonlight (cool teal-blue key from upper-left quadrant)
-  vec3 Ldir = normalize(uDirLightDir);
+  vec3 Ldir = safeNormalize(uDirLightDir, vec3(0.0, 1.0, 0.0));
   float ndotl = max(dot(N, Ldir), 0.0);
   float wrappedNdotL = clamp(dot(N, Ldir) * 0.62 + 0.38, 0.0, 1.0);
   vec3 directLight = uDirLightColor * uDirLightIntensity * mix(ndotl, wrappedNdotL, 0.3);
 
-  vec3 Hdir = normalize(Ldir + V);
+  vec3 Hdir = safeNormalize(Ldir + V, N);
   float specDir = pow(max(dot(N, Hdir), 0.0), mix(18.0, 38.0, 1.0 - roughSample)) * wetFactor;
   vec3 specLight = uDirLightColor * specDir * 0.52;
 
-  // 2. Nocturnal Hemisphere Ambient Fill + Projected Fake Shadow Modulation
+  // 2. Nocturnal Hemisphere Ambient Fill + Projected Fake Shadow Modulation (floor lifted to prevent pitch-black crush)
   float hemiMix = N.y * 0.5 + 0.5;
   vec3 ambientLight = mix(uHemiGroundColor, uHemiSkyColor, hemiMix) * uHemiIntensity;
 
   float fakeShadow = sampleFakeShadow(vWorldPos.xz);
-  float shadowMul = mix(0.28, 1.0, fakeShadow);
+  float shadowMul = mix(0.36, 1.0, fakeShadow);
   ambientLight *= shadowMul;
   directLight *= shadowMul;
   specLight *= shadowMul;
@@ -295,60 +309,73 @@ void main() {
     float mortarDry = smoothstep(0.18, 0.42, roughSample);
     puddleMask = smoothstep(0.40, 0.65, puddleNoise) * upMask * (1.0 - mortarDry * 0.45) * clamp(uWetPuddleReflect, 0.0, 1.5);
     if (puddleMask > 0.01) {
-      vec3 puddleN = normalize(mix(N, vec3(0.0, 1.0, 0.0), 0.78));
-      vec3 puddleHdir = normalize(Ldir + V);
+      vec3 puddleN = safeNormalize(mix(N, vec3(0.0, 1.0, 0.0), 0.78), vec3(0.0, 1.0, 0.0));
+      vec3 puddleHdir = safeNormalize(Ldir + V, puddleN);
       float moonPuddleSpec = pow(max(dot(puddleN, puddleHdir), 1e-4), 76.0);
-      puddleReflectSum += uDirLightColor * moonPuddleSpec * 0.42 * puddleMask * shadowMul;
+      puddleReflectSum += uDirLightColor * moonPuddleSpec * 0.38 * puddleMask * shadowMul;
     }
   }
 
-  // 3. Up to 12 Dynamic Scene PointLights (warm lanterns + flaming katana + shrine glows + spells + braziers)
+  // 3. Up to 12 Dynamic Scene PointLights (continuous zero-cutoff radial falloff, organic halos)
   vec3 pointLightSum = vec3(0.0);
   float warmEnergy = 0.0;
   for (int i = 0; i < MAX_POINT_LIGHTS; i++) {
     if (i >= uPointLightCount) break;
     vec3 toLight = uPointLightPos[i] - vWorldPos;
-    float dist = length(toLight);
     float maxDist = max(uPointLightDistance[i], 0.001);
-    if (dist < maxDist) {
-      vec3 Lp = toLight / max(dist, 0.0001);
-      float pNdotL = max(dot(N, Lp), 0.0);
-      float normDist = clamp(dist / maxDist, 0.0, 1.0);
-      float smoothFalloff = pow(max(1.0 - normDist * normDist, 0.0), 2.0);
-      float atten = smoothFalloff / (1.0 + pow(max(dist, 0.001), max(uPointLightDecay[i], 1.0)) * 0.14);
-      vec3 contrib = uPointLightColor[i] * (pNdotL * 0.8 + 0.2) * atten;
-      pointLightSum += contrib;
+    float distSq = dot(toLight, toLight);
+    if (distSq >= maxDist * maxDist) continue;
 
-      float warmth = smoothstep(0.0, 0.35, uPointLightColor[i].r - uPointLightColor[i].b * 0.8);
-      warmEnergy += dot(contrib, vec3(0.3, 0.59, 0.11)) * warmth;
+    float dist = sqrt(distSq);
+    float normDist = dist / maxDist;
+    // Smooth window approaches 0 with zero slope at normDist = 1.0 (no abrupt bubble ring at maxDist)
+    float w = 1.0 - normDist * normDist;
+    float smoothFalloff = w * w;
+    if (smoothFalloff <= 1e-4) continue;
 
-      if (wetFactor > 0.02) {
-        vec3 Hp = normalize(Lp + V);
-        float pSpec = pow(max(dot(N, Hp), 1e-4), 22.0) * atten * wetFactor;
-        specLight += uPointLightColor[i] * pSpec * 0.38;
-      }
+    float atten = smoothFalloff / (1.0 + pow(max(dist, 0.001), max(uPointLightDecay[i], 1.0)) * 0.14);
+    if (atten <= 1e-4) continue;
 
-      if (puddleMask > 0.01) {
-        // Anisotropic elongated wet-ground specular reflection toward viewer
-        vec3 puddleN = normalize(mix(N, vec3(0.0, 1.0, 0.0), 0.82));
-        vec3 Rp = reflect(-V, puddleN);
-        vec3 toFlat = normalize(vec3(Lp.x, max(Lp.y, 0.08), Lp.z));
-        float align = max(dot(Rp, toFlat), 0.0);
-        float streak = pow(max(align, 1e-4), 14.0) * (0.48 + 0.52 * smoothFalloff);
-        float closePool = smoothFalloff * 0.36;
-        puddleReflectSum += uPointLightColor[i] * (streak * 1.28 + closePool) * puddleMask;
-      }
+    vec3 Lp = toLight / max(dist, 0.0001);
+    float pNdotL = max(dot(N, Lp), 0.0);
+    vec3 contrib = uPointLightColor[i] * (pNdotL * 0.78 + 0.22) * atten;
+    pointLightSum += contrib;
+
+    float warmth = smoothstep(0.0, 0.35, uPointLightColor[i].r - uPointLightColor[i].b * 0.8);
+    warmEnergy += dot(contrib, vec3(0.3, 0.59, 0.11)) * warmth;
+
+    if (wetFactor > 0.02) {
+      vec3 Hp = safeNormalize(Lp + V, N);
+      float pSpec = pow(max(dot(N, Hp), 1e-4), 22.0) * atten * wetFactor;
+      specLight += uPointLightColor[i] * pSpec * 0.36;
+    }
+
+    if (puddleMask > 0.01) {
+      // Anisotropic wet-ground reflection weighted strictly by smoothFalloff so it fades to 0 before maxDist
+      vec3 puddleN = safeNormalize(mix(N, vec3(0.0, 1.0, 0.0), 0.82), vec3(0.0, 1.0, 0.0));
+      vec3 Rp = reflect(-V, puddleN);
+      vec3 toFlat = safeNormalize(vec3(Lp.x, max(Lp.y, 0.08), Lp.z), vec3(0.0, 1.0, 0.0));
+      float align = max(dot(Rp, toFlat), 0.0);
+      float haloFalloff = smoothFalloff * smoothstep(1.0, 0.06, normDist);
+      float streak = pow(max(align, 1e-4), 16.0) * haloFalloff * (0.55 + 0.45 * smoothFalloff);
+      float closePool = haloFalloff * 0.28;
+      puddleReflectSum += uPointLightColor[i] * (streak * 1.08 + closePool) * puddleMask;
     }
   }
 
-  // 4. Relief, Cloth Folds & Edge Highlighting (augmented by PBR normal texture curvature)
+  // Soft shoulder compression prevents multi-light overlaps from blooming into blocky cell bubbles
+  vec3 softPointLight = pointLightSum / (vec3(1.0) + pointLightSum * 0.45);
+  vec3 softPuddleReflect = puddleReflectSum / (vec3(1.0) + puddleReflectSum * 0.65);
+  float softWarmEnergy = warmEnergy / (1.0 + warmEnergy * 0.75);
+
+  // 4. Relief, Cloth Folds & Edge Highlighting (clamped against UV-seam normal spikes)
   float fresnel = pow(max(1.0 - max(dot(N, V), 0.0), 1e-4), max(uRimPower, 1.0));
-  float geomCurv = length(fwidth(geomN));
-  float normalMicroDelta = uHasNormalMap > 0.5 ? length(N - geomN) * 0.72 : 0.0;
+  float geomCurv = min(length(fwidth(geomN)), 1.5);
+  float normalMicroDelta = uHasNormalMap > 0.5 ? min(length(N - geomN) * 0.72, 0.85) : 0.0;
   float normalCurv = clamp(geomCurv * 2.4 + normalMicroDelta, 0.0, 1.0);
   float edgeRelief = clamp(normalCurv * 0.82 + fresnel * 0.58, 0.0, 1.0) * uEdgeBoost;
 
-  vec3 totalLight = ambientLight + directLight + pointLightSum + specLight + puddleReflectSum * 0.55;
+  vec3 totalLight = ambientLight + directLight + softPointLight + specLight + softPuddleReflect * 0.48;
   vec3 effBaseColor = uBaseColor;
   vec3 effBgColor = uBgColor;
   vec3 effUnderlayColor = uUnderlayColor;
@@ -417,22 +444,26 @@ void main() {
     tintedAlbedo = mix(tintedAlbedo, uAccentColor * vInstanceColor * vVertColor * mapAlbedo, accentMask);
   }
 
-  float foldCrestPos = max(vFoldCrest, 0.0);
-  float foldTrough = max(-vFoldCrest, 0.0);
+  float safeFoldCrest = clamp(vFoldCrest, -1.0, 1.0);
+  float foldCrestPos = clamp(safeFoldCrest, 0.0, 1.0);
+  float foldTrough = clamp(-safeFoldCrest, 0.0, 1.0);
+  float safeFoldContrast = clamp(uFoldContrast, 0.0, 2.2);
   float foldAO = uClothFolds > 0.0001
-    ? clamp(1.0 + (foldCrestPos * 0.34 - foldTrough * 0.88) * uFoldContrast, 0.06, 1.48)
+    ? clamp(1.0 + (foldCrestPos * 0.34 - foldTrough * 0.78) * safeFoldContrast, 0.16, 1.44)
     : 1.0;
 
   vec3 effRimColor = mix(effRimColorBase, uAccentColor * 1.35 + vec3(0.18), accentMask * 0.55);
-  vec3 rimLight = effRimColor * fresnel * uRimStrength * mix(1.0, foldAO, 0.55);
+  vec3 rimLight = effRimColor * fresnel * uRimStrength * mix(1.0, foldAO, 0.45);
 
   // Clean 3D Lighting Input (used in PURE_ASCII, MATRIX, RAW_3D, WIREFRAME — zero double-ASCII!)
   if (uRawMode > 0.5) {
-    float warmBoostRaw = clamp(warmEnergy * 0.22, 0.0, 0.28);
-    vec3 edgeAccent = mix(effRimColor, vec3(1.0, 0.84, 0.58), clamp(warmEnergy * 0.95, 0.0, 1.0)) * (edgeRelief * 0.22);
-    vec3 rawLit = mix(effBgColor, tintedAlbedo, 0.92) * (totalLight * foldAO * (1.08 + warmBoostRaw) + effEmissive * 0.6 * zoneGlowGain) + rimLight * 1.05 + edgeAccent;
+    float warmBoostRaw = clamp(softWarmEnergy * 0.22, 0.0, 0.28);
+    vec3 edgeAccent = mix(effRimColor, vec3(1.0, 0.84, 0.58), clamp(softWarmEnergy * 0.95, 0.0, 1.0)) * (edgeRelief * 0.24);
+    // Subtle nocturnal ambient floor preserves stone/ground readability against #030508 without washing out silhouettes
+    vec3 nightReadFloor = tintedAlbedo * mix(0.04, 0.08, hemiMix) * shadowMul;
+    vec3 rawLit = mix(effBgColor, tintedAlbedo, 0.92) * (totalLight * foldAO * (1.08 + warmBoostRaw) + effEmissive * 0.6 * zoneGlowGain) + nightReadFloor + rimLight * 1.08 + edgeAccent;
     rawLit = mix(rawLit, uHitFlashColor, clamp(uHitFlash * 0.85, 0.0, 0.9));
-    rawLit = min(rawLit, vec3(1.15));
+    rawLit = min(rawLit, vec3(1.18));
     float rawFog = 1.0 - exp(-uFogDensity * uFogDensity * vViewDist * vViewDist);
     vec3 rawOut = mix(rawLit, uFogColor, clamp(rawFog, 0.0, 1.0));
     gl_FragColor = vec4(rawOut, uAlphaOpacity);
@@ -483,7 +514,7 @@ void main() {
   vec3 baseUnderlay = mix(effUnderlayColor, tintedAlbedo * 0.06, clamp(uUnderlayStrength, 0.0, 1.0));
   float solidFillWeight = effZoneId > 0.5 ? 0.18 : 0.14;
   vec3 materialUnderlay =
-    baseUnderlay * (0.35 + 0.35 * (ambientLight + directLight * 0.25 + pointLightSum * 0.35)) * mix(1.0, foldAO, 0.88) +
+    baseUnderlay * (0.38 + 0.35 * (ambientLight + directLight * 0.25 + softPointLight * 0.32)) * mix(1.0, foldAO, 0.88) +
     litSurface * (solidFillWeight * clamp(uUnderlayStrength + 0.06, 0.04, 0.42) * clamp(uLumScale, 0.25, 1.15));
 
   if (effZoneId > 2.5 && effZoneId < 3.5) {
@@ -502,23 +533,28 @@ void main() {
     materialUnderlay = min(materialUnderlay, vec3(underlayCap));
   }
 
-  // Continuous world-space ASCII terrain texture with readable organic luminance floor
+  // Continuous world-space ASCII terrain & stone texture with lifted nocturnal readability floor
   float terrainBreakup = 0.0;
   float terrainFloorLuma = 0.0;
   if (uMappingMode > 0.5 && uMappingMode < 1.5 && uLumScale < 0.45) {
     float org = terrainOrganicNoise(vWorldPos.xz);
     float micro = hash21(cellId + floor(vWorldPos.xz * 0.5));
-    terrainBreakup = (org - 0.50) * 0.16 + (micro - 0.5) * 0.08;
-    terrainFloorLuma = mix(0.07, 0.15, fakeShadow) * (0.65 + 0.35 * org);
+    terrainBreakup = (org - 0.50) * 0.14 + (micro - 0.5) * 0.06;
+    terrainFloorLuma = mix(0.11, 0.20, fakeShadow) * (0.72 + 0.28 * org);
+  } else if (uMappingMode > 0.5 && uMappingMode < 1.5) {
+    // Stone paths, ledges, and roof slates keep minimal separation from #030508 void in deep shadow
+    terrainFloorLuma = mix(0.08, 0.14, fakeShadow);
   }
 
   // Calibrated luminance respects PBR albedo contrast + specular glint + soft highlight knee + fold relief
   vec3 glyphLitSurface = litSurface + metallicHighlight * 0.42 + specLight * 0.32;
   float rawLuma = dot(glyphLitSurface, vec3(0.2126, 0.7152, 0.0722));
   float kneeLuma = uClothFolds > 0.0001 ? rawLuma / (1.0 + rawLuma * 0.30) : rawLuma;
-  float warmBoost = clamp(warmEnergy * 0.48, 0.0, 0.52);
-  float reliefBoost = edgeRelief * 0.32 * (0.38 + 0.62 * clarity);
-  float foldLumaShift = uClothFolds > 0.0001 ? (foldCrestPos * 0.24 - foldTrough * 0.52) * uFoldContrast : 0.0;
+  float warmBoost = clamp(softWarmEnergy * 0.34, 0.0, 0.38);
+  float reliefBoost = edgeRelief * 0.34 * (0.40 + 0.60 * clarity);
+  float foldLumaShift = uClothFolds > 0.0001
+    ? clamp((foldCrestPos * 0.22 - foldTrough * 0.44) * safeFoldContrast, -0.45, 0.35)
+    : 0.0;
   float baseCalibrated = pow(max(kneeLuma, 1e-4), uGamma) * uContrast;
   float calibratedLuma = max(
     terrainFloorLuma,
@@ -534,15 +570,12 @@ void main() {
     )
   );
 
-  // Micro-dither Bayer 4x4 over calibratedLuma for silky shadow transitions on walls & ground
-  calibratedLuma = clamp(calibratedLuma + (bayer4x4(cellId) - 0.5) * 0.12, 0.0, 1.0);
-
-  // Ordered Bayer 4x4 dithering across glyph ramp [uMinGlyph, uMaxGlyph]
+  // Single ordered Bayer 4x4 dithering across glyph ramp [uMinGlyph, uMaxGlyph] (zero double-Bayer)
   float maxAllowedIdx = max(uGlyphCount - 1.0, 0.0);
   float minIdx = clamp(floor(uMinGlyph), 0.0, maxAllowedIdx);
   float maxIdx = clamp(floor(uMaxGlyph), minIdx, maxAllowedIdx);
   float bandSpan = max(maxIdx - minIdx + 1.0, 1.0);
-  float bayerOffset = (bayer4x4(cellId) - 0.5) * (0.85 / bandSpan) * (0.45 + 0.55 * clarity);
+  float bayerOffset = (bayer4x4(cellId) - 0.5) * (0.78 / bandSpan) * (0.40 + 0.60 * clarity);
   float ditheredLuma = clamp(calibratedLuma + bayerOffset, 0.0, 0.9999);
   float glyphIndex = minIdx + floor(ditheredLuma * bandSpan);
 
@@ -559,12 +592,12 @@ void main() {
   float glyphMask = smoothstep(0.45 - edgeHalf, 0.45 + edgeHalf, rawMask) * cellFrame;
 
   // Temperature-tinted glyph ink scaled by value hierarchy (uLumScale)
-  float warmMix = clamp(warmEnergy * 0.95, 0.0, 1.0);
+  float warmMix = clamp(softWarmEnergy * 0.92, 0.0, 1.0);
   vec3 coolInkTint = vec3(0.92, 0.97, 1.04);
   vec3 warmInkTint = vec3(1.12, 0.94, 0.72);
   vec3 tempTint = effZoneId > 0.5 ? mix(vec3(1.0), warmInkTint, warmMix * 0.32) : mix(coolInkTint, warmInkTint, warmMix);
 
-  vec3 edgeInkLift = mix(effRimColor, vec3(1.0, 0.86, 0.64), warmMix * 0.52) * (edgeRelief * 0.28);
+  vec3 edgeInkLift = mix(effRimColor, vec3(1.0, 0.86, 0.64), warmMix * 0.52) * (edgeRelief * 0.30);
   vec3 inkRaw = ((litSurface * 1.62 + tintedAlbedo * (0.24 + effEmissive * 0.68 * zoneGlowGain) + edgeInkLift) * tempTint) * uLumScale;
 
   // Crimson Lacquer warm edge shift (deep scarlet core -> amber-orange highlight on plate edges)
@@ -584,8 +617,11 @@ void main() {
     inkRaw = mix(inkRaw, ironInk * (0.62 + 0.48 * calibratedLuma), 0.52);
   }
 
-  // Allow dynamic point lights (Will-o'-the-Wisp, warm lanterns) to lift nearby ASCII characters cleanly
-  vec3 localPointLift = pointLightSum * tintedAlbedo * (0.42 + 0.22 * warmMix);
+  // Smoothly clamped point-light lift prevents lanterns/wisps from forming blocky cell bubbles
+  vec3 localPointLift = min(
+    softPointLight * mix(tintedAlbedo, vec3(1.0), 0.12) * (0.30 + 0.16 * warmMix),
+    vec3(0.46)
+  );
   float inkCap = effZoneId > 0.5 && effZoneId < 2.5 ? min(1.08, 0.96 + 0.08 * zoneGlowGain) : 1.04;
   vec3 inkColor = min(inkRaw + localPointLift, vec3(inkCap));
 
@@ -599,10 +635,12 @@ void main() {
     float inkPresence = smoothstep(0.012, 0.085, calibratedLuma + warmBoost * 0.35 + effEmissive * 0.25) * (0.62 + 0.38 * clarity);
     // Deep ink-black recess around glyph strokes so every ASCII letter reads with crisp terminal clarity
     vec3 recessedBase = materialUnderlay * mix(1.0, 0.42, (1.0 - glyphMask) * clarity * 0.78);
+    // Subtle continuous point-light halo decouples lantern/wisp glow from hard binary cell edges
+    vec3 organicPointHalo = softPointLight * tintedAlbedo * 0.09;
     float glyphBlend = clamp(glyphMask * inkPresence * 0.98, 0.0, 0.98);
-    composed = mix(recessedBase, inkColor, glyphBlend);
+    composed = mix(recessedBase + organicPointHalo, inkColor, glyphBlend);
     if (puddleMask > 0.01) {
-      composed += puddleReflectSum * (glyphMask * 0.48);
+      composed += softPuddleReflect * (0.14 + glyphMask * 0.32);
     }
   }
 

@@ -18,6 +18,11 @@ varying float vFoldCrest;
 
 #include <skinning_pars_vertex>
 
+vec3 safeNormalize(vec3 v, vec3 fallback) {
+  float lenSq = dot(v, v);
+  return lenSq > 1e-8 ? v * inversesqrt(lenSq) : fallback;
+}
+
 void main() {
   vUv = uv;
   vFoldCrest = 0.0;
@@ -37,7 +42,7 @@ void main() {
   vLocalPos = transformed;
 
   vec4 localPos = vec4(transformed, 1.0);
-  vec3 localNormal = normalize(objectNormal);
+  vec3 localNormal = safeNormalize(objectNormal, vec3(0.0, 1.0, 0.0));
   vec3 instCol = vec3(1.0);
 
   // Articulated cloth billowing, sculpted vertical pleats, stride flutter & smooth bell flare
@@ -47,13 +52,15 @@ void main() {
     float uvHem = clamp(1.0 - smoothstep(0.06, 0.92, uv.y), 0.0, 1.0);
     float hemWeight = waistLock * mix(0.65, 1.0, uvHem);
 
-    if (uClothFolds > 0.0001) {
-      float rXZ = length(position.xz);
-      float radialMask = smoothstep(0.04, 0.14, rXZ);
-      vec2 radDir = position.xz / max(rXZ, 0.0001);
-      vec2 tangDir = vec2(-radDir.y, radDir.x);
+    float rXZ = length(position.xz);
+    float safeRXZ = max(rXZ, 0.0001);
+    bool hasRadialAxis = rXZ > 0.0001;
+    vec2 radDir = hasRadialAxis ? (position.xz / safeRXZ) : vec2(0.0, 1.0);
+    vec2 tangDir = vec2(-radDir.y, radDir.x);
 
-      float theta = atan(position.z, position.x);
+    if (uClothFolds > 0.0001) {
+      float radialMask = smoothstep(0.04, 0.14, rXZ);
+      float theta = hasRadialAxis ? atan(position.z, position.x) : 0.0;
       float phaseA = theta * 7.0 - position.y * 1.45 + uStridePhase * 0.42;
       float phaseB = theta * 13.0 + position.y * 2.15 - uTime * 1.15;
       float foldWave = sin(phaseA) * 0.74 + cos(phaseB) * 0.26;
@@ -66,10 +73,10 @@ void main() {
       localPos.x += radDir.x * foldDisp;
       localPos.z += radDir.y * foldDisp;
 
-      float slopeScale = clamp(uClothFolds * crestWeight / max(rXZ, 0.14), 0.0, 0.78);
+      float slopeScale = clamp(uClothFolds * crestWeight / max(safeRXZ, 0.14), 0.0, 0.78);
       localNormal.xz -= tangDir * (dFoldDTheta * 0.30 * slopeScale);
-      localNormal = normalize(localNormal);
-      vFoldCrest = foldWave * crestWeight;
+      localNormal = safeNormalize(localNormal, vec3(0.0, 1.0, 0.0));
+      vFoldCrest = clamp(foldWave * crestWeight, -1.0, 1.0);
     }
 
     if (uClothSway > 0.0001 && hemWeight > 0.0001) {
@@ -81,20 +88,19 @@ void main() {
       float flutter = (waveA + waveB) * uClothSway * hemWeight * (0.62 + 0.38 * speedBoost);
 
       // Continuous radial bell flare & directional trailing lag below the waist on sprint/dash
-      float rXZ = length(position.xz);
-      vec2 radDir = position.xz / max(rXZ, 0.0001);
-      float bellExpand = (0.024 + uClothFlare * 0.058) * waistLock * waistLock;
+      float swayRadialMask = smoothstep(0.005, 0.06, rXZ);
+      float bellExpand = (0.024 + uClothFlare * 0.058) * waistLock * waistLock * swayRadialMask;
       float lagFactor = (0.042 + uClothFlare * 0.052) * hemWeight * hemWeight;
       localPos.x += radDir.x * bellExpand + flutter - clamp(uClothVelocity.x, -10.0, 10.0) * lagFactor * 0.34;
       localPos.z += radDir.y * bellExpand + flutter * 0.72 - clamp(uClothVelocity.z, -10.0, 10.0) * lagFactor;
 
       // Martial lunge / slash flare opens coat front slit cleanly to reveal hakama legs
       if (uAttackFlare > 0.001) {
-        vec2 radial = normalize(position.xz + vec2(0.0, 0.0001));
-        float burst = uAttackFlare * hemWeight * (0.15 + 0.05 * sin(uTime * 14.0 + position.x * 6.0));
-        float frontOpen = smoothstep(-0.08, 0.18, position.z) * sign(position.x) * uAttackFlare * hemWeight * 0.13;
-        localPos.x += radial.x * burst + frontOpen;
-        localPos.z += radial.y * burst;
+        float burst = uAttackFlare * hemWeight * swayRadialMask * (0.15 + 0.05 * sin(uTime * 14.0 + position.x * 6.0));
+        float frontSide = position.x > 0.0001 ? 1.0 : (position.x < -0.0001 ? -1.0 : 0.0);
+        float frontOpen = smoothstep(-0.08, 0.18, position.z) * frontSide * uAttackFlare * hemWeight * 0.13;
+        localPos.x += radDir.x * burst + frontOpen;
+        localPos.z += radDir.y * burst;
         localPos.y += burst * 0.24;
       }
     }
@@ -102,7 +108,7 @@ void main() {
 
   #ifdef USE_INSTANCING
     localPos = instanceMatrix * localPos;
-    localNormal = mat3(instanceMatrix) * localNormal;
+    localNormal = safeNormalize(mat3(instanceMatrix) * localNormal, vec3(0.0, 1.0, 0.0));
   #endif
 
   #ifdef USE_INSTANCING_COLOR
@@ -111,7 +117,7 @@ void main() {
 
   vec4 worldPosition = modelMatrix * localPos;
   vWorldPos = worldPosition.xyz;
-  vWorldNormal = normalize(mat3(modelMatrix) * localNormal);
+  vWorldNormal = safeNormalize(mat3(modelMatrix) * localNormal, vec3(0.0, 1.0, 0.0));
   vInstanceColor = instCol;
   vViewDist = length(cameraPosition - worldPosition.xyz);
 
