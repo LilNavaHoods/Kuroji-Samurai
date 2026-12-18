@@ -406,8 +406,14 @@ export class AsciiPostProcess {
       this.layer2Objects.push(obj);
       obj.visible = false;
       this.collectDepthOccludedMaterials(obj);
-    } else if (isRenderableLeaf(obj)) {
+      return;
+    }
+    if (isRenderableLeaf(obj)) {
       this.hiddenLayer1Objects.push(obj);
+    }
+    const children = obj.children;
+    for (let i = 0; i < children.length; i++) {
+      this.partitionObject(children[i]);
     }
   };
 
@@ -884,7 +890,7 @@ export class AsciiPostProcess {
 
     try {
       // Partition visible renderable leaves into Layer 1 (structural) and Layer 2 (3D overlapping characters)
-      scene.traverseVisible(this.partitionObject);
+      this.partitionObject(scene);
 
       // Pass 1: Clean Layer-1 3D HDR Color + Hardware DepthTexture (updates shadowMap once if enabled)
       renderer.info.reset();
