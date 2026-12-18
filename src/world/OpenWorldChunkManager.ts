@@ -1598,15 +1598,15 @@ export class OpenWorldChunkManager {
       instancedMeshes.push(rockMesh);
     }
 
-    // 4b. Layer-2 Riverbank Reeds & Roadside Shrubs (1 batched InstancedMesh per chunk)
+    // 4b. Layer-2 Riverbank Reeds, Meadow Ferns & Wildflower Shrubs (1 batched InstancedMesh per chunk)
     const reedShrubMatrices: THREE.Matrix4[] = [];
-    const reedShrubIsReed: boolean[] = [];
-    const maxReedShrubs = this.isSoftwareGl ? 56 : 112;
-    const reedStep = 2.6;
-    for (let gz = minZ + 1.4; gz < maxZ - 1.2 && reedShrubMatrices.length < maxReedShrubs; gz += reedStep) {
-      for (let gx = minX + 1.4; gx < maxX - 1.2 && reedShrubMatrices.length < maxReedShrubs; gx += reedStep) {
-        const jx = gx + (chunkRng() - 0.5) * 1.8;
-        const jz = gz + (chunkRng() - 0.5) * 1.8;
+    const reedShrubKind: number[] = []; // 0 = reed, 1 = fern/shrub, 2 = meadow wildflower cluster
+    const maxReedShrubs = this.isSoftwareGl ? 110 : 240;
+    const reedStep = 1.9;
+    for (let gz = minZ + 1.0; gz < maxZ - 0.9 && reedShrubMatrices.length < maxReedShrubs; gz += reedStep) {
+      for (let gx = minX + 1.0; gx < maxX - 0.9 && reedShrubMatrices.length < maxReedShrubs; gx += reedStep) {
+        const jx = gx + (chunkRng() - 0.5) * 1.5;
+        const jz = gz + (chunkRng() - 0.5) * 1.5;
         const s = this.heightfield.sampleTerrainInto(jx, jz, _sampleScratch);
         if (s.padBlend > 0.35 || s.propertyId !== null) continue;
 
@@ -1619,22 +1619,32 @@ export class OpenWorldChunkManager {
           s.roadWeight >= 0.18 &&
           s.roadWeight <= 0.36 &&
           s.slope < 0.52;
+        const isMeadowFlora =
+          !isRiverbankReed &&
+          !isRoadsideShrub &&
+          !s.isWater &&
+          s.roadWeight < 0.24 &&
+          s.slope < 0.42;
 
-        if (!isRiverbankReed && !isRoadsideShrub) continue;
-        if (chunkRng() > (isRiverbankReed ? 0.72 : 0.48)) continue;
+        if (!isRiverbankReed && !isRoadsideShrub && !isMeadowFlora) continue;
+        const spawnProb = isRiverbankReed ? 0.78 : isRoadsideShrub ? 0.55 : 0.42;
+        if (chunkRng() > spawnProb) continue;
 
+        const isBlossom = isMeadowFlora && chunkRng() > 0.46;
         const scaleY = isRiverbankReed
-          ? 0.82 + chunkRng() * 0.62
-          : 0.52 + chunkRng() * 0.42;
+          ? 0.84 + chunkRng() * 0.64
+          : isBlossom
+            ? 0.46 + chunkRng() * 0.38
+            : 0.56 + chunkRng() * 0.44;
         const scaleXZ = isRiverbankReed
           ? 0.68 + chunkRng() * 0.48
-          : 0.88 + chunkRng() * 0.52;
+          : 0.82 + chunkRng() * 0.54;
         _dummy.position.set(jx, s.height - 0.05, jz);
         _dummy.rotation.set(0, chunkRng() * Math.PI * 2, 0);
         _dummy.scale.set(scaleXZ, scaleY, scaleXZ);
         _dummy.updateMatrix();
         reedShrubMatrices.push(_dummy.matrix.clone());
-        reedShrubIsReed.push(isRiverbankReed);
+        reedShrubKind.push(isRiverbankReed ? 0 : isBlossom ? 2 : 1);
       }
     }
 
@@ -1648,12 +1658,21 @@ export class OpenWorldChunkManager {
       for (let i = 0; i < reedShrubMatrices.length; i++) {
         reedMesh.setMatrixAt(i, reedShrubMatrices[i]);
         const v = 0.86 + (i % 5) * 0.07;
-        if (reedShrubIsReed[i]) {
+        const kind = reedShrubKind[i];
+        if (kind === 0) {
           // Luminous river-bank jade/teal reeds
-          _tmpColor.setRGB(0.24 * v, 0.54 * v, 0.46 * v);
+          _tmpColor.setRGB(0.24 * v, 0.56 * v, 0.48 * v);
+        } else if (kind === 2) {
+          // Vibrant wildflower cluster hues (sakura pink, marigold, bellflower, spider-lily, jasmine)
+          const palettePick = i % 5;
+          if (palettePick === 0) _tmpColor.setRGB(0.92 * v, 0.48 * v, 0.66 * v);
+          else if (palettePick === 1) _tmpColor.setRGB(0.94 * v, 0.74 * v, 0.24 * v);
+          else if (palettePick === 2) _tmpColor.setRGB(0.46 * v, 0.74 * v, 0.96 * v);
+          else if (palettePick === 3) _tmpColor.setRGB(0.92 * v, 0.36 * v, 0.32 * v);
+          else _tmpColor.setRGB(0.88 * v, 0.94 * v, 0.84 * v);
         } else {
-          // Lush roadside moss-olive shrubs
-          _tmpColor.setRGB(0.32 * v, 0.56 * v, 0.34 * v);
+          // Lush meadow fern & moss shrubs
+          _tmpColor.setRGB(0.32 * v, 0.62 * v, 0.36 * v);
         }
         reedMesh.setColorAt(i, _tmpColor);
       }
@@ -1716,15 +1735,15 @@ export class OpenWorldChunkManager {
 
     // 5. Layer-1 Local Chunk 3D Overlapping `I` Grass Field strictly cleared of roads, courtyards & water
     const chunkGrassCount = this.isSoftwareGl
-      ? blendedGrassBudget
-      : Math.round(blendedGrassBudget * 1.65);
+      ? Math.round(blendedGrassBudget * 2.4)
+      : Math.round(blendedGrassBudget * 5.0);
     const grassField = new CharacterGrassField({
       lightRegistry: this.lightRegistry,
       foliageAtlas: this.foliageAtlas,
       grassCount: chunkGrassCount,
       seed: hash2DInt(chunkX, chunkZ, (this.heightfield.seed + 5511) | 0),
       areaBounds: { minX: minX + 0.5, maxX: maxX - 0.5, minZ: minZ + 0.5, maxZ: maxZ - 0.5 },
-      maxDrawDistance: 76.0,
+      maxDrawDistance: 150.0,
       baseColorHex: biomeDef.grassBaseHex,
       tipColorHex: biomeDef.grassTipHex,
       getHeight: (x, z) => this.heightfield.getHeight(x, z),

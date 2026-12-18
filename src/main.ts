@@ -50,6 +50,7 @@ export interface AsciiEngineHandle {
   toggleWireframe: () => void;
   updateHybridCalibration: (partial: Partial<HybridCalibrationState>) => void;
   resetHeroCamera: () => void;
+  setWorkbenchOpen: (open: boolean) => void;
   playUiClick: (variant?: UiClickVariant) => void;
   dispose: () => void;
 }
@@ -120,6 +121,7 @@ export function mountAsciiEngine(container: HTMLElement): AsciiEngineHandle {
 
   let latestFps = 60;
   let latestFrameTimeMs = 16.6;
+  let currentElapsedTime = 0;
   let hybridState: HybridCalibrationState = { ...DEFAULT_HYBRID_CALIBRATION };
   let survivalHud: SurvivalHUD | null = null;
   const combatOverlay = new CombatNumbersOverlay(container, eventBus);
@@ -405,13 +407,13 @@ export function mountAsciiEngine(container: HTMLElement): AsciiEngineHandle {
 
   const resetCalibration = (): void => {
     hybridState = { ...DEFAULT_HYBRID_CALIBRATION };
-    renderer.setRenderMode('SURFACE_ASCII_3D');
+    renderer.setRenderMode('PURE_ASCII');
     renderer.updateCalibration(DEFAULT_ASCII_CALIBRATION);
     renderer.updateBloomConfig(DEFAULT_BLOOM_CONFIG);
     renderer.updateFinalGradeConfig(DEFAULT_FINAL_GRADE_CONFIG);
     renderer.setManualGlitchIntensity(0.0);
     applyCalibrationToActiveScene(hybridState);
-    workbench.setState(hybridState, 'surface-ascii-3d');
+    workbench.setState(hybridState, 'kuroji-micro-hd');
     syncDebugState();
   };
 
@@ -522,8 +524,8 @@ export function mountAsciiEngine(container: HTMLElement): AsciiEngineHandle {
     active.setRenderMode?.(currentMode);
     lastSyncedSceneId = active.id;
     lastSyncedRenderMode = currentMode;
-    active.update(0.016, 0);
-    renderer.render(active.scene, active.camera, 0);
+    active.update(0.016, currentElapsedTime);
+    renderer.render(active.scene, active.camera, currentElapsedTime);
     syncDebugState();
   };
 
@@ -532,6 +534,7 @@ export function mountAsciiEngine(container: HTMLElement): AsciiEngineHandle {
 
   const gameLoop = new GameLoop(renderer.webgl, renderer.isSoftwareGl, {
     onUpdate: (dt, elapsedTime) => {
+      currentElapsedTime = elapsedTime;
       sceneManager.update(dt, elapsedTime);
       const active = sceneManager.getActiveScene();
       const ptr = input.getPointerState();
@@ -708,6 +711,7 @@ export function mountAsciiEngine(container: HTMLElement): AsciiEngineHandle {
     toggleWireframe,
     updateHybridCalibration,
     resetHeroCamera,
+    setWorkbenchOpen: (open) => workbench.setDrawerOpen(open),
     playUiClick: (variant) => soundManager.playUiClick(variant),
     dispose,
   };

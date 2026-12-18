@@ -92,7 +92,7 @@ const _tmpVec = new THREE.Vector3();
 export class OpenWorldScene implements IGameScene {
   public readonly id: SceneId = 'openworld';
   public readonly scene: THREE.Scene;
-  public readonly camera: THREE.PerspectiveCamera;
+  public readonly camera: THREE.PerspectiveCamera | THREE.OrthographicCamera;
   public readonly worldSeed: string;
 
   private readonly eventBus: EventBus<KurojiEventMap>;
@@ -205,7 +205,7 @@ export class OpenWorldScene implements IGameScene {
   private minimapPayloadScratch: MinimapEventPayload | null = null;
   private minimapEmitTimer = 0;
   private datasetSyncTimer = 0;
-  private auraPreset: AuraPreset = 'SPECTRAL_BLUE';
+  private auraPreset: AuraPreset = 'GOLDEN_FLAME';
   private activeDialogue: NpcDialoguePayload | null = null;
   private lastPromptKey = '';
   private currentWindSpeed = 1.0;
@@ -288,10 +288,10 @@ export class OpenWorldScene implements IGameScene {
     this.lightRegistry.registerPointLight({
       id: 'owPlayerCharm',
       position: new THREE.Vector3(0, 2.0, 2.0),
-      color: 0xffc66e,
-      intensity: 0.95,
-      distance: 9.5,
-      decay: 1.6,
+      color: 0xffb347,
+      intensity: 1.38,
+      distance: 9.2,
+      decay: 1.55,
     });
     this.lightRegistry.registerPointLight({
       id: 'owBladeFlame',
@@ -587,7 +587,7 @@ export class OpenWorldScene implements IGameScene {
       (x, z) => this.heightfield.getHeight(x, z),
       [],
       options.isSoftwareGl,
-      {},
+      { orthographic: true },
       {
         obstaclesProvider: (x, z) =>
           this.chunkManager.collectNearbyObstacles(x, z, this.cameraObstaclesScratch),
@@ -628,15 +628,15 @@ export class OpenWorldScene implements IGameScene {
       },
     });
 
-    // 5b. 1-DC Toroidal Player-Follow Dense Moss-Green Grass Carpet (~32×32m continuous carpet)
+    // 5b. 1-DC Toroidal Player-Follow Dense Moss-Green Grass Carpet (~38×38m continuous carpet, zero circular bubble)
     this.grassCarpet = new PlayerFollowGrassCarpet({
       lightRegistry: this.lightRegistry,
       foliageAtlas: this.foliageAtlas,
-      gridSide: options.isSoftwareGl ? 40 : 64,
+      gridSide: options.isSoftwareGl ? 48 : 76,
       cellSpacing: 0.50,
       seed: this.heightfield.seed + 2311,
-      baseColorHex: 0x0b1610,
-      tipColorHex: 0x3b5932,
+      baseColorHex: 0x172b1b,
+      tipColorHex: 0x5f864c,
       getHeight: (x, z) => this.heightfield.getHeight(x, z),
       isExcluded: (x, z) => {
         const s = this.heightfield.sampleTerrainInto(x, z, this.grassSampleScratch);

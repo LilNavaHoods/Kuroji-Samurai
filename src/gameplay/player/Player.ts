@@ -60,9 +60,17 @@ const CONTACT_SHADOW_VERT = /* glsl */ `
 const CONTACT_SHADOW_FRAG = /* glsl */ `
   precision highp float;
   uniform float uOpacity;
+  uniform sampler2D uSceneDepthTexture;
+  uniform vec2 uCompositeResolution;
+  uniform float uUseExternalDepth;
   varying vec2 vUv;
 
   void main() {
+    if (uUseExternalDepth > 0.5) {
+      vec2 screenUv = gl_FragCoord.xy / max(uCompositeResolution, vec2(1.0));
+      float sceneDepth = texture2D(uSceneDepthTexture, screenUv).r;
+      if (gl_FragCoord.z > sceneDepth + 0.00025) discard;
+    }
     vec2 p = (vUv - 0.5) * 2.0;
     float r = length(p);
     if (r > 1.0) discard;
@@ -93,6 +101,9 @@ const FOOTPRINT_AURA_FRAG = /* glsl */ `
   uniform float uMoveFactor;
   uniform vec3 uAuraOuterColor;
   uniform vec3 uAuraInnerColor;
+  uniform sampler2D uSceneDepthTexture;
+  uniform vec2 uCompositeResolution;
+  uniform float uUseExternalDepth;
 
   varying vec2 vUv;
 
@@ -100,6 +111,11 @@ const FOOTPRINT_AURA_FRAG = /* glsl */ `
   const float TWO_PI = 6.28318530718;
 
   void main() {
+    if (uUseExternalDepth > 0.5) {
+      vec2 screenUv = gl_FragCoord.xy / max(uCompositeResolution, vec2(1.0));
+      float sceneDepth = texture2D(uSceneDepthTexture, screenUv).r;
+      if (gl_FragCoord.z > sceneDepth + 0.00025) discard;
+    }
     vec2 p = (vUv - 0.5) * 2.0;
     float r = length(p);
     if (r < 0.24 || r > 0.99) discard;
@@ -165,10 +181,18 @@ const RUNIC_SAYA_FRAG = /* glsl */ `
   uniform float uGlyphCount;
   uniform float uTime;
   uniform float uCombatIntensity;
+  uniform sampler2D uSceneDepthTexture;
+  uniform vec2 uCompositeResolution;
+  uniform float uUseExternalDepth;
 
   varying vec2 vUv;
 
   void main() {
+    if (uUseExternalDepth > 0.5) {
+      vec2 screenUv = gl_FragCoord.xy / max(uCompositeResolution, vec2(1.0));
+      float sceneDepth = texture2D(uSceneDepthTexture, screenUv).r;
+      if (gl_FragCoord.z > sceneDepth + 0.00022) discard;
+    }
     float cols = 18.0;
     float scrollU = fract(vUv.x * cols - uTime * (0.45 + uCombatIntensity * 1.4));
     float cellId = floor(vUv.x * cols);
@@ -192,6 +216,23 @@ const RUNIC_SAYA_FRAG = /* glsl */ `
     // Fade ends near koiguchi/kojiri collars
     float edgeFade = smoothstep(0.0, 0.08, vUv.x) * (1.0 - smoothstep(0.92, 1.0, vUv.x));
     gl_FragColor = vec4(col, mask * edgeFade * 0.92);
+  }
+`;
+
+const DEPTH_OCCLUDED_BASIC_FRAG = /* glsl */ `
+  precision highp float;
+  uniform vec3 uColor;
+  uniform sampler2D uSceneDepthTexture;
+  uniform vec2 uCompositeResolution;
+  uniform float uUseExternalDepth;
+
+  void main() {
+    if (uUseExternalDepth > 0.5) {
+      vec2 screenUv = gl_FragCoord.xy / max(uCompositeResolution, vec2(1.0));
+      float sceneDepth = texture2D(uSceneDepthTexture, screenUv).r;
+      if (gl_FragCoord.z > sceneDepth + 0.00018) discard;
+    }
+    gl_FragColor = vec4(uColor, 1.0);
   }
 `;
 
@@ -228,6 +269,9 @@ const GLYPH_BILLBOARD_FRAG = /* glsl */ `
   uniform sampler2D uGlyphAtlas;
   uniform float uGlyphCount;
   uniform float uGlobalOpacity;
+  uniform sampler2D uSceneDepthTexture;
+  uniform vec2 uCompositeResolution;
+  uniform float uUseExternalDepth;
 
   varying vec2 vUv;
   varying float vGlyphIdx;
@@ -235,6 +279,11 @@ const GLYPH_BILLBOARD_FRAG = /* glsl */ `
   varying vec3 vColor;
 
   void main() {
+    if (uUseExternalDepth > 0.5) {
+      vec2 screenUv = gl_FragCoord.xy / max(uCompositeResolution, vec2(1.0));
+      float sceneDepth = texture2D(uSceneDepthTexture, screenUv).r;
+      if (gl_FragCoord.z > sceneDepth + 0.00025) discard;
+    }
     vec2 safeUv = mix(vec2(0.07), vec2(0.93), vUv);
     float idx = floor(clamp(vGlyphIdx, 0.0, max(uGlyphCount - 1.0, 0.0)));
     vec2 atlasUv = vec2((idx + safeUv.x) / max(uGlyphCount, 1.0), safeUv.y);
@@ -520,12 +569,16 @@ function createBillboardGlyphSystem(
       uGlyphAtlas: { value: atlas.surfaceTexture },
       uGlyphCount: { value: atlas.glyphCount },
       uGlobalOpacity: { value: 1.0 },
+      uSceneDepthTexture: { value: null },
+      uCompositeResolution: { value: new THREE.Vector2(1, 1) },
+      uUseExternalDepth: { value: 0.0 },
     },
     transparent: true,
     depthWrite: false,
     blending,
     toneMapped: false,
   });
+  mat.userData.usesSceneDepthOcclusion = true;
 
   const mesh = new THREE.InstancedMesh(geo, mat, count);
   mesh.frustumCulled = false;
@@ -667,7 +720,7 @@ export class Player {
   private readonly hakamaMat: AsciiSurfaceMaterial;
   private readonly goldMat: AsciiSurfaceMaterial;
   private readonly ironMat: AsciiSurfaceMaterial;
-  private readonly bladeEdgeMat: THREE.MeshBasicMaterial;
+  private readonly bladeEdgeMat: THREE.ShaderMaterial;
   private readonly runicSayaMat: THREE.ShaderMaterial;
 
   // Hierarchical articulated rig pivots
@@ -734,10 +787,12 @@ export class Player {
   private lastGhostX = Number.NaN;
   private lastGhostY = Number.NaN;
   private lastGhostZ = Number.NaN;
-  private auraPreset: AuraPreset = 'SPECTRAL_BLUE';
+  private auraPreset: AuraPreset = 'GOLDEN_FLAME';
   private disposed = false;
 
   constructor(materialFactory: AsciiMaterialFactory, options: PlayerVisualOptions = {}) {
+    this.group.userData.isAsciiOverlayLayer = true;
+    this.afterimageGroup.userData.isAsciiOverlayLayer = true;
     if (options.lightRegistry) {
       this.lightRegistry = options.lightRegistry;
       this.ownsLightRegistry = false;
@@ -797,6 +852,13 @@ export class Player {
         lightRegistry: this.lightRegistry,
         preset: 'heroCloak',
         pbrSet: clothPbr,
+        baseColor: 0x1e273a,
+        bgColor: 0x050810,
+        underlayColor: 0x0a101b,
+        rimColor: 0xd0e8ff,
+        rimStrength: 1.24,
+        rimPower: 1.7,
+        selfEmissive: 0.16,
         normalScale: 1.05,
         tileScale: [16, 22],
         side: THREE.DoubleSide,
@@ -809,6 +871,10 @@ export class Player {
         lightRegistry: this.lightRegistry,
         preset: 'heroLegDark',
         pbrSet: clothPbr,
+        baseColor: 0x141b28,
+        bgColor: 0x03050a,
+        rimColor: 0x9ec5e8,
+        rimStrength: 0.64,
         normalScale: 0.9,
         tileScale: [12, 14],
         side: THREE.DoubleSide,
@@ -821,6 +887,12 @@ export class Player {
         lightRegistry: this.lightRegistry,
         preset: 'heroCloak',
         pbrSet: clothPbr,
+        baseColor: 0x243046,
+        bgColor: 0x060a12,
+        underlayColor: 0x0c1320,
+        rimColor: 0xdbeeff,
+        rimStrength: 1.12,
+        selfEmissive: 0.18,
         normalScale: 0.95,
         tileScale: [14, 18],
         lumScale: 0.92,
@@ -847,6 +919,12 @@ export class Player {
         preset: 'heroHat',
         mappingMode: 'polar',
         pbrSet: options.pbrTextures?.darkTimber ?? armorPbr,
+        baseColor: 0xffa638,
+        bgColor: 0x3b1604,
+        underlayColor: 0x381304,
+        rimColor: 0xffe490,
+        rimStrength: 1.25,
+        selfEmissive: 0.68,
         normalScale: 0.9,
         side: THREE.DoubleSide,
       })
@@ -863,9 +941,13 @@ export class Player {
         depthWrite: false,
         uniforms: {
           uOpacity: { value: 0.85 },
+          uSceneDepthTexture: { value: null },
+          uCompositeResolution: { value: new THREE.Vector2(1, 1) },
+          uUseExternalDepth: { value: 0.0 },
         },
       })
     );
+    this.contactShadowMat.userData.usesSceneDepthOcclusion = true;
     this.contactShadowMesh = new THREE.Mesh(shadowGeo, this.contactShadowMat);
     this.contactShadowMesh.position.y = 0.032;
     this.contactShadowMesh.userData.skipNormalPass = true;
@@ -894,9 +976,13 @@ export class Player {
           uMoveFactor: { value: 0 },
           uAuraOuterColor: { value: new THREE.Color(1.08, 0.56, 0.16) },
           uAuraInnerColor: { value: new THREE.Color(1.32, 1.06, 0.52) },
+          uSceneDepthTexture: { value: null },
+          uCompositeResolution: { value: new THREE.Vector2(1, 1) },
+          uUseExternalDepth: { value: 0.0 },
         },
       })
     );
+    this.footprintAuraMat.userData.usesSceneDepthOcclusion = true;
     this.footprintAuraMesh = new THREE.Mesh(auraGeo, this.footprintAuraMat);
     this.footprintAuraMesh.position.y = 0.044;
     this.footprintAuraMesh.visible = false;
@@ -1183,11 +1269,19 @@ export class Player {
     gatHatMesh.userData.skipNormalPass = true;
 
     const gatRimMat = trackMat(
-      new THREE.MeshBasicMaterial({
-        color: new THREE.Color(1.48, 1.54, 1.62),
+      new THREE.ShaderMaterial({
+        vertexShader: RUNIC_SAYA_VERT,
+        fragmentShader: DEPTH_OCCLUDED_BASIC_FRAG,
         toneMapped: false,
+        uniforms: {
+          uColor: { value: new THREE.Color(1.65, 1.02, 0.34) },
+          uSceneDepthTexture: { value: null },
+          uCompositeResolution: { value: new THREE.Vector2(1, 1) },
+          uUseExternalDepth: { value: 0.0 },
+        },
       })
     );
+    gatRimMat.userData.usesSceneDepthOcclusion = true;
     const gatRimGeo = trackGeo(new THREE.TorusGeometry(0.562, 0.015, 8, 40));
     gatRimGeo.rotateX(Math.PI * 0.5);
     const gatRimMesh = new THREE.Mesh(gatRimGeo, gatRimMat);
@@ -1285,9 +1379,13 @@ export class Player {
           uGlyphCount: { value: this.armorAtlases.indigoAtlas.glyphCount },
           uTime: { value: 0 },
           uCombatIntensity: { value: 0 },
+          uSceneDepthTexture: { value: null },
+          uCompositeResolution: { value: new THREE.Vector2(1, 1) },
+          uUseExternalDepth: { value: 0.0 },
         },
       })
     );
+    this.runicSayaMat.userData.usesSceneDepthOcclusion = true;
     const runicStripMesh = new THREE.Mesh(runicStripGeo, this.runicSayaMat);
     runicStripMesh.userData.skipNormalPass = true;
     runicStripMesh.renderOrder = 3;
@@ -1346,11 +1444,19 @@ export class Player {
     this.swordPivot.add(bladeBodyMesh);
 
     this.bladeEdgeMat = trackMat(
-      new THREE.MeshBasicMaterial({
-        color: new THREE.Color(0.32, 0.36, 0.42),
+      new THREE.ShaderMaterial({
+        vertexShader: RUNIC_SAYA_VERT,
+        fragmentShader: DEPTH_OCCLUDED_BASIC_FRAG,
         toneMapped: false,
+        uniforms: {
+          uColor: { value: new THREE.Color(0.88, 0.94, 1.0) },
+          uSceneDepthTexture: { value: null },
+          uCompositeResolution: { value: new THREE.Vector2(1, 1) },
+          uUseExternalDepth: { value: 0.0 },
+        },
       })
     );
+    this.bladeEdgeMat.userData.usesSceneDepthOcclusion = true;
     const edgeSpineGeo = trackGeo(createCurvedKatanaBladeGeometry(1.58));
     edgeSpineGeo.scale(1.04, 1.005, 0.55);
     edgeSpineGeo.translate(0.008, 0.02, 0);
@@ -1821,10 +1927,10 @@ export class Player {
     this.swordPivot.visible = this.weaponIgnite >= 0.04;
     this.bladeFlames.mesh.visible = this.weaponIgnite > 0.04;
     this.bladeFlames.material.uniforms.uGlobalOpacity.value = this.weaponIgnite;
-    this.bladeEdgeMat.color.setRGB(
-      THREE.MathUtils.lerp(0.28, 1.28, this.weaponIgnite),
-      THREE.MathUtils.lerp(0.32, 0.70, this.weaponIgnite),
-      THREE.MathUtils.lerp(0.38, 0.18, this.weaponIgnite)
+    (this.bladeEdgeMat.uniforms.uColor.value as THREE.Color).setRGB(
+      THREE.MathUtils.lerp(0.82, 1.38, this.weaponIgnite),
+      THREE.MathUtils.lerp(0.88, 0.84, this.weaponIgnite),
+      THREE.MathUtils.lerp(0.98, 0.28, this.weaponIgnite)
     );
     this.runicSayaMat.uniforms.uTime.value = elapsedTime;
     this.runicSayaMat.uniforms.uCombatIntensity.value = this.weaponIgnite;

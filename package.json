@@ -4,8 +4,8 @@
   "private": true,
   "scripts": {
     "dev": "next dev",
-    "build": "next build",
-    "start": "next start",
+    "build": "NODE_ENV=production next build",
+    "start": "NODE_ENV=production next start -p ${DEFAULT_APP_PORT:-${PORT:-3000}}",
     "lint": "eslint .",
     "clean": "next clean"
   },

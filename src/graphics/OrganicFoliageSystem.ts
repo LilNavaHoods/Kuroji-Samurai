@@ -123,14 +123,19 @@ function createOverlappingCharacterTuftGeometry(): THREE.BufferGeometry {
   const indices: number[] = [];
 
   const cards = [
-    { ox: 0.0, oz: 0.0, width: 0.078, height: 0.66, subSeed: 0.0 },
-    { ox: -0.14, oz: 0.095, width: 0.070, height: 0.56, subSeed: 1.0 },
-    { ox: 0.135, oz: -0.092, width: 0.068, height: 0.50, subSeed: 2.0 },
-    { ox: -0.068, oz: -0.132, width: 0.074, height: 0.60, subSeed: 3.0 },
-    { ox: 0.088, oz: 0.128, width: 0.066, height: 0.48, subSeed: 4.0 },
-    { ox: -0.155, oz: -0.038, width: 0.068, height: 0.44, subSeed: 5.0 },
-    { ox: 0.158, oz: 0.044, width: 0.072, height: 0.54, subSeed: 6.0 },
-    { ox: 0.022, oz: -0.148, width: 0.064, height: 0.42, subSeed: 7.0 },
+    { ox: 0.0, oz: 0.0, width: 0.084, height: 0.68, subSeed: 0.0 },
+    { ox: -0.15, oz: 0.105, width: 0.076, height: 0.58, subSeed: 1.0 },
+    { ox: 0.145, oz: -0.098, width: 0.074, height: 0.52, subSeed: 2.0 },
+    { ox: -0.074, oz: -0.142, width: 0.080, height: 0.62, subSeed: 3.0 },
+    { ox: 0.096, oz: 0.138, width: 0.072, height: 0.50, subSeed: 4.0 },
+    { ox: -0.175, oz: -0.042, width: 0.074, height: 0.46, subSeed: 5.0 },
+    { ox: 0.178, oz: 0.048, width: 0.078, height: 0.56, subSeed: 6.0 },
+    { ox: 0.024, oz: -0.165, width: 0.070, height: 0.44, subSeed: 7.0 },
+    // Low clover & fern basal rosette blades for rich ground cover
+    { ox: -0.115, oz: 0.165, width: 0.096, height: 0.34, subSeed: 8.0 },
+    { ox: 0.125, oz: -0.162, width: 0.094, height: 0.36, subSeed: 9.0 },
+    // Tall slender meadow wildflower stem
+    { ox: 0.035, oz: 0.068, width: 0.086, height: 0.78, subSeed: 10.0 },
   ];
 
   let vOffset = 0;
@@ -246,11 +251,16 @@ const CHAR_GRASS_VERT = /* glsl */ `
     camRightXZ = rightLen > 0.001 ? (camRightXZ / rightLen) : vec3(1.0, 0.0, 0.0);
 
     // Subtle distance shrink near culling horizon so grass fades smoothly without popping,
-    // paired with gentle screen-width preservation so hairline 'I|i' glyphs stay crisp at 16m-44m telephoto zoom
-    float distScale = 1.0 - smoothstep(uMaxDistance * 0.72, uMaxDistance, baseDist) * 0.65;
-    float isoWidthBoost = 1.0 + smoothstep(9.0, 34.0, baseDist) * 0.95;
+    // paired with orthographic width stability so hairline 'I|i' glyphs stay crisp everywhere on screen
+    bool isOrtho = projectionMatrix[3][3] > 0.5;
+    float distScale = isOrtho
+      ? (1.0 - smoothstep(uMaxDistance * 0.85, uMaxDistance, baseDist) * 0.45)
+      : (1.0 - smoothstep(uMaxDistance * 0.72, uMaxDistance, baseDist) * 0.65);
+    float isoWidthBoost = isOrtho
+      ? 1.24
+      : (1.0 + smoothstep(9.0, 34.0, baseDist) * 0.95);
     float w = aCardParams.x * tuftScaleX * uBladeScale * distScale * isoWidthBoost;
-    float h = aCardParams.y * tuftScaleY * mix(0.92, 1.12, clamp(uBladeScale - 0.5, 0.0, 1.0)) * distScale;
+    float h = aCardParams.y * tuftScaleY * mix(0.92, 1.14, clamp(uBladeScale - 0.5, 0.0, 1.0)) * distScale;
 
     // Continuous 2-frequency wind sway + per-card flutter phase
     float bend = vHeightT * vHeightT;
@@ -261,7 +271,7 @@ const CHAR_GRASS_VERT = /* glsl */ `
     float sway = (waveA + waveB + flutter) * 0.19 * uWindIntensity * bend;
 
     // Slight natural fan tilt per sub-card so overlapping dense blades visibly layer into a continuous carpet
-    float fanLean = (aCardParams.z - 3.5) * 0.034 * vHeightT;
+    float fanLean = (aCardParams.z - 5.0) * 0.032 * vHeightT;
 
     // Organic perimeter feather (eliminates circular cookie-cutter edge) + natural clearings
     vec2 away = worldBase.xz - uPlayerPos.xz;
@@ -375,44 +385,62 @@ const CHAR_GRASS_FRAG = /* glsl */ `
     float glyphIdx = 0.0; // 'I'
     if (uGlyphMode > 0.5 && uGlyphMode < 1.5) {
       // 'I', '|', 'i'
-      glyphIdx = vSeed < 0.54 ? 0.0 : (vSeed < 0.80 ? 1.0 : 2.0);
+      glyphIdx = vSeed < 0.52 ? 0.0 : (vSeed < 0.78 ? 1.0 : 2.0);
     } else if (uGlyphMode >= 1.5) {
       // 'I', '|', '/', '\\'
       glyphIdx = vSeed < 0.42 ? 0.0 : (vSeed < 0.66 ? 1.0 : (vSeed < 0.84 ? 3.0 : 4.0));
     }
 
-    // ~2.8% nocturnal micro-flowers on tall macro patches using '*' (6) and '+' (9)
-    bool isFlower = (vSeed > 0.972 && vMacroPatch > 0.54);
+    // Lush basal clover & wildflower clustering driven by deterministic seed + world macro patches
+    float patchHue = fract(vSeed * 41.3 + vMacroPatch * 3.17);
+    bool isClover = (vSeed > 0.68 && vSeed <= 0.83 && vMacroPatch > 0.34);
+    bool isFlower = (vSeed > 0.83 && vMacroPatch > 0.38);
+    if (isClover) {
+      glyphIdx = fract(vSeed * 19.0) < 0.55 ? 5.0 : 8.0; // '^' fern tip & '~' clover leaf
+    }
     if (isFlower) {
-      glyphIdx = fract(vSeed * 37.0) < 0.5 ? 6.0 : 9.0;
+      float fg = fract(vSeed * 37.0);
+      glyphIdx = fg < 0.42 ? 6.0 : (fg < 0.76 ? 9.0 : 7.0); // '*', '+', 'v' blossoms
     }
 
     vec2 safeUv = mix(vec2(0.05), vec2(0.95), vUv);
     float u = (glyphIdx + safeUv.x) / max(uAtlasCount, 1.0);
     float rawInk = texture2D(uFoliageAtlas, vec2(u, safeUv.y)).r;
-    float glyphAlpha = smoothstep(0.20, 0.48, rawInk);
-    if (glyphAlpha < 0.28) discard;
+    float fw = clamp(length(fwidth(safeUv)) * 0.65, 0.0, 0.12);
+    float glyphAlpha = smoothstep(0.20 - fw, 0.46 + fw, rawInk);
+    if (glyphAlpha < 0.24) discard;
 
-    // Biome hue variation + deep root AO blending organically into dark soil
-    vec3 patchTint = mix(vec3(0.76, 0.90, 0.78), vec3(1.12, 1.06, 0.84), vMacroPatch);
-    vec3 albedo = mix(uBaseColor, uTipColor, pow(vHeightT, 0.78)) * vInstanceColor * patchTint;
-    if (isFlower) {
-      vec3 flowerCol = fract(vSeed * 37.0) < 0.5 ? vec3(0.46, 0.58, 0.52) : vec3(0.60, 0.50, 0.30);
-      albedo = mix(albedo, flowerCol, smoothstep(0.48, 0.92, vHeightT));
+    // Rich botanical biome variation + clover emerald + vibrant wildflower blossoms
+    vec3 patchTint = mix(vec3(0.74, 0.96, 0.78), vec3(1.16, 1.12, 0.82), vMacroPatch);
+    vec3 albedo = mix(uBaseColor, uTipColor, pow(vHeightT, 0.76)) * vInstanceColor * patchTint;
+    if (isClover) {
+      albedo = mix(albedo, albedo * vec3(0.84, 1.24, 0.92), 0.65);
     }
-    float rootAo = mix(0.10, 1.0, vHeightT * vHeightT);
+    if (isFlower) {
+      vec3 flowerCol = vec3(0.95, 0.52, 0.68); // Sakura pink
+      if (patchHue > 0.80) {
+        flowerCol = vec3(0.98, 0.78, 0.26); // Golden yamabuki marigold
+      } else if (patchHue > 0.58) {
+        flowerCol = vec3(0.50, 0.76, 0.98); // Bellflower azure
+      } else if (patchHue > 0.36) {
+        flowerCol = vec3(0.96, 0.36, 0.32); // Spider-lily crimson
+      } else if (patchHue > 0.18) {
+        flowerCol = vec3(0.92, 0.96, 0.88); // Moonlit ivory blossom
+      }
+      albedo = mix(albedo, flowerCol, smoothstep(0.46, 0.88, vHeightT));
+    }
+    float rootAo = mix(0.14, 1.0, vHeightT * vHeightT);
 
     float fakeShadow = sampleFakeShadow(vWorldPos.xz);
-    float shadowMul = mix(0.22, 1.0, fakeShadow);
+    float shadowMul = mix(0.24, 1.0, fakeShadow);
 
     vec3 Ldir = normalize(uDirLightDir);
     float upLight = clamp(0.45 + Ldir.y * 0.52, 0.0, 1.0);
-    vec3 envLighting = uDirLightColor * uDirLightIntensity * (0.34 + upLight * 0.66);
-    envLighting += mix(uHemiGroundColor, uHemiSkyColor, vHeightT) * (uHemiIntensity * 1.04);
+    vec3 envLighting = uDirLightColor * uDirLightIntensity * (0.36 + upLight * 0.68);
+    envLighting += mix(uHemiGroundColor, uHemiSkyColor, vHeightT) * (uHemiIntensity * 1.08);
     vec3 lighting = envLighting * shadowMul;
 
     // Dynamic reaction to SceneLightRegistry point lights (lanterns, Will-o'-the-Wisp, katana glow, spells)
-    // Point lights bypass fake shadows to carve warm contrast pools beneath trees
     vec3 pointTipGlow = vec3(0.0);
     for (int i = 0; i < MAX_POINT_LIGHTS; i++) {
       if (i >= uPointLightCount) break;
@@ -426,20 +454,22 @@ const CHAR_GRASS_FRAG = /* glsl */ `
         vec3 pCol = uPointLightColor[i];
         float pLum = dot(pCol, vec3(0.28, 0.58, 0.14));
         vec3 grassLightCol = mix(pCol, vec3(pLum * 0.92, pLum * 1.05, pLum * 0.72), 0.55);
-        lighting += grassLightCol * atten * (0.42 + vHeightT * 0.58);
+        lighting += grassLightCol * atten * (0.44 + vHeightT * 0.60);
         float nearLight = 1.0 - smoothstep(0.55, maxDist * 0.62, dist);
-        pointTipGlow += grassLightCol * atten * nearLight * 0.15;
+        pointTipGlow += grassLightCol * atten * nearLight * 0.18;
       }
     }
 
     float tipMask = smoothstep(0.42, 1.0, vHeightT);
-    vec3 coolRim = vec3(0.14, 0.18, 0.10) * tipMask * 0.06 * shadowMul;
-    vec3 linearLit = max(albedo * lighting * rootAo + coolRim + pointTipGlow * tipMask, vec3(0.0));
-    // Strict linear output (FinalAsciiOutputShader applies 1/2.2 gamma) capped so Samurai/VFX dominate hierarchy
-    vec3 lit = min(linearLit, vec3(0.42));
+    vec3 coolRim = vec3(0.14, 0.18, 0.10) * tipMask * 0.07 * shadowMul;
+    vec3 petalEmissive = isFlower ? albedo * smoothstep(0.56, 0.96, vHeightT) * 0.22 : vec3(0.0);
+    vec3 linearLit = max(albedo * lighting * rootAo + coolRim + pointTipGlow * tipMask + petalEmissive, vec3(0.0));
+    // Strict linear output keeping protagonist focal hierarchy while letting wildflowers sparkle
+    vec3 capVec = isFlower ? vec3(0.82) : vec3(0.52);
+    vec3 lit = min(linearLit, capVec);
 
     // Distance fade into calibrated atmospheric fog
-    float distFade = 1.0 - exp(-uFogDensity * uFogDensity * vViewDist * vViewDist * 1.15);
+    float distFade = 1.0 - exp(-uFogDensity * uFogDensity * vViewDist * vViewDist * 1.05);
     vec3 finalCol = mix(lit, uFogColor, clamp(distFade, 0.0, 0.94));
 
     gl_FragColor = vec4(finalCol, 1.0);
@@ -609,8 +639,9 @@ const CHAR_CANOPY_FRAG = /* glsl */ `
     vec2 safeUv = mix(vec2(0.05), vec2(0.95), vUv);
     float u = (floor(vGlyphIdx) + safeUv.x) / max(uAtlasCount, 1.0);
     float rawInk = texture2D(uFoliageAtlas, vec2(u, safeUv.y)).r;
-    float glyphAlpha = smoothstep(0.24, 0.48, rawInk);
-    if (glyphAlpha < 0.30) discard;
+    float fw = clamp(length(fwidth(safeUv)) * 0.60, 0.0, 0.12);
+    float glyphAlpha = smoothstep(0.23 - fw, 0.46 + fw, rawInk);
+    if (glyphAlpha < 0.26) discard;
 
     float verticalT = clamp((vLocalY - uMinHeightY) / max(uHeightSpanY, 0.5), 0.0, 1.0);
     float crownLight = clamp(verticalT * 0.56 + vCanopyAO * 0.56 - 0.08, 0.0, 1.0);
@@ -671,9 +702,9 @@ export class CharacterGrassField {
     this.ownsAtlas = !options.foliageAtlas;
     this.foliageAtlas = options.foliageAtlas ?? GlyphAtlasGenerator.createFoliageGlyphAtlas(4);
 
-    // 6 overlapping 3D character cards per tuft -> lush continuous olive-emerald carpet in 1 draw call
-    const targetCount = Math.min(options.grassCount ?? 5200, 6400);
-    const areaRadius = options.areaRadius ?? 15.5;
+    // 11 overlapping 3D botanical & wildflower cards per tuft -> dense map-wide meadow carpet in 1 draw call
+    const targetCount = Math.min(options.grassCount ?? 10400, 22000);
+    const areaRadius = options.areaRadius ?? 32.0;
     const rng = createSeededRng(options.seed ?? 7713);
     const noise2D = createNoise2D(createSeededRng((options.seed ?? 7713) + 19));
 
@@ -695,14 +726,14 @@ export class CharacterGrassField {
         uUseExternalDepth: { value: 0.0 },
         uTime: { value: 0.0 },
         uWindIntensity: { value: 1.0 },
-        uBladeScale: { value: 1.04 },
-        uMaxDistance: { value: options.maxDrawDistance ?? 46.0 },
+        uBladeScale: { value: 1.08 },
+        uMaxDistance: { value: options.maxDrawDistance ?? 155.0 },
         uPlayerPos: { value: new THREE.Vector3(0, -100, 0) },
         uPlayerVelXZ: { value: new THREE.Vector2(0, 0) },
         uPlayerDeflectRadius: { value: 1.15 },
         uCarpetFadeRadius: { value: 0.0 },
-        uBaseColor: { value: new THREE.Color(options.baseColorHex ?? 0x16200d) },
-        uTipColor: { value: new THREE.Color(options.tipColorHex ?? 0x6b7c42) },
+        uBaseColor: { value: new THREE.Color(options.baseColorHex ?? 0x1a2d16) },
+        uTipColor: { value: new THREE.Color(options.tipColorHex ?? 0x769452) },
         ...makeLightUniforms(this.lightRegistry),
       },
     });
@@ -1241,7 +1272,7 @@ export class PlayerFollowGrassCarpet {
     this.lightRegistry = options.lightRegistry;
     this.ownsAtlas = !options.foliageAtlas;
     this.foliageAtlas = options.foliageAtlas ?? GlyphAtlasGenerator.createFoliageGlyphAtlas(4);
-    this.gridSide = Math.max(16, Math.min(64, Math.floor(options.gridSide ?? 40)));
+    this.gridSide = Math.max(16, Math.min(84, Math.floor(options.gridSide ?? 48)));
     this.cellSpacing = options.cellSpacing ?? 0.54;
     this.seed = options.seed ?? 9187;
     this.getHeight = options.getHeight;
@@ -1250,7 +1281,7 @@ export class PlayerFollowGrassCarpet {
 
     this.geometry = createOverlappingCharacterTuftGeometry();
 
-    const maxDist = Math.max(76.0, this.gridSide * this.cellSpacing * 2.5);
+    const maxDist = Math.max(145.0, this.gridSide * this.cellSpacing * 3.0);
     this.material = new THREE.ShaderMaterial({
       vertexShader: CHAR_GRASS_VERT,
       fragmentShader: CHAR_GRASS_FRAG,
@@ -1267,14 +1298,15 @@ export class PlayerFollowGrassCarpet {
         uUseExternalDepth: { value: 0.0 },
         uTime: { value: 0.0 },
         uWindIntensity: { value: 1.0 },
-        uBladeScale: { value: 1.06 },
+        uBladeScale: { value: 1.08 },
         uMaxDistance: { value: maxDist },
         uPlayerPos: { value: new THREE.Vector3(0, -100, 0) },
         uPlayerVelXZ: { value: new THREE.Vector2(0, 0) },
         uPlayerDeflectRadius: { value: 1.15 },
-        uCarpetFadeRadius: { value: this.gridSide * this.cellSpacing * 0.48 },
-        uBaseColor: { value: new THREE.Color(options.baseColorHex ?? 0x16261a) },
-        uTipColor: { value: new THREE.Color(options.tipColorHex ?? 0x5c7d4c) },
+        // Keep uCarpetFadeRadius = 0 so there is NEVER a circular grass bubble cutoff around the protagonist
+        uCarpetFadeRadius: { value: 0.0 },
+        uBaseColor: { value: new THREE.Color(options.baseColorHex ?? 0x1a3022) },
+        uTipColor: { value: new THREE.Color(options.tipColorHex ?? 0x678f54) },
         ...makeLightUniforms(this.lightRegistry),
       },
     });

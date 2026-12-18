@@ -51,13 +51,16 @@ function smoothDampScalar(
  * - Configurable decaying micro camera shake for finishers, heavy landings, and abilities.
  */
 export class ThirdPersonCamera {
-  public readonly camera: THREE.PerspectiveCamera;
+  public readonly camera: THREE.PerspectiveCamera | THREE.OrthographicCamera;
 
   private readonly config: ThirdPersonCameraConfig;
   private readonly terrainSampler: TerrainHeightSampler;
   private readonly obstacles: readonly CylinderObstacle[];
   private obstaclesProvider?: (x: number, z: number) => readonly CylinderObstacle[];
   private readonly isSoftwareGl: boolean;
+  private readonly isOrthographic: boolean;
+  private aspect: number;
+  private lastOrthoHalfH = -1;
 
   private yaw = 0; // 0 = camera sits at +Z looking toward -Z
   private pitch = 0.32;
@@ -106,6 +109,8 @@ export class ThirdPersonCamera {
     this.obstacles = obstacles;
     this.obstaclesProvider = options.obstaclesProvider;
     this.isSoftwareGl = isSoftwareGl;
+    this.isOrthographic = this.config.orthographic === true;
+    this.aspect = Math.max(0.1, aspect);
     const isIsoLocked = this.config.isometricLocked !== false;
     this.yaw = isIsoLocked ? (this.config.fixedYaw ?? Math.PI * 0.25) : 0;
     this.pitch = isIsoLocked ? (this.config.fixedPitch ?? 0.74) : 0.32;
@@ -114,7 +119,20 @@ export class ThirdPersonCamera {
     this.currentSafeDistance = this.distance;
     this.currentFov = this.config.baseFov ?? 34;
     this.lastAppliedFov = this.currentFov;
-    this.camera = new THREE.PerspectiveCamera(this.currentFov, Math.max(0.1, aspect), 0.2, 260);
+
+    if (this.isOrthographic) {
+      const halfH = this.computeOrthoHalfHeight();
+      const halfW = halfH * this.aspect;
+      this.camera = new THREE.OrthographicCamera(-halfW, halfW, halfH, -halfH, 0.2, 260);
+      this.lastOrthoHalfH = halfH;
+    } else {
+      this.camera = new THREE.PerspectiveCamera(this.currentFov, this.aspect, 0.2, 260);
+    }
+  }
+
+  private computeOrthoHalfHeight(): number {
+    const tanHalfFov = Math.tan(THREE.MathUtils.degToRad(this.currentFov * 0.5));
+    return Math.max(2.6, this.currentSafeDistance * tanHalfFov);
   }
 
   public setObstaclesProvider(
@@ -228,8 +246,20 @@ export class ThirdPersonCamera {
   }
 
   public resize(width: number, height: number): void {
-    this.camera.aspect = Math.max(1, width) / Math.max(1, height);
-    this.camera.updateProjectionMatrix();
+    this.aspect = Math.max(1, width) / Math.max(1, height);
+    if (this.camera instanceof THREE.OrthographicCamera) {
+      const halfH = this.computeOrthoHalfHeight();
+      const halfW = halfH * this.aspect;
+      this.camera.left = -halfW;
+      this.camera.right = halfW;
+      this.camera.top = halfH;
+      this.camera.bottom = -halfH;
+      this.lastOrthoHalfH = halfH;
+      this.camera.updateProjectionMatrix();
+    } else {
+      this.camera.aspect = this.aspect;
+      this.camera.updateProjectionMatrix();
+    }
   }
 
   /**
@@ -392,7 +422,10 @@ export class ThirdPersonCamera {
     this.currentSafeDistance +=
       (targetSafeDist - this.currentSafeDistance) * (1 - Math.exp(-distRate * safeDt));
 
-    _rayDir.set(dirX, dirY, dirZ).multiplyScalar(this.currentSafeDistance);
+    const eyeDistance = this.isOrthographic
+      ? Math.max(64.0, this.currentSafeDistance * 2.1)
+      : this.currentSafeDistance;
+    _rayDir.set(dirX, dirY, dirZ).multiplyScalar(eyeDistance);
     const posAheadWeight = isIsoLocked ? 1.0 : 0.45;
     _desiredPos.set(
       anchorPos.x + this.lookAheadX * posAheadWeight + _rayDir.x,
@@ -474,7 +507,7 @@ export class ThirdPersonCamera {
       }
     }
 
-    // 4. Dynamic FOV (+4.5° on RUNNING, +6.5° on DASHING, returning smoothly on IDLE/WALK)
+    // 4. Dynamic FOV / Orthographic zoom frustum
     const baseFov = cfg.baseFov ?? 48;
     const state = context?.state;
     let targetFov = baseFov;
@@ -487,7 +520,19 @@ export class ThirdPersonCamera {
     }
     const fovLambda = targetFov > this.currentFov ? 9.5 : 5.5;
     this.currentFov += (targetFov - this.currentFov) * (1 - Math.exp(-fovLambda * safeDt));
-    if (Math.abs(this.currentFov - this.lastAppliedFov) > 0.025) {
+    if (this.camera instanceof THREE.OrthographicCamera) {
+      const halfH = this.computeOrthoHalfHeight();
+      if (Math.abs(halfH - this.lastOrthoHalfH) > 0.004) {
+        const halfW = halfH * this.aspect;
+        this.camera.left = -halfW;
+        this.camera.right = halfW;
+        this.camera.top = halfH;
+        this.camera.bottom = -halfH;
+        this.camera.updateProjectionMatrix();
+        this.lastOrthoHalfH = halfH;
+        this.lastAppliedFov = this.currentFov;
+      }
+    } else if (Math.abs(this.currentFov - this.lastAppliedFov) > 0.025) {
       this.camera.fov = this.currentFov;
       this.camera.updateProjectionMatrix();
       this.lastAppliedFov = this.currentFov;

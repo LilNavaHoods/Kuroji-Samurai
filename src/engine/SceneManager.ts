@@ -12,7 +12,7 @@ import type { PlayerModelMode, SkinnedGlbStatus } from '../gameplay/player/Skinn
 export interface IGameScene {
   readonly id: SceneId;
   readonly scene: THREE.Scene;
-  readonly camera: THREE.PerspectiveCamera;
+  readonly camera: THREE.PerspectiveCamera | THREE.OrthographicCamera;
   update: (dt: number, elapsedTime: number) => void;
   resize: (width: number, height: number) => void;
   dispose: () => void;

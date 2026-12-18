@@ -119,15 +119,15 @@ void main() {
     : hdrEnergy;
   vec3 graded = gradedLinear + gradedHdrEnergy * 0.85;
 
-  // 5. Motion-Aware Temporal Stabilization (guarded by uHasHistory so frame 1 after boot/resize is always clean)
+  // 5. Crisp Motion-Responsive Temporal Stabilization (smooths static sub-pixel shimmer with zero smear on movement)
   vec3 stabilized = graded;
   if (uHasHistory > 0.5) {
     vec3 prev = texture2D(uPrevTexture, vUv).rgb;
     vec3 currSrgb = pow(max(clamp(graded, 0.0, 1.0), vec3(1e-5)), vec3(1.0 / 2.2));
     vec3 prevSrgb = pow(max(clamp(prev, 0.0, 1.0), vec3(1e-5)), vec3(1.0 / 2.2));
     float diff = length(currSrgb - prevSrgb);
-    float persist = uTemporalStability * uHasHistory * (1.0 - smoothstep(0.06, 0.34, diff));
-    stabilized = mix(graded, prev, clamp(persist * 0.78, 0.0, 0.85));
+    float persist = uTemporalStability * uHasHistory * (1.0 - smoothstep(0.012, 0.075, diff));
+    stabilized = mix(graded, prev, clamp(persist * 0.48, 0.0, 0.52));
   }
 
   gl_FragColor = vec4(max(stabilized, vec3(0.0)), 1.0);
@@ -343,18 +343,31 @@ export class AsciiPostProcess {
   private readonly depthOccludedMaterials: THREE.ShaderMaterial[] = [];
   private readonly renderStatsScratch = { drawCalls: 0, triangles: 0 };
 
+  private readonly collectDepthOccludedMaterials = (obj: THREE.Object3D): void => {
+    const mesh = obj as THREE.Mesh;
+    const mat = mesh.material;
+    if (Array.isArray(mat)) {
+      for (let i = 0; i < mat.length; i++) {
+        const m = mat[i];
+        if (m instanceof THREE.ShaderMaterial && m.userData?.usesSceneDepthOcclusion) {
+          this.depthOccludedMaterials.push(m);
+        }
+      }
+    } else if (mat instanceof THREE.ShaderMaterial && mat.userData?.usesSceneDepthOcclusion) {
+      this.depthOccludedMaterials.push(mat);
+    }
+    const children = obj.children;
+    for (let i = 0; i < children.length; i++) {
+      this.collectDepthOccludedMaterials(children[i]);
+    }
+  };
+
   private readonly partitionObject = (obj: THREE.Object3D): void => {
     if (!obj.visible) return;
     if (obj.userData.isAsciiOverlayLayer) {
       this.layer2Objects.push(obj);
       obj.visible = false;
-      const mat = (obj as THREE.Mesh).material;
-      if (
-        mat instanceof THREE.ShaderMaterial &&
-        mat.userData?.usesSceneDepthOcclusion
-      ) {
-        this.depthOccludedMaterials.push(mat);
-      }
+      this.collectDepthOccludedMaterials(obj);
     } else if (isRenderableLeaf(obj)) {
       this.hiddenLayer1Objects.push(obj);
     }
@@ -405,8 +418,8 @@ export class AsciiPostProcess {
     });
     this.sceneColorTarget.texture.generateMipmaps = false;
 
-    // Pass 2: View-Space Normals Target (half-res is ample for cell-level silhouette crease detection)
-    const normalScale = 0.5;
+    // Pass 2: View-Space Normals Target (0.85× resolution for crisp micro-crease contour detection)
+    const normalScale = 0.85;
     this.normalTarget = new THREE.WebGLRenderTarget(
       Math.max(1, Math.floor(sceneW * normalScale)),
       Math.max(1, Math.floor(sceneH * normalScale)),
@@ -528,6 +541,7 @@ export class AsciiPostProcess {
         uTime: { value: 0.0 },
         uCameraNear: { value: 0.5 },
         uCameraFar: { value: 140.0 },
+        uIsOrtho: { value: 0.0 },
         uViewUpNormal: { value: new THREE.Vector3(0, 1, 0) },
         uBackgroundColor: { value: new THREE.Vector3(bgColor.r, bgColor.g, bgColor.b) },
         uEmissiveBoost: { value: this.calibration.emissiveBoost },
@@ -745,8 +759,12 @@ export class AsciiPostProcess {
   private syncCellUniforms(): void {
     const targetW = Math.max(1, Math.floor(this.logicalWidth * this.pixelRatio));
     const grainradCell = computeGrainradCellSize(targetW, this.logicalWidth, this.grainradSettings);
-    const cw = Math.max(2.0, grainradCell.cellW * this.zoomCellScale);
-    const ch = Math.max(3.0, grainradCell.cellH * this.zoomCellScale);
+    const calibRatio = Math.max(
+      0.78,
+      Math.min(2.6, this.calibration.cellWidth / Math.max(1.0, DEFAULT_ASCII_CALIBRATION.cellWidth))
+    );
+    const cw = Math.max(2.0, grainradCell.cellW * calibRatio * this.zoomCellScale);
+    const ch = Math.max(2.7, grainradCell.cellH * calibRatio * this.zoomCellScale);
     (this.material.uniforms.uCellSize.value as THREE.Vector2).set(cw, ch);
     (this.compositeGradeMaterial.uniforms.uCellSize.value as THREE.Vector2).set(cw, ch);
   }
@@ -768,7 +786,7 @@ export class AsciiPostProcess {
     this.hasStabilizeHistory = false;
     this.stabilizeToggle = 0;
 
-    const normalScale = 0.5;
+    const normalScale = 0.85;
     this.normalTarget.setSize(
       Math.max(1, Math.floor(sceneW * normalScale)),
       Math.max(1, Math.floor(sceneH * normalScale))
@@ -888,11 +906,12 @@ export class AsciiPostProcess {
       this.stabilizeToggle = 1 - this.stabilizeToggle;
       this.hasStabilizeHistory = true;
 
-      // Sync camera near/far and view-space up vector for Pass 3
+      // Sync camera near/far, orthographic flag, and view-space up vector for Pass 3
       if (camera instanceof THREE.PerspectiveCamera || camera instanceof THREE.OrthographicCamera) {
         this.material.uniforms.uCameraNear.value = camera.near;
         this.material.uniforms.uCameraFar.value = camera.far;
       }
+      this.material.uniforms.uIsOrtho.value = camera instanceof THREE.OrthographicCamera ? 1.0 : 0.0;
       _normalMat3.getNormalMatrix(camera.matrixWorldInverse);
       _viewUpNormal.copy(_worldUp).applyMatrix3(_normalMat3).normalize();
       (this.material.uniforms.uViewUpNormal.value as THREE.Vector3).copy(_viewUpNormal);

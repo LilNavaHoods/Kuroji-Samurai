@@ -43,6 +43,7 @@ export interface ThirdPersonCameraConfig {
   isometricLocked?: boolean;
   fixedYaw?: number;
   fixedPitch?: number;
+  orthographic?: boolean;
 }
 
 export interface SurvivalVitalsConfig {

@@ -16,7 +16,7 @@ import type { PlayerModelMode, SkinnedGlbStatus } from '../gameplay/player/Playe
 export class TestScene implements IGameScene {
   public readonly id: SceneId = 'test';
   public readonly scene: THREE.Scene;
-  public readonly camera: THREE.PerspectiveCamera;
+  public readonly camera: THREE.PerspectiveCamera | THREE.OrthographicCamera;
 
   private readonly handle: TestSceneHandle;
 

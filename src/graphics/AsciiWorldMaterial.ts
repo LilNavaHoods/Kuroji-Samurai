@@ -291,8 +291,9 @@ const ASCII_WORLD_FRAG = /* glsl */ `
 
     // Multi-scale deterministic cell variation breaks repetitive tiling without temporal flicker
     float hFine = stableHash21(cellId);
+    float hMid = stableHash21(floor(cellId * 0.5));
     float hCoarse = stableHash21(floor(cellId * 0.25));
-    float spatialVar = ((hFine * 0.7 + hCoarse * 0.3) - 0.5) * uGlyphVariation * (0.35 + 0.65 * comfortFade);
+    float spatialVar = ((hFine * 0.56 + hMid * 0.26 + hCoarse * 0.18) - 0.5) * uGlyphVariation * (0.35 + 0.65 * comfortFade);
 
     vec3 litSurface = tintedPrimary * effectiveLight + rimContrib + tintedPrimary * (uEmissiveLift * 0.55);
     vec3 materialUnderlay =
@@ -321,13 +322,14 @@ const ASCII_WORLD_FRAG = /* glsl */ `
     float bayerBias = (bayer4x4(cellId) - 0.5) * (0.80 / span) * (0.45 + 0.55 * comfortFade);
     float glyphIdx = minIdx + floor(clamp(calibratedLuma + bayerBias, 0.0, 0.9999) * span);
 
-    // Inset UV inside glyph cell to eliminate mipmap bleeding between adjacent strip symbols
-    vec2 safeUv = mix(vec2(0.055), vec2(0.945), localUv);
+    // Inset UV inside glyph cell + derivative-aware AA eliminates mip bleeding & motion shimmer
+    vec2 safeUv = mix(vec2(0.05), vec2(0.95), localUv);
     vec2 atlasUv = vec2((glyphIdx + safeUv.x) / max(uGlyphCount, 1.0), safeUv.y);
 
     float atlasSample = texture2D(uGlyphAtlas, atlasUv).r;
-    float effSharpness = uGlyphSharpness * (0.45 + 0.55 * comfortFade);
-    float halfEdge = mix(0.28, 0.075, clamp(effSharpness, 0.0, 1.0));
+    float glyphFootprint = max(length(dFdx(asciiCoord)), length(dFdy(asciiCoord)));
+    float effSharpness = uGlyphSharpness * (0.50 + 0.50 * comfortFade);
+    float halfEdge = clamp(mix(0.24, 0.06, clamp(effSharpness, 0.0, 1.0)) + glyphFootprint * 0.11, 0.045, 0.36);
     float glyphMask = smoothstep(0.5 - halfEdge, 0.5 + halfEdge, atlasSample);
 
     float warmMix = clamp(warmEnergy * 1.1, 0.0, 1.0);
@@ -407,7 +409,7 @@ export class AsciiWorldMaterial extends THREE.ShaderMaterial {
         uGlyphCount: { value: options.atlas.glyphCount },
 
         uDensity: { value: options.density },
-        uGlobalDensityMultiplier: { value: 1.0 },
+        uGlobalDensityMultiplier: { value: 1.38 },
         uContrast: { value: options.contrast },
         uGamma: { value: options.gamma },
         uPrimaryColor: { value: new THREE.Color(options.primaryColor) },

@@ -82,7 +82,7 @@ export interface SurvivalForestSceneOptions {
 export class SurvivalForestScene implements IGameScene {
   public readonly id: SceneId = 'survival';
   public readonly scene: THREE.Scene;
-  public readonly camera: THREE.PerspectiveCamera;
+  public readonly camera: THREE.PerspectiveCamera | THREE.OrthographicCamera;
   public readonly survivalManager: SurvivalManager;
 
   private readonly interactionSfx?: InteractionSfx;
@@ -528,13 +528,16 @@ export class SurvivalForestScene implements IGameScene {
     });
     this.lightRegistry.packLights();
 
-    // --- 6. Layer-2 3D Overlapping Character Grass (`I`s with live Player Deflection) & Canopy ---
+    // --- 6. Layer-2 3D Overlapping Character Grass (`I`s + wildflowers) covering the full map ---
     this.grassField = new CharacterGrassField({
       lightRegistry: this.lightRegistry,
       foliageAtlas: this.foliageAtlas,
-      grassCount: options.isSoftwareGl ? 1600 : 2400,
-      areaRadius: 25.5,
+      grassCount: options.isSoftwareGl ? 5600 : 12000,
+      areaRadius: 31.5,
+      maxDrawDistance: 135.0,
       seed: cfg.seed + 733,
+      baseColorHex: 0x1a3019,
+      tipColorHex: 0x729354,
       getHeight: getTerrainHeight,
       isExcluded: (x: number, z: number): boolean => {
         if (Math.hypot(x, z) < 2.0) return true;
@@ -547,11 +550,11 @@ export class SurvivalForestScene implements IGameScene {
     this.grassCarpet = new PlayerFollowGrassCarpet({
       lightRegistry: this.lightRegistry,
       foliageAtlas: this.foliageAtlas,
-      gridSide: options.isSoftwareGl ? 30 : 38,
+      gridSide: options.isSoftwareGl ? 42 : 58,
       cellSpacing: 0.54,
       seed: cfg.seed + 1907,
-      baseColorHex: 0x030607,
-      tipColorHex: 0x101c1f,
+      baseColorHex: 0x162b1c,
+      tipColorHex: 0x568049,
       getHeight: getTerrainHeight,
       isExcluded: (x: number, z: number): boolean => {
         if (Math.hypot(x, z) < 1.8) return true;
@@ -589,9 +592,10 @@ export class SurvivalForestScene implements IGameScene {
       16 / 9,
       getTerrainHeight,
       obstacles,
-      options.isSoftwareGl
+      options.isSoftwareGl,
+      { orthographic: true }
     );
-    this.thirdPersonCamera.setOrientation(0, 0.26);
+    this.thirdPersonCamera.update(0.016, this.playerMovement.position);
     this.camera = this.thirdPersonCamera.camera;
 
     this.survivalManager = new SurvivalManager(options.eventBus);
@@ -752,7 +756,7 @@ export class SurvivalForestScene implements IGameScene {
       0
     );
     this.thirdPersonCamera.update(0.016, this.playerMovement.position);
-    this.setRenderMode('SURFACE_ASCII_3D');
+    this.setRenderMode('PURE_ASCII');
   }
 
   public update(dt: number, elapsedTime: number): void {

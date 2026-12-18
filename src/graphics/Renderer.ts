@@ -326,8 +326,8 @@ export class Renderer {
   private readonly backgroundHex: number;
   private readonly supportsHalfFloatRT: boolean;
 
-  private renderMode: RenderMode = 'SURFACE_ASCII_3D';
-  private lastNonMatrixMode: RenderMode = 'SURFACE_ASCII_3D';
+  private renderMode: RenderMode = 'PURE_ASCII';
+  private lastNonMatrixMode: RenderMode = 'PURE_ASCII';
   private bloomConfig: BloomConfig = { ...DEFAULT_BLOOM_CONFIG };
   private gradeConfig: FinalGradeConfig = { ...DEFAULT_FINAL_GRADE_CONFIG };
   private cachedCalibration: AsciiCalibrationConfig = { ...DEFAULT_ASCII_CALIBRATION };

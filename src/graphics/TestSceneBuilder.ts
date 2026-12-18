@@ -213,7 +213,7 @@ function applyBoxWorldUVs(geo: THREE.BufferGeometry, uvScale = 0.55): void {
 
 export interface TestSceneHandle {
   scene: THREE.Scene;
-  camera: THREE.PerspectiveCamera;
+  camera: THREE.PerspectiveCamera | THREE.OrthographicCamera;
   debugGroup: THREE.Group;
   lightRegistry: SceneLightRegistry;
   update: (dt: number, elapsedTime: number) => void;
@@ -350,6 +350,7 @@ export function buildTestScene(
     isSoftwareGl,
     {
       ...GAME_CONFIG.camera,
+      orthographic: true,
     }
   );
   const camera = isoCamera.camera;
@@ -1074,10 +1075,10 @@ export function buildTestScene(
   lightRegistry.registerPointLight({
     id: 'heroCharmLight',
     position: new THREE.Vector3(HERO_ORIGIN.x, 1.95, HERO_ORIGIN.z),
-    color: 0xdbe8f8,
-    intensity: 0.95,
-    distance: 4.8,
-    decay: 1.65,
+    color: 0xffb347,
+    intensity: 1.35,
+    distance: 7.0,
+    decay: 1.55,
   });
   lightRegistry.registerPointLight({
     id: 'heroKatanaGlow',
@@ -1188,14 +1189,14 @@ export function buildTestScene(
 
   lightRegistry.packLights();
 
-  // --- Layer 2: 3D Overlapping Character Foliage (Lush olive-sage meadow + sage-cyan canopy) ---
+  // --- Layer 2: 3D Overlapping Character Foliage (Full-map meadow + wildflowers + sage-cyan canopy) ---
   const foliage = new OrganicFoliageSystem({
     lightRegistry,
     foliageAtlas,
     barkAtlas: surfaceBundle.barkAtlas,
     barkTextures: pbrTextures.bark,
-    grassCount: 5200,
-    areaRadius: 15.6,
+    grassCount: isSoftwareGl ? 5600 : 12000,
+    areaRadius: 38.0,
     seed: 7713,
     treePosition: TREE_ORIGIN,
     isExcluded: (x: number, z: number): boolean => {
@@ -1855,10 +1856,10 @@ export function buildTestScene(
     }
   };
 
-  setRenderMode('SURFACE_ASCII_3D');
+  setRenderMode('PURE_ASCII');
 
   const setDebugMode = (debugActive: boolean, wireframeActive: boolean): void => {
-    setRenderMode(debugActive ? (wireframeActive ? 'WIREFRAME' : 'RAW_3D') : 'SURFACE_ASCII_3D');
+    setRenderMode(debugActive ? (wireframeActive ? 'WIREFRAME' : 'RAW_3D') : 'PURE_ASCII');
   };
 
   const resolveCourtyardCursorPoint = (): { x: number; z: number } | undefined => {
@@ -2058,7 +2059,7 @@ export function buildTestScene(
     }
   };
 
-  setAuraPreset('SPECTRAL_BLUE');
+  setAuraPreset('GOLDEN_FLAME');
 
   const DIGIT_AURA_MAP: Record<string, AuraPreset> = {
     Digit1: 'SPECTRAL_BLUE',

@@ -4,6 +4,7 @@ import {
   GoogleAuthProvider,
   onAuthStateChanged,
   signInWithPopup,
+  type Auth,
   type User,
 } from 'firebase/auth';
 import firebaseConfig from '../firebase-applet-config.json';
@@ -24,14 +25,29 @@ export const GOOGLE_DRIVE_SCOPES = [
   'https://www.googleapis.com/auth/drive.scripts',
 ] as const;
 
-const app = getApps().length > 0 ? getApp() : initializeApp(firebaseConfig);
-const auth = getAuth(app);
+let cachedAuth: Auth | null = null;
+let cachedProvider: GoogleAuthProvider | null = null;
 
-const provider = new GoogleAuthProvider();
-for (const scope of GOOGLE_DRIVE_SCOPES) {
-  provider.addScope(scope);
+function getFirebaseAuth(): Auth | null {
+  if (typeof window === 'undefined') return null;
+  if (!cachedAuth) {
+    const app = getApps().length > 0 ? getApp() : initializeApp(firebaseConfig);
+    cachedAuth = getAuth(app);
+  }
+  return cachedAuth;
 }
-provider.setCustomParameters({ prompt: 'select_account' });
+
+function getGoogleProvider(): GoogleAuthProvider {
+  if (!cachedProvider) {
+    const provider = new GoogleAuthProvider();
+    for (const scope of GOOGLE_DRIVE_SCOPES) {
+      provider.addScope(scope);
+    }
+    provider.setCustomParameters({ prompt: 'select_account' });
+    cachedProvider = provider;
+  }
+  return cachedProvider;
+}
 
 // Flag indicating an active popup sign-in flow so onAuthStateChanged does not clear mid-flight
 let isSigningIn = false;
@@ -42,6 +58,11 @@ export const initAuth = (
   onAuthSuccess?: (user: User, token: string) => void,
   onAuthFailure?: () => void
 ): (() => void) => {
+  const auth = getFirebaseAuth();
+  if (!auth) {
+    return () => {};
+  }
+
   return onAuthStateChanged(auth, (user: User | null) => {
     if (user) {
       if (cachedAccessToken) {
@@ -61,9 +82,14 @@ export const googleSignIn = async (): Promise<{
   user: User;
   accessToken: string;
 } | null> => {
+  const auth = getFirebaseAuth();
+  if (!auth) {
+    throw new Error('Google Sign-In requires a browser environment');
+  }
+
   try {
     isSigningIn = true;
-    const result = await signInWithPopup(auth, provider);
+    const result = await signInWithPopup(auth, getGoogleProvider());
     const credential = GoogleAuthProvider.credentialFromResult(result);
     if (!credential?.accessToken) {
       throw new Error('Failed to get Google Drive access token from Firebase Auth');
@@ -85,6 +111,9 @@ export const clearAccessToken = (): void => {
 };
 
 export const logout = async (): Promise<void> => {
-  await auth.signOut();
+  const auth = getFirebaseAuth();
+  if (auth) {
+    await auth.signOut();
+  }
   cachedAccessToken = null;
 };

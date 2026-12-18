@@ -58,9 +58,15 @@ export default function AsciiEngineHost() {
   const [grainradSettings, setGrainradSettings] = useState<GrainradSettings>(() =>
     getGrainradPresetSettings('dark_fantasy')
   );
+  const settingsRef = useRef<GrainradSettings>(grainradSettings);
   const [renderMode, setRenderMode] = useState<RenderMode>('SURFACE_ASCII_3D');
   const [studioOpen, setStudioOpen] = useState(false);
   const [driveOpen, setDriveOpen] = useState(false);
+  const drawerOpenRef = useRef(false);
+
+  useEffect(() => {
+    drawerOpenRef.current = studioOpen || driveOpen;
+  }, [studioOpen, driveOpen]);
 
   useEffect(() => {
     const container = containerRef.current;
@@ -70,6 +76,7 @@ export default function AsciiEngineHost() {
     engineRef.current = engine;
 
     const hydrated = readStoredGrainradSettings();
+    settingsRef.current = hydrated;
     engine.updateGrainradSettings(hydrated, false);
 
     const unsubMode = engine.onRenderModeChange((nextMode) => {
@@ -77,7 +84,9 @@ export default function AsciiEngineHost() {
     });
 
     queueMicrotask(() => {
-      setGrainradSettings(engine.getGrainradSettings());
+      const currentSettings = engine.getGrainradSettings();
+      settingsRef.current = currentSettings;
+      setGrainradSettings(currentSettings);
       setRenderMode(engine.getRenderMode());
     });
 
@@ -91,10 +100,26 @@ export default function AsciiEngineHost() {
   useEffect(() => {
     const onKeyDown = (event: KeyboardEvent): void => {
       if (event.repeat || event.ctrlKey || event.metaKey || event.altKey) return;
+
+      if (event.code === 'Escape' && drawerOpenRef.current) {
+        event.preventDefault();
+        event.stopPropagation();
+        setStudioOpen(false);
+        setDriveOpen(false);
+        return;
+      }
+
+      if (event.key === 'Tab' && drawerOpenRef.current) {
+        setStudioOpen(false);
+        setDriveOpen(false);
+        return;
+      }
+
       if (isEditableElement(event.target)) return;
       if (event.code !== 'KeyG') return;
 
       event.preventDefault();
+      engineRef.current?.setWorkbenchOpen(false);
       engineRef.current?.playUiClick('toggle');
       if (event.shiftKey) {
         setStudioOpen(false);
@@ -118,6 +143,7 @@ export default function AsciiEngineHost() {
 
   const handleSelectPreset = useCallback((presetId: GrainradPresetId) => {
     const nextSettings = getGrainradPresetSettings(presetId);
+    settingsRef.current = nextSettings;
     setGrainradSettings(nextSettings);
     writeStoredGrainradSettings(nextSettings);
     engineRef.current?.updateGrainradSettings(nextSettings, true);
@@ -127,17 +153,17 @@ export default function AsciiEngineHost() {
   }, []);
 
   const handleUpdateSettings = useCallback((partial: Partial<GrainradSettings>) => {
-    setGrainradSettings((prev) => {
-      const next = sanitizeGrainradSettings({ ...prev, ...partial });
-      writeStoredGrainradSettings(next);
-      engineRef.current?.updateGrainradSettings(next, false);
-      return next;
-    });
+    const next = sanitizeGrainradSettings({ ...settingsRef.current, ...partial });
+    settingsRef.current = next;
+    setGrainradSettings(next);
+    writeStoredGrainradSettings(next);
+    engineRef.current?.updateGrainradSettings(next, false);
   }, []);
 
   const handleApplyDrivePreset = useCallback(
     (nextSettings: GrainradSettings, nextRenderMode?: RenderMode) => {
       const sanitized = sanitizeGrainradSettings(nextSettings);
+      settingsRef.current = sanitized;
       setGrainradSettings(sanitized);
       writeStoredGrainradSettings(sanitized);
       if (nextRenderMode) {
@@ -156,6 +182,7 @@ export default function AsciiEngineHost() {
 
   const handleResetDefault = useCallback(() => {
     const defaults = getGrainradPresetSettings('dark_fantasy');
+    settingsRef.current = defaults;
     setGrainradSettings(defaults);
     writeStoredGrainradSettings(defaults);
     engineRef.current?.updateGrainradSettings(defaults, false);

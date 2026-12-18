@@ -62,23 +62,23 @@ export interface AsciiCalibrationConfig {
 }
 
 export const DEFAULT_ASCII_CALIBRATION: AsciiCalibrationConfig = {
-  cellWidth: 3.2,
-  cellHeight: 4.8,
+  cellWidth: 2.8,
+  cellHeight: 3.8,
   renderScale: 1.0,
   charset: 'precision',
-  glyphSharpness: 0.84,
+  glyphSharpness: 0.90,
   brightness: 0.0,
   contrast: 1.18,
-  gamma: 0.96,
-  highlightSoftClip: 0.68,
+  gamma: 0.95,
+  highlightSoftClip: 0.74,
   scanlineIntensity: 0.04,
   grainIntensity: 0.012,
   vignetteIntensity: 0.24,
   emissiveBoost: 1.42,
-  edgeStrength: 0.58,
-  edgeThreshold: 0.74,
+  edgeStrength: 0.74,
+  edgeThreshold: 0.34,
   colorMode: 'true-color',
-  saturation: 1.08,
+  saturation: 1.10,
 };
 
 export interface GridDimensions {

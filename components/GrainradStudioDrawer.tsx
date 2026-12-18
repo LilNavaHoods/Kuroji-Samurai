@@ -227,7 +227,7 @@ export default function GrainradStudioDrawer({
           onMouseDown={stopMousePropagation}
           onPointerDown={stopPointerPropagation}
           onWheel={stopWheelPropagation}
-          className="fixed top-0 right-0 bottom-0 z-50 w-[348px] max-w-[calc(100vw-12px)] bg-[rgba(9,11,14,0.96)] border-l border-[#e7e2d7]/15 text-[#e7e2d7] backdrop-blur-md shadow-[-12px_0_36px_rgba(0,0,0,0.65)] flex flex-col select-none"
+          className="fixed top-0 right-0 bottom-0 z-50 w-[348px] max-w-[calc(100vw-12px)] bg-[#090b0e] border-l border-[#e7e2d7]/15 text-[#e7e2d7] shadow-[-12px_0_36px_rgba(0,0,0,0.65)] flex flex-col select-none"
         >
           {/* Header */}
           <header className="px-4 py-3 border-b border-[#e7e2d7]/15 flex items-center justify-between gap-2 shrink-0">

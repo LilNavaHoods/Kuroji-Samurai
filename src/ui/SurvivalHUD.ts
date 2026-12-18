@@ -144,6 +144,7 @@ export class SurvivalHUD {
     minimapBox.className = 'pointer-events-auto flex flex-col items-end gap-1';
     minimapBox.setAttribute('aria-label', 'Minimapa Topográfico Tático');
     minimapBox.setAttribute('data-testid', 'survival-minimap-panel');
+    minimapBox.setAttribute('data-studio-ui', 'true');
 
     const mapFrame = document.createElement('div');
     mapFrame.className =
@@ -203,6 +204,7 @@ export class SurvivalHUD {
     const worldMapPanel = document.createElement('div');
     worldMapPanel.className =
       'w-[464px] max-w-[94vw] bg-[rgba(5,10,15,0.92)] border border-[#7d9299]/35 p-3 flex flex-col gap-2 shadow-[0_18px_48px_rgba(0,0,0,0.72)]';
+    worldMapPanel.setAttribute('data-studio-ui', 'true');
     worldMapPanel.addEventListener('mousedown', (e) => e.stopPropagation());
     worldMapPanel.addEventListener('wheel', (e) => e.stopPropagation());
 
@@ -298,6 +300,7 @@ export class SurvivalHUD {
       'hidden pointer-events-auto w-[min(480px,92vw)] bg-[rgba(5,10,15,0.94)] border border-[#7d9299]/45 px-4 py-3 flex flex-col gap-2 text-xs';
     this.dialogueCardEl.setAttribute('aria-label', 'Diálogo com NPC');
     this.dialogueCardEl.setAttribute('data-testid', 'npc-dialogue-box');
+    this.dialogueCardEl.setAttribute('data-studio-ui', 'true');
 
     const dlgHead = document.createElement('div');
     dlgHead.className =

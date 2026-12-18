@@ -80,6 +80,10 @@ uniform sampler2D uFakeShadowMap;
 uniform vec2 uFakeShadowCenter;
 uniform float uFakeShadowExtent;
 
+uniform sampler2D uSceneDepthTexture;
+uniform vec2 uCompositeResolution;
+uniform float uUseExternalDepth;
+
 varying vec2 vUv;
 varying vec3 vWorldPos;
 varying vec3 vWorldNormal;
@@ -207,6 +211,12 @@ vec2 computeSurfaceCoords(
 }
 
 void main() {
+  if (uUseExternalDepth > 0.5) {
+    vec2 screenUv = gl_FragCoord.xy / max(uCompositeResolution, vec2(1.0));
+    float sceneDepth = texture2D(uSceneDepthTexture, screenUv).r;
+    if (gl_FragCoord.z > sceneDepth + 0.00018) discard;
+  }
+
   // ARPG Isometric Camera Occlusion Cutout (Bayer 4x4 ordered dither window around samurai)
   if (uCameraFadeEnabled > 0.5) {
     vec3 focusPos = uPlayerWorldPos + vec3(0.0, 1.2, 0.0);
@@ -537,14 +547,15 @@ void main() {
   float glyphIndex = minIdx + floor(ditheredLuma * bandSpan);
 
   // Safe inner UV inset prevents mipmap bleeding across neighboring glyphs + crisp terminal cell separation
-  vec2 safeLocalUv = mix(vec2(0.055), vec2(0.945), localUv);
+  vec2 safeLocalUv = mix(vec2(0.05), vec2(0.95), localUv);
   vec2 atlasUv = vec2((glyphIndex + safeLocalUv.x) / max(uGlyphCount, 1.0), safeLocalUv.y);
 
   float rawMask = texture2D(uGlyphAtlas, atlasUv).r;
-  float effSharpness = clamp(uGlyphSharpness * (0.62 + 0.38 * clarity), 0.0, 1.0);
-  float edgeHalf = mix(0.20, 0.036, effSharpness);
-  vec2 cellMargin = smoothstep(vec2(0.0), vec2(0.045), localUv) * smoothstep(vec2(0.0), vec2(0.045), 1.0 - localUv);
-  float cellFrame = mix(1.0, cellMargin.x * cellMargin.y, smoothstep(0.60, 0.94, effSharpness) * 0.62);
+  float effSharpness = clamp(uGlyphSharpness * (0.66 + 0.34 * clarity), 0.0, 1.0);
+  float aaMargin = clamp(cellFootprint * 0.10, 0.0, 0.14);
+  float edgeHalf = mix(0.20, 0.036, effSharpness) + aaMargin;
+  vec2 cellMargin = smoothstep(vec2(0.0), vec2(0.04), localUv) * smoothstep(vec2(0.0), vec2(0.04), 1.0 - localUv);
+  float cellFrame = mix(1.0, cellMargin.x * cellMargin.y, smoothstep(0.60, 0.94, effSharpness) * 0.56);
   float glyphMask = smoothstep(0.45 - edgeHalf, 0.45 + edgeHalf, rawMask) * cellFrame;
 
   // Temperature-tinted glyph ink scaled by value hierarchy (uLumScale)

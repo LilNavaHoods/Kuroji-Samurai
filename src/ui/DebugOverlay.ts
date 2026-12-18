@@ -79,7 +79,7 @@ export const DEFAULT_HYBRID_CALIBRATION: HybridCalibrationState = {
   grainIntensity: DEFAULT_ASCII_CALIBRATION.grainIntensity,
   glitchIntensity: 0.0,
   fogDensity: DEFAULT_FOG_DENSITY,
-  auraPreset: 'SPECTRAL_BLUE',
+  auraPreset: 'GOLDEN_FLAME',
   masterVolume: 0.72,
   ambientVolume: 0.68,
   sfxVolume: 0.82,
@@ -230,9 +230,9 @@ export class StudioWorkbench {
 
   private readonly actions: StudioWorkbenchActions;
   private state: HybridCalibrationState = { ...DEFAULT_HYBRID_CALIBRATION };
-  private activePreset: StudioPresetId | null = 'surface-ascii-3d';
-  private activeSceneId: SceneId = 'test';
-  private activeRenderMode: RenderMode = 'SURFACE_ASCII_3D';
+  private activePreset: StudioPresetId | null = 'kuroji-micro-hd';
+  private activeSceneId: SceneId = 'openworld';
+  private activeRenderMode: RenderMode = 'PURE_ASCII';
   private heroHatVisible = true;
   private playerModelMode: PlayerModelMode = 'procedural';
   private playerGlbLabel = 'Samurai Procedural ativo';
@@ -255,12 +255,14 @@ export class StudioWorkbench {
       'hidden pointer-events-auto fixed top-3 left-3 px-2.5 py-1 bg-[#090C10]/92 border border-[#1E293B] text-[11px] leading-none tracking-wider text-[#94A3B8] tabular-nums whitespace-nowrap';
     this.topBadgeEl.textContent = 'KUROJI · 60 FPS · 450×187 · 0 DC';
     this.topBadgeEl.setAttribute('data-testid', 'studio-status-badge');
+    this.topBadgeEl.setAttribute('data-studio-ui', 'true');
 
     // --- 2. Retractable Fixed 296px Right-Hand Drawer (Opens strictly via Tab) ---
     this.drawer = document.createElement('aside');
     this.drawer.className =
       'pointer-events-auto fixed top-0 right-0 bottom-0 z-35 w-[296px] bg-[#090C10]/95 border-l border-[#1E293B] flex flex-col translate-x-full transition-transform duration-150 ease-out';
     this.drawer.setAttribute('data-testid', 'studio-drawer');
+    this.drawer.setAttribute('data-studio-ui', 'true');
     this.drawer.setAttribute('aria-label', 'Kuroji Studio Workbench');
 
     // Drawer Header
@@ -277,7 +279,7 @@ export class StudioWorkbench {
     this.drawerModeTag = document.createElement('span');
     this.drawerModeTag.className =
       'px-1.5 py-0.5 text-[9px] tracking-[0.08em] bg-[#0F172A] border border-[#233548] text-[#38BDF8]';
-    this.drawerModeTag.textContent = '3D ASCII';
+    this.drawerModeTag.textContent = 'HD-2D ASCII';
     headLeft.append(titleEl, this.drawerModeTag);
 
     const closeBtn = document.createElement('button');
@@ -907,7 +909,7 @@ export class StudioWorkbench {
 
     const modeLabel =
       metrics.renderMode === 'SURFACE_ASCII_3D'
-        ? '3D ASCII'
+        ? 'SURFACE ASCII'
         : metrics.renderMode === 'MATRIX'
           ? 'MATRIX'
           : metrics.renderMode === 'RAW_3D'
@@ -916,7 +918,7 @@ export class StudioWorkbench {
               ? 'WIRE'
               : metrics.renderMode === 'LEGACY_SURFACE'
                 ? 'LEGACY'
-                : 'PURE ASCII';
+                : 'HD-2D ASCII';
     if (this.drawerModeTag.textContent !== modeLabel) {
       this.drawerModeTag.textContent = modeLabel;
     }

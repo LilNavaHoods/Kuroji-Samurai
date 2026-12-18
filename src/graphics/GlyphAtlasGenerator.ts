@@ -272,10 +272,10 @@ export class GlyphAtlasGenerator {
   public static createGrainradStripAtlas(
     charsetId: GrainradCharsetId
   ): GrainradStripAtlasResult {
-    const GLYPH_W = 32;
-    const GLYPH_H = 44;
+    const GLYPH_W = 48;
+    const GLYPH_H = 66;
     const FONT_SPEC =
-      '700 30px "JetBrains Mono", ui-monospace, SFMono-Regular, Menlo, Consolas, monospace';
+      '700 44px "JetBrains Mono", ui-monospace, SFMono-Regular, Menlo, Consolas, monospace';
     const DIRECTIONAL_EDGE_GLYPHS: readonly string[] = ['-', '|', '/', '\\'];
 
     const charsetDef =

@@ -1421,7 +1421,7 @@ export class AsciiSurfaceMaterial extends THREE.ShaderMaterial {
         uGlyphAtlas: { value: options.atlas.surfaceTexture },
         uGlyphCount: { value: options.atlas.glyphCount },
         uTileScale: { value: new THREE.Vector2(tileScale[0], tileScale[1]) },
-        uDensityMultiplier: { value: 1.0 },
+        uDensityMultiplier: { value: 1.38 },
         uUseTriplanar: { value: mappingModeStr === 'triplanar' ? 1.0 : 0.0 },
         uMappingMode: { value: mappingModeFloat },
         uTriplanarScale: { value: options.triplanarScale ?? presetConfig.triplanarScale },
@@ -1495,12 +1495,17 @@ export class AsciiSurfaceMaterial extends THREE.ShaderMaterial {
         uFakeShadowMap: { value: options.lightRegistry.fakeShadowTexture },
         uFakeShadowCenter: { value: options.lightRegistry.fakeShadowCenter.clone() },
         uFakeShadowExtent: { value: options.lightRegistry.fakeShadowExtent },
+
+        uSceneDepthTexture: { value: null },
+        uCompositeResolution: { value: new THREE.Vector2(1, 1) },
+        uUseExternalDepth: { value: 0.0 },
       },
     });
 
     this.lightRegistry = options.lightRegistry;
     this.surfaceRole = role;
     this.baseLumScale = baseLumScale;
+    this.userData.usesSceneDepthOcclusion = true;
     this.lightRegistry.attachMaterial(this);
     this.lightRegistry.applyToUniforms(this.uniforms);
   }

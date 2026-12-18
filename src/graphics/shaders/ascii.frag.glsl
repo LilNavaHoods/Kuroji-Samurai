@@ -27,6 +27,7 @@ uniform float uTime;
 
 uniform float uCameraNear;
 uniform float uCameraFar;
+uniform float uIsOrtho;
 uniform vec3 uViewUpNormal;
 
 uniform vec3 uBackgroundColor;
@@ -84,6 +85,9 @@ float bayer4x4(vec2 coord) {
 }
 
 float linearizeDepth(float depthSample) {
+  if (uIsOrtho > 0.5) {
+    return mix(uCameraNear, uCameraFar, depthSample);
+  }
   float z = depthSample * 2.0 - 1.0;
   return (2.0 * uCameraNear * uCameraFar) /
     max(uCameraFar + uCameraNear - z * (uCameraFar - uCameraNear), 0.0001);
@@ -161,13 +165,14 @@ float sampleGrainradAtlas(float glyphIdx, vec2 localUv, float clarity) {
   );
   // Negative LOD bias prevents GPU 2x2 quad fract() derivative spikes at cell seams from pulling blurry mip levels
   float raw = texture2D(uGrainradAtlas, atlasUv, -4.5).r;
-  float sharpness = clamp(uGlyphSharpness * (0.65 + 0.35 * clarity), 0.0, 1.0);
-  float halfBand = mix(0.22, 0.07, sharpness);
-  float stroke = smoothstep(0.36 - halfBand, 0.36 + halfBand, raw);
+  float sharpness = clamp(uGlyphSharpness * (0.68 + 0.32 * clarity), 0.0, 1.0);
+  float aaPad = clamp(length(fwidth(localUv)) * 0.06, 0.0, 0.07);
+  float halfBand = mix(0.20, 0.055, sharpness) + aaPad;
+  float stroke = smoothstep(0.37 - halfBand, 0.37 + halfBand, raw);
   vec2 cellMargin =
-    smoothstep(vec2(0.0), vec2(0.04), localUv) *
-    smoothstep(vec2(0.0), vec2(0.04), 1.0 - localUv);
-  float frameMask = mix(1.0, cellMargin.x * cellMargin.y, clamp(sharpness * 0.55, 0.0, 0.55));
+    smoothstep(vec2(0.0), vec2(0.038), localUv) *
+    smoothstep(vec2(0.0), vec2(0.038), 1.0 - localUv);
+  float frameMask = mix(1.0, cellMargin.x * cellMargin.y, clamp(sharpness * 0.50, 0.0, 0.50));
   return stroke * frameMask;
 }
 
@@ -183,6 +188,7 @@ void main() {
 
   // 1. Optional Pixel Sorting displacement along luminance mid-bands (0.28 < pLum < 0.86)
   vec2 sampleUv = cellCenterUv;
+  vec2 subUv = clamp(vUv, 0.001, 0.999);
   if (uPixelSorting > 0.5) {
     vec3 preCol = texture2D(uSceneTexture, cellCenterUv).rgb;
     float pLum = dot(linearToSrgb(acesToneMap(preCol)), vec3(0.2126, 0.7152, 0.0722));
@@ -190,16 +196,18 @@ void main() {
       float colNoise = hash21(vec2(cellCoord.x, floor(uTime * 12.0)));
       float sortShift = (pLum - 0.5) * (0.045 + colNoise * 0.075);
       sampleUv.y = clamp(cellCenterUv.y + sortShift, 0.001, 0.999);
+      subUv.y = clamp(subUv.y + sortShift, 0.001, 0.999);
     }
   }
 
-  // 2. 5-Tap Sampling + Peak Chroma Preservation (keeps sparks, fire & spells vibrant)
-  vec2 stepUv = (safeCell * 0.5) / safeRes;
+  // 2. 5-Tap Cell Sampling + Sub-Pixel Continuity + Peak Chroma Preservation
+  vec2 stepUv = (safeCell * 0.42) / safeRes;
   vec3 cCenter = texture2D(uSceneTexture, clamp(sampleUv, 0.001, 0.999)).rgb;
   vec3 cTL = texture2D(uSceneTexture, clamp(sampleUv + vec2(-stepUv.x,  stepUv.y), 0.001, 0.999)).rgb;
   vec3 cTR = texture2D(uSceneTexture, clamp(sampleUv + vec2( stepUv.x,  stepUv.y), 0.001, 0.999)).rgb;
   vec3 cBL = texture2D(uSceneTexture, clamp(sampleUv + vec2(-stepUv.x, -stepUv.y), 0.001, 0.999)).rgb;
   vec3 cBR = texture2D(uSceneTexture, clamp(sampleUv + vec2( stepUv.x, -stepUv.y), 0.001, 0.999)).rgb;
+  vec3 subPixelHdr = texture2D(uSceneTexture, subUv).rgb;
 
   vec3 avgCol = (cCenter * 2.0 + cTL + cTR + cBL + cBR) / 6.0;
   vec3 peakCol = max(cCenter, max(max(cTL, cTR), max(cBL, cBR)));
@@ -216,13 +224,16 @@ void main() {
   vec3 mappedSrgb = linearToSrgb(acesToneMap(hdrColor * 1.05));
   float rawLuma = dot(mappedSrgb, vec3(0.2126, 0.7152, 0.0722));
 
-  bool isEmptySky = (dC >= 0.9988 && rawLuma < 0.048 && emissiveFactor < 0.02);
+  vec3 subMappedSrgb = linearToSrgb(acesToneMap(subPixelHdr * 1.05));
+  float subRawLuma = dot(subMappedSrgb, vec3(0.2126, 0.7152, 0.0722));
+
+  bool isEmptySky = (dC >= 0.9988 && rawLuma < 0.048 && subRawLuma < 0.048 && emissiveFactor < 0.02);
   if (isEmptySky && uMatrixRain < 0.5) {
     gl_FragColor = vec4(uBackgroundColor, 1.0);
     return;
   }
 
-  // 4. Hybrid Contour Detection (2D Luminance Sobel + 3D Linear Depth & Normal Break)
+  // 4. Hybrid 8-Neighbor Contour Detection (Cardinal + Diagonal Sobel + 3D Depth & Normal Break)
   vec3 sL = texture2D(uSceneTexture, clamp(sampleUv + vec2(-cellStepUv.x, 0.0), 0.001, 0.999)).rgb;
   vec3 sR = texture2D(uSceneTexture, clamp(sampleUv + vec2( cellStepUv.x, 0.0), 0.001, 0.999)).rgb;
   vec3 sU = texture2D(uSceneTexture, clamp(sampleUv + vec2(0.0,  cellStepUv.y), 0.001, 0.999)).rgb;
@@ -232,9 +243,13 @@ void main() {
   float lR = dot(linearToSrgb(acesToneMap(sR)), vec3(0.2126, 0.7152, 0.0722));
   float lU = dot(linearToSrgb(acesToneMap(sU)), vec3(0.2126, 0.7152, 0.0722));
   float lD = dot(linearToSrgb(acesToneMap(sD)), vec3(0.2126, 0.7152, 0.0722));
+  float lTL = dot(linearToSrgb(acesToneMap(cTL)), vec3(0.2126, 0.7152, 0.0722));
+  float lTR = dot(linearToSrgb(acesToneMap(cTR)), vec3(0.2126, 0.7152, 0.0722));
+  float lBL = dot(linearToSrgb(acesToneMap(cBL)), vec3(0.2126, 0.7152, 0.0722));
+  float lBR = dot(linearToSrgb(acesToneMap(cBR)), vec3(0.2126, 0.7152, 0.0722));
 
-  float gx = lR - lL;
-  float gy = lU - lD;
+  float gx = (lR - lL) * 0.72 + ((lTR + lBR) - (lTL + lBL)) * 0.28;
+  float gy = (lU - lD) * 0.72 + ((lTL + lTR) - (lBL + lBR)) * 0.28;
   float sobel2D = length(vec2(gx, gy));
 
   float linDC = linearizeDepth(dC);
@@ -243,7 +258,7 @@ void main() {
   float linDU = linearizeDepth(texture2D(uDepthTexture, clamp(cellCenterUv + vec2(0.0,  cellStepUv.y), 0.001, 0.999)).r);
   float linDD = linearizeDepth(texture2D(uDepthTexture, clamp(cellCenterUv + vec2(0.0, -cellStepUv.y), 0.001, 0.999)).r);
 
-  float invDepth = 1.0 / max(linDC, 1.0);
+  float invDepth = uIsOrtho > 0.5 ? (1.0 / 28.0) : (1.0 / max(linDC, 1.0));
   float dGx = (linDR - linDL) * invDepth;
   float dGy = (linDU - linDD) * invDepth;
   float depthEdge = length(vec2(dGx, dGy));
@@ -258,15 +273,16 @@ void main() {
   float dotUD = 1.0 - clamp(dot(nU, nD), -1.0, 1.0);
   float normalBreak = max(dotLR, dotUD);
 
-  float depthSilhouette = smoothstep(0.12, 0.34, depthEdge);
-  float normalCrease = smoothstep(0.30, 0.66, normalBreak);
-  float horizonFade = smoothstep(24.0, 78.0, linDC);
+  float depthSilhouette = smoothstep(0.10, 0.30, depthEdge);
+  float normalCrease = smoothstep(0.24, 0.58, normalBreak);
+  float horizonFade = uIsOrtho > 0.5 ? 0.0 : smoothstep(24.0, 78.0, linDC);
   float edgeDistFade = 1.0 - horizonFade;
   float upAlign = dot(nC, normalize(uViewUpNormal));
   float flatFloorSuppress = 1.0 - smoothstep(0.90, 0.98, upAlign) * (1.0 - depthSilhouette);
 
-  float edge3D = max(depthSilhouette * 1.15, normalCrease * 0.85) * edgeDistFade;
-  float hybridEdge = max(sobel2D * 1.05, edge3D) * flatFloorSuppress * uEdgeIntensity;
+  float edge3D = max(depthSilhouette * 1.18, normalCrease * 0.90) * edgeDistFade;
+  float effectiveEdgeGain = uEdgeIntensity * (0.65 + 0.50 * clamp(uEdgeStrength, 0.0, 1.5));
+  float hybridEdge = max(sobel2D * 1.10, edge3D) * flatFloorSuppress * effectiveEdgeGain;
 
   vec2 gradDir = vec2(gx, gy) + vec2(dGx * 3.0 + (dot(nR, nC) - dot(nL, nC)) * 0.65, dGy * 3.0 + (dot(nU, nC) - dot(nD, nC)) * 0.65) * flatFloorSuppress;
   if (length(gradDir) < 0.0001) {
@@ -276,6 +292,11 @@ void main() {
   // 5. Luminance Calibration & Dithering (Bayer / Noise / Hybrid)
   float floorLuma = max(rawLuma - BLACK_FLOOR * 0.65, 0.0) / (1.0 - BLACK_FLOOR * 0.65);
   float lum = clamp(mix(rawLuma, floorLuma, 0.72), 0.0, 1.0);
+
+  // Subtle sub-pixel luminance blend smooths moving edges across adjacent ASCII cells
+  float subFloorLuma = max(subRawLuma - BLACK_FLOOR * 0.65, 0.0) / (1.0 - BLACK_FLOOR * 0.65);
+  float subLum = clamp(mix(subRawLuma, subFloorLuma, 0.72), 0.0, 1.0);
+  float fluidLum = mix(lum, subLum, 0.28);
 
   float bayerVal = bayer4x4(cellCoord);
   float noiseVal = hash21(cellCoord) - 0.5;
@@ -299,8 +320,8 @@ void main() {
 
   bool isEdgeGlyph =
     !isEmptySky &&
-    uEdgeIntensity > 0.08 &&
-    hybridEdge > max(0.24, uEdgeThreshold) &&
+    effectiveEdgeGain > 0.08 &&
+    hybridEdge > max(0.22, uEdgeThreshold) &&
     emissiveFactor < 0.55 &&
     lum > 0.045;
 
@@ -351,10 +372,15 @@ void main() {
     patternAlpha = 0.0;
   }
 
-  // 8. Grainrad Color Modes + Cell Underlay Composition
-  vec3 gradedInkSrgb = applyGrainradColorMode(mappedSrgb, lum);
+  // Modulate pattern stroke intensity gently by sub-pixel luminance ratio for fluid motion across cells
+  float subRatio = clamp((subLum + 0.04) / (lum + 0.04), 0.72, 1.28);
+  patternAlpha = clamp(mix(patternAlpha, patternAlpha * subRatio, 0.32), 0.0, 1.0);
+
+  // 8. Grainrad Color Modes + Sub-Pixel Ink Continuity + Cell Underlay Composition
+  vec3 blendedSrgb = mix(mappedSrgb, subMappedSrgb, 0.34);
+  vec3 gradedInkSrgb = applyGrainradColorMode(blendedSrgb, fluidLum);
   if (isEdgeGlyph) {
-    gradedInkSrgb = min(gradedInkSrgb * (1.15 + uEdgeIntensity * 0.22), vec3(1.0));
+    gradedInkSrgb = min(gradedInkSrgb * (1.16 + effectiveEdgeGain * 0.22), vec3(1.0));
   }
 
   vec3 inkLinear = srgbToLinear(clamp(gradedInkSrgb, 0.0, 1.0));

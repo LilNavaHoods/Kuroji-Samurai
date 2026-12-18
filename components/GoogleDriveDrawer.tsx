@@ -142,6 +142,20 @@ export default function GoogleDriveDrawer({
   const [pendingConfirm, setPendingConfirm] = useState<PendingConfirmation | null>(null);
 
   useEffect(() => {
+    if (!open || !pendingConfirm) return;
+    const onEscape = (event: KeyboardEvent): void => {
+      if (event.code !== 'Escape') return;
+      event.preventDefault();
+      event.stopPropagation();
+      setPendingConfirm(null);
+    };
+    window.addEventListener('keydown', onEscape, true);
+    return () => {
+      window.removeEventListener('keydown', onEscape, true);
+    };
+  }, [open, pendingConfirm]);
+
+  useEffect(() => {
     const unsubscribe = initAuth(
       (signedInUser, accessToken) => {
         setUser(signedInUser);
@@ -417,7 +431,7 @@ export default function GoogleDriveDrawer({
           onMouseDown={stopMousePropagation}
           onPointerDown={stopPointerPropagation}
           onWheel={stopWheelPropagation}
-          className="fixed top-0 right-0 bottom-0 z-50 w-[376px] max-w-[calc(100vw-12px)] bg-[rgba(9,11,14,0.96)] border-l border-[#e7e2d7]/15 text-[#e7e2d7] backdrop-blur-md shadow-[-12px_0_36px_rgba(0,0,0,0.68)] flex flex-col select-none"
+          className="fixed top-0 right-0 bottom-0 z-50 w-[376px] max-w-[calc(100vw-12px)] bg-[#090b0e] border-l border-[#e7e2d7]/15 text-[#e7e2d7] shadow-[-12px_0_36px_rgba(0,0,0,0.68)] flex flex-col select-none"
         >
           {/* Header */}
           <header className="px-4 py-3 border-b border-[#e7e2d7]/15 flex items-center justify-between gap-2 shrink-0">
@@ -803,7 +817,7 @@ export default function GoogleDriveDrawer({
                 role="dialog"
                 aria-modal="true"
                 aria-labelledby="drive-confirm-title"
-                className="fixed inset-0 z-60 bg-black/70 backdrop-blur-xs flex items-center justify-center p-4"
+                className="fixed inset-0 z-60 bg-black/80 flex items-center justify-center p-4"
                 onMouseDown={stopMousePropagation}
                 onPointerDown={stopPointerPropagation}
                 onWheel={stopWheelPropagation}
