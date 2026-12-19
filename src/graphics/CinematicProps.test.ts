@@ -126,28 +126,35 @@ test('BuildingGenerator emits fountains/braziers/banners on landmarks and none i
   let sawLandmarkWithProps = false;
   let sawWildernessZeroProps = false;
 
-  for (let cz = -6; cz <= 6; cz++) {
-    for (let cx = -6; cx <= 6; cx++) {
-      const built = buildChunkStructures(cx, cz, hf);
-      if (!built.property) {
-        assert.equal(built.fountains.length, 0);
-        assert.equal(built.braziers.length, 0);
-        assert.equal(built.banners.length, 0);
-        sawWildernessZeroProps = true;
-      } else if (
-        built.property.archetype === 'hamlet_village' ||
-        built.property.archetype === 'grand_pagoda_shrine'
-      ) {
-        assert.ok(built.fountains.length >= 1, `${built.property.archetype} should emit a cyan fountain`);
-        assert.ok(built.braziers.length >= 2, `${built.property.archetype} should emit iron braziers`);
-        assert.ok(built.banners.length >= 2, `${built.property.archetype} should emit crimson banners`);
-        sawLandmarkWithProps = true;
-      }
-      built.stoneGeometry?.dispose();
-      built.timberGeometry?.dispose();
-      built.roofSlateGeometry?.dispose();
-      built.emissiveWarmGeometry?.dispose();
+  // Check reserved central chunk (0,0) has no random rural props, plus scan outer rural continent chunks
+  // (Requirement change in Module 1: central 1,152x1,152m [-12, 11] is reserved for Kuroji Imperial City)
+  const sampleChunks: Array<[number, number]> = [[0, 0]];
+  for (let cz = -18; cz <= 18; cz += 2) {
+    for (let cx = 12; cx <= 28; cx += 2) {
+      sampleChunks.push([cx, cz]);
     }
+  }
+
+  for (const [cx, cz] of sampleChunks) {
+    const built = buildChunkStructures(cx, cz, hf);
+    if (!built.property) {
+      assert.equal(built.fountains.length, 0);
+      assert.equal(built.braziers.length, 0);
+      assert.equal(built.banners.length, 0);
+      sawWildernessZeroProps = true;
+    } else if (
+      built.property.archetype === 'hamlet_village' ||
+      built.property.archetype === 'grand_pagoda_shrine'
+    ) {
+      assert.ok(built.fountains.length >= 1, `${built.property.archetype} should emit a cyan fountain`);
+      assert.ok(built.braziers.length >= 2, `${built.property.archetype} should emit iron braziers`);
+      assert.ok(built.banners.length >= 2, `${built.property.archetype} should emit crimson banners`);
+      sawLandmarkWithProps = true;
+    }
+    built.stoneGeometry?.dispose();
+    built.timberGeometry?.dispose();
+    built.roofSlateGeometry?.dispose();
+    built.emissiveWarmGeometry?.dispose();
   }
 
   assert.ok(sawWildernessZeroProps, 'should test pure wilderness chunks with zero props');

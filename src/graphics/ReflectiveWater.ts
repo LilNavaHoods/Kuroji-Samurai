@@ -6,14 +6,36 @@ import {
   pushWaterRipple,
 } from './asciiMath';
 
+export type WaterReflectionQuality = 'high' | 'low' | 'ascii_only';
+
+export interface ReflectiveWaterSkyState {
+  sunDir: THREE.Vector3;
+  moonDir: THREE.Vector3;
+  dayFactor: number;
+  starsVisibility: number;
+  moonVisibility?: number;
+  rainIntensity: number;
+  windStrength?: number;
+  skyTopColor: THREE.Color;
+  skyHorizonColor: THREE.Color;
+}
+
 export interface ReflectiveWaterOptions {
   radius?: number;
   position?: THREE.Vector3;
+  /** Optional custom organic XY-plane geometry (e.g. from `createOrganicLakeSurfaceGeometry`). */
+  customGeometry?: THREE.BufferGeometry;
   fogColor?: number;
   fogDensity?: number;
   isSoftwareGl?: boolean;
   waterAtlas?: GlyphAtlasGenerator;
   maxAnisotropy?: number;
+  /** Enables Sun (day) + Moon & twinkling starfield (night) ASCII reflections on the mirror surface. */
+  enableCelestialReflections?: boolean;
+  /** Skip N frames between planar reflection captures (e.g. 1 = every 2nd frame) for 60 FPS open-world budget. */
+  reflectionFrameSkip?: number;
+  /** Initial planar reflection quality tier (`'high' | 'low' | 'ascii_only'`). */
+  reflectionQuality?: WaterReflectionQuality;
 }
 
 const WATER_MIRROR_ASCII_RAMP = ' .:-=+oOaeX8#HG@';
@@ -24,6 +46,7 @@ const DARK_WATER_REFLECTOR_SHADER = {
     tDiffuse: { value: null as THREE.Texture | null },
     textureMatrix: { value: new THREE.Matrix4() },
     uPondCenter: { value: new THREE.Vector3(5.4, 0.025, 4.9) },
+    uPondRadius: { value: 4.6 },
     uTime: { value: 0 },
     uFogColor: { value: new THREE.Color(0x060e18) },
     uFogDensity: { value: 0.022 },
@@ -40,6 +63,18 @@ const DARK_WATER_REFLECTOR_SHADER = {
     uPlayerFacing: { value: new THREE.Vector2(0, 1) },
     uPlayerSpeed: { value: 0 },
     uPlayerGlow: { value: 0 },
+    uCelestialEnabled: { value: 0.0 },
+    uSunDir: { value: new THREE.Vector3(0.45, 0.65, -0.55).normalize() },
+    uMoonDir: { value: new THREE.Vector3(-0.4, 0.68, 0.42).normalize() },
+    uDayFactor: { value: 0.0 },
+    uStarsVisibility: { value: 1.0 },
+    uMoonVisibility: { value: 1.0 },
+    uRainIntensity: { value: 0.0 },
+    uWindStrength: { value: 1.0 },
+    uPlanarEnabled: { value: 1.0 },
+    uOrganicShape: { value: 0.0 },
+    uSkyTopColor: { value: new THREE.Color(0x040914) },
+    uSkyHorizonColor: { value: new THREE.Color(0x0d1b2c) },
   },
   vertexShader: /* glsl */ `
     uniform mat4 textureMatrix;
@@ -64,6 +99,7 @@ const DARK_WATER_REFLECTOR_SHADER = {
     uniform sampler2D tDiffuse;
     uniform mat4 textureMatrix;
     uniform vec3 uPondCenter;
+    uniform float uPondRadius;
     uniform float uTime;
     uniform vec3 uFogColor;
     uniform float uFogDensity;
@@ -76,6 +112,18 @@ const DARK_WATER_REFLECTOR_SHADER = {
     uniform vec2 uPlayerFacing;
     uniform float uPlayerSpeed;
     uniform float uPlayerGlow;
+    uniform float uCelestialEnabled;
+    uniform vec3 uSunDir;
+    uniform vec3 uMoonDir;
+    uniform float uDayFactor;
+    uniform float uStarsVisibility;
+    uniform float uMoonVisibility;
+    uniform float uRainIntensity;
+    uniform float uWindStrength;
+    uniform float uPlanarEnabled;
+    uniform float uOrganicShape;
+    uniform vec3 uSkyTopColor;
+    uniform vec3 uSkyHorizonColor;
 
     varying vec4 vUvReflect;
     varying vec2 vLocalUv;
@@ -167,10 +215,12 @@ const DARK_WATER_REFLECTOR_SHADER = {
         vnoise(vWorldPos.xz * 0.85) * 0.16 +
         vnoise(vWorldPos.xz * 2.1 + 4.3) * 0.07;
       float noisyEdge = radial + (shoreNoise - 0.11);
-      float shoreMask = 1.0 - smoothstep(0.68, 0.98, noisyEdge);
+      float shoreMask = uOrganicShape > 0.5
+        ? 1.0 - smoothstep(0.84, 1.02, noisyEdge)
+        : 1.0 - smoothstep(0.68, 0.98, noisyEdge);
       if (shoreMask < 0.01) discard;
 
-      // 2. Strict Monospace Character Grid Quantization over Pure #010204 Obsidian Black Mirror
+      // 2. Strict Monospace Character Grid Quantization over Deep Obsidian Mirror
       // WATER_MIRROR_ASCII_RAMP = ' .:-=+oOaeX8#HG@'
       vec2 cellScale = vec2(9.2, 6.2);
       vec2 charGrid = vWorldPos.xz * cellScale;
@@ -178,18 +228,24 @@ const DARK_WATER_REFLECTOR_SHADER = {
       vec2 cellUv = fract(charGrid);
       vec2 cellWorldXZ = (cellId + 0.5) / cellScale;
 
-      // Low-frequency horizontal water row oscillation (calm nocturnal mirror current)
-      float rowOsc = sin(cellId.y * 1.15 - uTime * 2.05 + vnoise(cellId * 0.24) * 3.14159) * 0.056;
-      float swell = vnoise(cellWorldXZ * 0.92 + vec2(uTime * 0.22, uTime * 0.15));
-      vec2 sampleXZ = cellWorldXZ + vec2(rowOsc + (swell - 0.5) * 0.036, (swell - 0.5) * 0.022);
+      // Wind-responsive horizontal water row oscillation (calm mirror current -> breezy ripples)
+      float windAmp = clamp(0.65 + uWindStrength * 0.42, 0.45, 1.85);
+      float rowOsc = sin(cellId.y * 1.15 - uTime * (1.85 + uWindStrength * 0.35) + vnoise(cellId * 0.24) * 3.14159) * (0.048 * windAmp);
+      float swell = vnoise(cellWorldXZ * 0.92 + vec2(uTime * 0.22 * windAmp, uTime * 0.15));
+      vec2 sampleXZ = cellWorldXZ + vec2(rowOsc + (swell - 0.5) * 0.036 * windAmp, (swell - 0.5) * 0.022 * windAmp);
 
-      // Quantized projective planar reflection sample strictly at cell center (zero pixel blur)
-      vec3 localCell = vec3(sampleXZ.x - uPondCenter.x, uPondCenter.z - sampleXZ.y, 0.0);
-      vec4 cellProjUv = textureMatrix * vec4(localCell, 1.0);
-      vec3 reflected = cellProjUv.w > 0.0001 ? texture2DProj(tDiffuse, cellProjUv).rgb : vec3(0.0);
+      // Quantized projective planar reflection sample strictly at cell center (skipped cleanly in ascii_only fallback)
+      vec3 reflected = vec3(0.0);
+      if (uPlanarEnabled > 0.5) {
+        vec3 localCell = vec3(sampleXZ.x - uPondCenter.x, uPondCenter.z - sampleXZ.y, 0.0);
+        vec4 cellProjUv = textureMatrix * vec4(localCell, 1.0);
+        reflected = cellProjUv.w > 0.0001 ? texture2DProj(tDiffuse, cellProjUv).rgb : vec3(0.0);
+      }
 
       float reflLum = dot(reflected, vec3(0.24, 0.68, 0.16));
       float warmRefl = clamp((reflected.r - reflected.b) * 1.45 + reflected.r * 0.4, 0.0, 1.0);
+      // Detect reflected shoreline trees & dark organic canopy contrast against lighter sky
+      float treeSilContrast = uPlanarEnabled > 0.5 ? smoothstep(0.015, 0.18, reflLum) * (1.0 - smoothstep(0.28, 0.52, reflLum)) : 0.0;
 
       // 3. Inverted Vertical Character Reflection + Elemental Aura Reflection Directly Below Protagonist
       float actorEnergy = 0.0;
@@ -199,12 +255,12 @@ const DARK_WATER_REFLECTOR_SHADER = {
 
       if (uPlayerPos.y > -50.0) {
         float footClearance = max(0.0, uPlayerPos.y - uPondCenter.y);
-        float heightFade = 1.0 - smoothstep(0.45, 2.35, footClearance);
+        float heightFade = 1.0 - smoothstep(0.65, 2.95, footClearance);
         if (heightFade > 0.01) {
           vec2 camDir = normalize(cameraPosition.xz - uPlayerPos.xz + vec2(0.0001, 0.0));
           vec2 sideDir = vec2(-camDir.y, camDir.x);
           vec2 delta = cellWorldXZ - uPlayerPos.xz;
-          float along = dot(delta, camDir) - footClearance * 0.45;
+          float along = dot(delta, camDir) - footClearance * 0.40;
           if (along >= -0.14 && along <= 2.65) {
             float bodyT = clamp(along / 2.30, 0.0, 1.0);
             float waveFreq = 3.6 + min(uPlayerSpeed, 9.0) * 0.34;
@@ -302,7 +358,7 @@ const DARK_WATER_REFLECTOR_SHADER = {
       if (uPlayerPos.y > -50.0) {
         float footClearance = max(0.0, uPlayerPos.y - uPondCenter.y);
         float inPondDist = length(uPlayerPos.xz - uPondCenter.xz);
-        float standingMask = (1.0 - smoothstep(0.08, 0.42, footClearance)) * (1.0 - smoothstep(3.8, 4.55, inPondDist));
+        float standingMask = (1.0 - smoothstep(0.08, 0.42, footClearance)) * (1.0 - smoothstep(uPondRadius * 0.82, uPondRadius * 0.98, inPondDist));
         if (standingMask > 0.01) {
           float footDist = length(cellWorldXZ - uPlayerPos.xz);
           if (footDist < 2.25) {
@@ -320,16 +376,81 @@ const DARK_WATER_REFLECTOR_SHADER = {
 
       float rA = evalRainRingCell(cellWorldXZ, 0.55, 0.46, 1.7);
       float rB = evalRainRingCell(cellWorldXZ + vec2(3.7, -2.1), 0.82, 0.56, 19.3);
-      float rainRipple = clamp((rA + rB * 0.7) * (0.4 + 0.6 * shoreMask), 0.0, 1.0);
+      float rainBoost = 0.28 + uRainIntensity * 0.95;
+      float rainRipple = clamp((rA + rB * 0.7) * (0.4 + 0.6 * shoreMask) * rainBoost, 0.0, 1.0);
 
-      // 5. Quantize EVERYTHING onto Pure Obsidian Black Mirror (#010204) + Fresnel Planar ASCII + Close-Depth Bed
+      // 5. Quantize EVERYTHING onto Pure Obsidian Black Mirror (#010204) + Celestial Sky + Fresnel Planar ASCII
       vec3 waterCol = color;
 
-      // View-dependent Fresnel term + close-distance riverbed ASCII reveal
       vec3 viewDir = normalize(cameraPosition - vWorldPos);
       float ndotv = clamp(viewDir.y, 0.0, 1.0);
       float fresnel = mix(0.28, 0.94, pow(1.0 - ndotv, 2.8));
       float closeDepthReveal = clamp(0.16 + 0.56 * exp(-vViewDist / 7.0), 0.12, 0.85);
+
+      // Celestial Forest Mirror Lake reflections: Sun (day) + Moon & Twinkling ASCII Starfield (night)
+      if (uCelestialEnabled > 0.5) {
+        vec2 lakeNorm = (cellWorldXZ - uPondCenter.xz) / max(uPondRadius, 1.0);
+        float skyGrad = clamp(0.5 - lakeNorm.y * 0.55, 0.0, 1.0);
+        vec3 skyReflCol = mix(uSkyHorizonColor, uSkyTopColor, skyGrad);
+        // Subtle sky gradient reflected across calm water mirror
+        waterCol += skyReflCol * (0.18 + 0.22 * fresnel) * shoreMask;
+
+        float wavePerturb = sin(cellId.y * 1.15 - uTime * 2.25) * 0.032 + (swell - 0.5) * 0.045;
+
+        // Daytime Sun disk + golden shimmer column reflected across the lake
+        if (uDayFactor > 0.04) {
+          vec2 sunTarget = vec2(clamp(uSunDir.x * 0.42, -0.35, 0.35), -0.18 - clamp(uSunDir.y * 0.24, 0.0, 0.26));
+          vec2 sunDelta = lakeNorm - sunTarget;
+          sunDelta.x += wavePerturb * 0.85;
+          float sunDist = length(sunDelta);
+          float sunDisk = smoothstep(0.16, 0.045, sunDist);
+          float sunColumn = exp(-pow(sunDelta.x / 0.11, 2.0)) * smoothstep(-0.55, 0.48, lakeNorm.y - sunTarget.y) * (1.0 - smoothstep(0.42, 0.82, lakeNorm.y - sunTarget.y));
+          float sunShimmer = 0.65 + 0.35 * sin(cellId.y * 1.8 - uTime * 3.4 + hash21(cellId) * 2.5);
+          float sunEnergy = clamp((sunDisk * 1.15 + sunColumn * 0.58 * sunShimmer) * uDayFactor, 0.0, 1.0);
+          if (sunEnergy > 0.08) {
+            float sIdx = selectRippleGlyphIndex(clamp(sunEnergy * 0.95, 0.15, 0.96));
+            float sMask = sampleWaterGlyph(sIdx, cellUv);
+            vec3 sunCol = mix(vec3(1.0, 0.78, 0.36), vec3(1.0, 0.96, 0.82), sunDisk);
+            waterCol = mix(waterCol, sunCol * (0.58 + sunEnergy * 0.65), sMask * sunEnergy);
+          }
+        }
+
+        // Nighttime Moon disk + silver shimmer (driven independently by moonVisibility)
+        if (uMoonVisibility > 0.04) {
+          vec2 moonTarget = vec2(clamp(uMoonDir.x * 0.40, -0.32, 0.32), -0.22);
+          vec2 moonDelta = lakeNorm - moonTarget;
+          moonDelta.x += wavePerturb * 0.75;
+          float moonDist = length(moonDelta);
+          float moonDisk = smoothstep(0.145, 0.04, moonDist);
+          float moonColumn = exp(-pow(moonDelta.x / 0.095, 2.0)) * smoothstep(-0.35, 0.45, lakeNorm.y - moonTarget.y) * (1.0 - smoothstep(0.40, 0.80, lakeNorm.y - moonTarget.y));
+          float moonShimmer = 0.65 + 0.35 * sin(cellId.y * 1.6 - uTime * 2.6 + hash21(cellId) * 2.1);
+          float moonEnergy = clamp((moonDisk * 1.1 + moonColumn * 0.48 * moonShimmer) * uMoonVisibility, 0.0, 1.0);
+          if (moonEnergy > 0.08) {
+            float mIdx = selectRippleGlyphIndex(clamp(moonEnergy * 0.92, 0.18, 0.95));
+            float mMask = sampleWaterGlyph(mIdx, cellUv);
+            vec3 moonCol = mix(vec3(0.72, 0.86, 1.0), vec3(0.95, 0.98, 1.0), moonDisk);
+            waterCol = mix(waterCol, moonCol * (0.55 + moonEnergy * 0.62), mMask * moonEnergy);
+          }
+        }
+
+        // Twinkling mirrored ASCII starfield (driven independently by starsVisibility)
+        if (uStarsVisibility > 0.04) {
+
+          // Twinkling mirrored ASCII starfield across the dark lake cells
+          vec2 starCell = floor(cellWorldXZ * vec2(1.45, 1.45));
+          float starSeed = hash21(starCell + 41.3);
+          if (starSeed > 0.84) {
+            float twinkle = 0.42 + 0.58 * sin(uTime * (2.2 + starSeed * 3.5) + starSeed * 29.0);
+            float starVis = smoothstep(0.84, 0.98, starSeed) * twinkle * uStarsVisibility * shoreMask;
+            if (starVis > 0.14) {
+              float starIdx = starSeed > 0.94 ? 6.0 : starSeed > 0.90 ? 4.0 : 1.0; // 'o' / '+' / '.'
+              float starMask = sampleWaterGlyph(starIdx, cellUv);
+              vec3 starTint = mix(vec3(0.74, 0.88, 1.0), vec3(1.0, 0.92, 0.78), fract(starSeed * 19.7));
+              waterCol = mix(waterCol, starTint * (0.55 + starVis * 0.65), starMask * starVis);
+            }
+          }
+        }
+      }
 
       // Subtle dark slate/teal submerged riverbed ASCII stones visible near shore/close range
       float bedStone = vnoise(cellWorldXZ * 1.45 + 7.2) * 0.65 + vnoise(cellWorldXZ * 3.1 - 2.4) * 0.35;
@@ -341,9 +462,10 @@ const DARK_WATER_REFLECTOR_SHADER = {
         waterCol = mix(waterCol, bedTint, bedMask * bedDepthMask);
       }
 
-      // Filter dim ambient reflections so bright lights, skyline, protagonist, and aura materialize as clean ASCII
-      float brightRefl = smoothstep(0.06, 0.68, reflLum);
-      float reflStrength = clamp(brightRefl * (0.85 + 0.72 * fresnel), 0.0, 1.0);
+      // Filter reflections so bright lights, skyline, shoreline trees, protagonist, and aura materialize as clean ASCII
+      float brightRefl = smoothstep(0.05, 0.64, reflLum);
+      float canopyRefl = treeSilContrast * (0.42 + 0.25 * fresnel);
+      float reflStrength = clamp(max(brightRefl * (0.85 + 0.72 * fresnel), canopyRefl), 0.0, 1.0);
       float totalActorOrRefl = max(max(reflStrength, actorEnergy), actorAuraEnergy);
 
       if (totalActorOrRefl > 0.05) {
@@ -363,8 +485,14 @@ const DARK_WATER_REFLECTOR_SHADER = {
         float reflIdx = 1.0 + floor(glyphT * (maxGlyphIdx - 1.0));
         float reflMask = sampleWaterGlyph(reflIdx, cellUv);
 
-        vec3 envReflCol = mix(
+        vec3 canopyTint = mix(vec3(0.14, 0.30, 0.26), vec3(0.28, 0.52, 0.44), rowWave);
+        vec3 baseEnvRefl = mix(
           mix(vec3(0.42, 0.68, 0.86), uAuraColor, 0.22),
+          canopyTint,
+          clamp(canopyRefl * 1.4 * (1.0 - brightRefl), 0.0, 0.78)
+        );
+        vec3 envReflCol = mix(
+          baseEnvRefl,
           max(reflected * 1.48, vec3(0.98, 0.76, 0.38)),
           clamp(warmRefl * 0.82 + smoothstep(0.26, 0.78, reflLum) * 0.52, 0.0, 1.0)
         );
@@ -376,7 +504,7 @@ const DARK_WATER_REFLECTOR_SHADER = {
       }
 
       // Reinforced concentric ripple crown pass mapped across '.', 'o', 'O', '@', '.'
-      float combinedRipples = clamp(footRippleEnergy * 1.38 + rainRipple * 0.28, 0.0, 1.0);
+      float combinedRipples = clamp(footRippleEnergy * 1.38 + rainRipple * 0.42, 0.0, 1.0);
       if (combinedRipples > 0.08) {
         float ripIdx = selectRippleGlyphIndex(combinedRipples);
         float ripMask = sampleWaterGlyph(ripIdx, cellUv);
@@ -387,7 +515,7 @@ const DARK_WATER_REFLECTOR_SHADER = {
       }
 
       // Quantized glyph-only shoreline fringe ('.', ':')
-      float shoreCellEdge = length((cellWorldXZ - uPondCenter.xz) / 4.6);
+      float shoreCellEdge = length((cellWorldXZ - uPondCenter.xz) / max(uPondRadius, 1.0));
       float shoreBand = smoothstep(0.82, 0.91, noisyEdge) * (1.0 - smoothstep(0.91, 0.97, noisyEdge));
       float foamOsc = 0.5 + 0.5 * sin(shoreCellEdge * 22.0 - uTime * 2.0 + swell * 3.5);
       float foamMask = shoreBand * smoothstep(0.55, 0.92, foamOsc);
@@ -396,7 +524,7 @@ const DARK_WATER_REFLECTOR_SHADER = {
         waterCol = mix(waterCol, vec3(0.24, 0.38, 0.46), shoreMask * foamMask * shoreGlyph * 0.42);
       }
 
-      waterCol = min(waterCol, vec3(1.15));
+      waterCol = min(waterCol, vec3(1.18));
 
       float fogFactor = 1.0 - exp(-uFogDensity * uFogDensity * vViewDist * vViewDist);
       vec3 finalCol = mix(waterCol, uFogColor, clamp(fogFactor, 0.0, 1.0));
@@ -414,7 +542,8 @@ const DARK_WATER_REFLECTOR_SHADER = {
 export class ReflectiveWater {
   public readonly mesh: Reflector;
 
-  private readonly geometry: THREE.CircleGeometry;
+  private readonly geometry: THREE.BufferGeometry;
+  private readonly ownsGeometry: boolean;
   private readonly material: THREE.ShaderMaterial;
   private readonly waterAtlas: GlyphAtlasGenerator;
   private readonly ownsAtlas: boolean;
@@ -428,6 +557,9 @@ export class ReflectiveWater {
   private readonly rippleUniformVecs: THREE.Vector4[];
   private readonly reflectorUniformVecs: THREE.Vector4[];
   private readonly hiddenForReflection: THREE.Object3D[] = [];
+  private reflectionFrameSkip: number;
+  private reflectionQuality: WaterReflectionQuality;
+  private reflectionFrameCounter = 0;
   private nextRippleIdx = 0;
   private lastRippleTime = -10;
   private disposed = false;
@@ -436,6 +568,11 @@ export class ReflectiveWater {
     const radius = options.radius ?? 4.6;
     const isSoftwareGl = options.isSoftwareGl ?? false;
     const texSize = isSoftwareGl ? 256 : 512;
+    this.reflectionQuality = options.reflectionQuality ?? (isSoftwareGl ? 'low' : 'high');
+    this.reflectionFrameSkip = Math.max(
+      0,
+      options.reflectionFrameSkip ?? (this.reflectionQuality === 'low' ? 2 : 0)
+    );
 
     const useExternalAtlas =
       Boolean(options.waterAtlas) && (options.waterAtlas?.glyphCount ?? 0) >= WATER_MIRROR_ASCII_RAMP.length;
@@ -450,7 +587,9 @@ export class ReflectiveWater {
           false
         );
 
-    this.geometry = new THREE.CircleGeometry(radius, 44);
+    const hasCustomGeo = Boolean(options.customGeometry);
+    this.ownsGeometry = !hasCustomGeo;
+    this.geometry = options.customGeometry ?? new THREE.CircleGeometry(radius, 52);
     this.mesh = new Reflector(this.geometry, {
       color: 0x010204,
       textureWidth: texSize,
@@ -471,7 +610,10 @@ export class ReflectiveWater {
     this.material.depthWrite = false;
     this.material.toneMapped = false;
     (this.material.uniforms.uPondCenter.value as THREE.Vector3).copy(this.mesh.position);
-    // Use non-mipmapped NearestFilter screenTexture for crisp typographic water strokes
+    this.material.uniforms.uPondRadius.value = radius;
+    this.material.uniforms.uOrganicShape.value = hasCustomGeo ? 1.0 : 0.0;
+    this.material.uniforms.uPlanarEnabled.value = this.reflectionQuality === 'ascii_only' ? 0.0 : 1.0;
+    this.material.uniforms.uCelestialEnabled.value = options.enableCelestialReflections ? 1.0 : 0.0;
     this.material.uniforms.uWaterAtlas.value = this.waterAtlas.screenTexture;
     this.material.uniforms.uWaterGlyphCount.value = this.waterAtlas.glyphCount;
     this.rippleUniformVecs = this.material.uniforms.uRipples.value as THREE.Vector4[];
@@ -481,6 +623,14 @@ export class ReflectiveWater {
 
     const baseOnBeforeRender = this.mesh.onBeforeRender;
     this.mesh.onBeforeRender = (renderer, scene, camera, geometry, material, group) => {
+      if (this.reflectionQuality === 'ascii_only') {
+        return;
+      }
+      if (this.reflectionFrameSkip > 0) {
+        const shouldCapture = this.reflectionFrameCounter % (this.reflectionFrameSkip + 1) === 0;
+        this.reflectionFrameCounter++;
+        if (!shouldCapture) return;
+      }
       this.hiddenForReflection.length = 0;
       scene.traverse((obj) => {
         if (obj.visible && obj.userData.skipWaterReflection === true) {
@@ -504,6 +654,68 @@ export class ReflectiveWater {
     if (typeof options.fogDensity === 'number') {
       this.material.uniforms.uFogDensity.value = options.fogDensity;
     }
+  }
+
+  public setReflectionQuality(quality: WaterReflectionQuality): void {
+    if (this.disposed) return;
+    this.reflectionQuality = quality;
+    if (quality === 'ascii_only') {
+      this.material.uniforms.uPlanarEnabled.value = 0.0;
+    } else if (quality === 'low') {
+      this.material.uniforms.uPlanarEnabled.value = 1.0;
+      this.reflectionFrameSkip = Math.max(this.reflectionFrameSkip, 2);
+    } else {
+      this.material.uniforms.uPlanarEnabled.value = 1.0;
+      this.reflectionFrameSkip = 0;
+    }
+  }
+
+  public getReflectionQuality(): WaterReflectionQuality {
+    return this.reflectionQuality;
+  }
+
+  public setWindStrength(strength: number): void {
+    if (this.disposed) return;
+    this.material.uniforms.uWindStrength.value = Math.max(0, Math.min(3.0, strength));
+  }
+
+  public setSkyState(state: ReflectiveWaterSkyState): void {
+    this.setCelestialState(
+      state.sunDir,
+      state.moonDir,
+      state.dayFactor,
+      state.starsVisibility,
+      state.rainIntensity,
+      state.skyTopColor,
+      state.skyHorizonColor,
+      state.moonVisibility
+    );
+    if (typeof state.windStrength === 'number') {
+      this.setWindStrength(state.windStrength);
+    }
+  }
+
+  public setCelestialState(
+    sunDir: THREE.Vector3,
+    moonDir: THREE.Vector3,
+    dayFactor: number,
+    starsVisibility: number,
+    rainIntensity: number,
+    skyTopColor: THREE.Color,
+    skyHorizonColor: THREE.Color,
+    moonVisibility?: number
+  ): void {
+    if (this.disposed) return;
+    (this.material.uniforms.uSunDir.value as THREE.Vector3).copy(sunDir);
+    (this.material.uniforms.uMoonDir.value as THREE.Vector3).copy(moonDir);
+    this.material.uniforms.uDayFactor.value = Math.max(0, Math.min(1, dayFactor));
+    const stars = Math.max(0, Math.min(1, starsVisibility));
+    this.material.uniforms.uStarsVisibility.value = stars;
+    this.material.uniforms.uMoonVisibility.value =
+      moonVisibility !== undefined ? Math.max(0, Math.min(1, moonVisibility)) : stars;
+    this.material.uniforms.uRainIntensity.value = Math.max(0, Math.min(1, rainIntensity));
+    (this.material.uniforms.uSkyTopColor.value as THREE.Color).copy(skyTopColor);
+    (this.material.uniforms.uSkyHorizonColor.value as THREE.Color).copy(skyHorizonColor);
   }
 
   public setAuraColor(colorHex: number): void {
@@ -570,7 +782,9 @@ export class ReflectiveWater {
     if (this.disposed) return;
     this.disposed = true;
     this.mesh.dispose();
-    this.geometry.dispose();
+    if (this.ownsGeometry) {
+      this.geometry.dispose();
+    }
     this.material.dispose();
     if (this.ownsAtlas) {
       this.waterAtlas.dispose();

@@ -19,6 +19,19 @@ import {
   projectPlayerYawToCanvasAngle,
 } from './MinimapProjection';
 
+import {
+  CAPITAL_RADIUS,
+  CITY_RESERVATION_HALF_SPAN,
+  COASTAL_ISLETS,
+  CONTINENT_BASE_RADIUS,
+  CONTINENT_BRIDGE_SPOTS,
+  CONTINENT_HARD_LIMIT,
+  CONTINENT_PORTS,
+  FOREST_LAKE_CENTER,
+  FOREST_LAKE_RADIUS,
+  sampleCoastRadius,
+} from '../world/TerrainHeightfield';
+
 const MINIMAP_PX = 152;
 const WORLD_MAP_PX = 440;
 const WORLD_MAP_RADIUS_M = 144;
@@ -68,14 +81,18 @@ export class SurvivalHUD {
   private readonly minimapCanvas: HTMLCanvasElement;
   private readonly minimapCtx: CanvasRenderingContext2D | null;
   private readonly locationCaptionEl: HTMLSpanElement;
+  private readonly clockWeatherEl: HTMLSpanElement;
 
   private readonly worldMapBackdrop: HTMLDivElement;
   private readonly worldMapCanvas: HTMLCanvasElement;
   private readonly worldMapCtx: CanvasRenderingContext2D | null;
   private readonly worldMapCoordsEl: HTMLSpanElement;
   private readonly worldMapBiomeEl: HTMLSpanElement;
+  private readonly worldMapModeBtn: HTMLButtonElement;
   private readonly exploredMap = new ExploredWorldMapBuffer();
   private worldMapOpen = false;
+  private worldMapContinentView = true;
+  private lastClockWeatherText = '';
 
   private readonly healthFillEl: HTMLSpanElement;
   private readonly vigorFillEl: HTMLSpanElement;
@@ -185,7 +202,17 @@ export class SurvivalHUD {
     });
 
     captionRow.append(this.locationCaptionEl, mapKeyBtn);
-    minimapBox.append(mapFrame, captionRow);
+
+    const clockRow = document.createElement('div');
+    clockRow.className =
+      'w-[152px] flex items-center justify-between gap-1 px-0.5 text-[8.5px] leading-none tracking-[0.08em] text-[#7ea1b5]/85 tabular-nums';
+    this.clockWeatherEl = document.createElement('span');
+    this.clockWeatherEl.className = 'truncate uppercase';
+    this.clockWeatherEl.textContent = '17:36 · CÉU LIMPO';
+    this.clockWeatherEl.setAttribute('data-testid', 'minimap-clock-weather');
+    clockRow.append(this.clockWeatherEl);
+
+    minimapBox.append(mapFrame, captionRow, clockRow);
     this.topRightWrap.append(minimapBox);
 
     // --- 2. Expanded World Map Overlay ([M], 440x440px canvas) ---
@@ -224,6 +251,19 @@ export class SurvivalHUD {
     this.worldMapCoordsEl.textContent = '(0, 0)';
     this.worldMapCoordsEl.setAttribute('data-testid', 'world-map-coords');
 
+    this.worldMapModeBtn = document.createElement('button');
+    this.worldMapModeBtn.type = 'button';
+    this.worldMapModeBtn.className =
+      'px-1.5 py-0.5 text-[9px] tracking-wider border border-[#38bdf8]/45 bg-[#082233] text-[#bae6fd] hover:border-[#38bdf8] cursor-pointer';
+    this.worldMapModeBtn.textContent = 'CONTINENTE';
+    this.worldMapModeBtn.setAttribute('data-testid', 'world-map-mode-toggle');
+    this.worldMapModeBtn.addEventListener('click', () => {
+      this.worldMapModeBtn.blur();
+      this.worldMapContinentView = !this.worldMapContinentView;
+      this.worldMapModeBtn.textContent = this.worldMapContinentView ? 'CONTINENTE' : 'LOCAL';
+      this.renderWorldMap();
+    });
+
     const wmCloseBtn = document.createElement('button');
     wmCloseBtn.type = 'button';
     wmCloseBtn.className =
@@ -235,7 +275,7 @@ export class SurvivalHUD {
       this.setWorldMapOpen(false);
     });
 
-    wmHeadRight.append(this.worldMapCoordsEl, wmCloseBtn);
+    wmHeadRight.append(this.worldMapModeBtn, this.worldMapCoordsEl, wmCloseBtn);
     wmHeader.append(this.worldMapBiomeEl, wmHeadRight);
 
     this.worldMapCanvas = document.createElement('canvas');
@@ -271,14 +311,14 @@ export class SurvivalHUD {
 
     wmLegend.append(
       buildLegendGroup([
-        { glyph: 'P', colorClass: 'text-[#f3c969]', label: 'Pagode' },
-        { glyph: 'V', colorClass: 'text-[#f3c969]', label: 'Vila' },
-        { glyph: 'T', colorClass: 'text-[#f3c969]', label: 'Torre' },
+        { glyph: 'C', colorClass: 'text-[#38bdf8]', label: 'Capital' },
+        { glyph: 'L', colorClass: 'text-[#67e8f9]', label: 'Lago' },
+        { glyph: 'H', colorClass: 'text-[#fbbf24]', label: 'Porto' },
         { glyph: 'B', colorClass: 'text-[#f3c969]', label: 'Ponte' },
+        { glyph: 'V', colorClass: 'text-[#f3c969]', label: 'Vila' },
       ]),
       buildLegendGroup([
         { glyph: '●', colorClass: 'text-[#e8455a]', label: 'Inimigo' },
-        { glyph: '●', colorClass: 'text-[#f29cb8]', label: 'Aliado' },
         { glyph: '●', colorClass: 'text-[#6ce0f5]', label: 'NPC' },
       ])
     );
@@ -842,6 +882,15 @@ export class SurvivalHUD {
     this.lastMinimapPayload = payload;
     this.exploredMap.ingestSnapshot(payload.snapshot);
     this.updateCaption(payload.biomeName, payload.propertyName);
+    if (payload.clockLabel || payload.weatherLabel) {
+      const scaleTag =
+        payload.timeScale && payload.timeScale > 1.05 ? ` (${Math.round(payload.timeScale)}×)` : '';
+      const nextCw = `${payload.clockLabel ?? '17:36'} · ${payload.weatherLabel ?? 'CÉU LIMPO'}${scaleTag}`;
+      if (nextCw !== this.lastClockWeatherText) {
+        this.lastClockWeatherText = nextCw;
+        this.clockWeatherEl.textContent = nextCw;
+      }
+    }
     this.renderTacticalMinimap(payload);
     if (this.worldMapOpen) {
       this.renderWorldMap();
@@ -1008,6 +1057,11 @@ export class SurvivalHUD {
       : `MAPA MUNDI · ${biomeName}`;
     this.worldMapCoordsEl.textContent = `(${Math.round(playerX)}, ${Math.round(playerZ)})`;
 
+    if (this.worldMapContinentView) {
+      this.renderContinentOverviewMap(ctx, size, playerX, playerZ, playerYaw);
+      return;
+    }
+
     ctx.clearRect(0, 0, size, size);
     ctx.fillStyle = 'rgba(5, 10, 15, 0.94)';
     ctx.fillRect(0, 0, size, size);
@@ -1118,6 +1172,216 @@ export class SurvivalHUD {
 
     this.drawNorthIndicator(ctx, size);
     this.drawPlayerArrow(ctx, half, half, playerYaw, 8.2);
+  }
+
+  private renderContinentOverviewMap(
+    ctx: CanvasRenderingContext2D,
+    size: number,
+    playerX: number,
+    playerZ: number,
+    playerYaw: number
+  ): void {
+    const half = size * 0.5;
+    const scale = (size * 0.46) / CONTINENT_HARD_LIMIT;
+
+    // 1. Deep surrounding ocean background + subtle latitude/longitude graticule
+    ctx.clearRect(0, 0, size, size);
+    ctx.fillStyle = '#071421';
+    ctx.fillRect(0, 0, size, size);
+
+    ctx.strokeStyle = 'rgba(56, 130, 178, 0.14)';
+    ctx.lineWidth = 1;
+    ctx.beginPath();
+    ctx.arc(half, half, CONTINENT_BASE_RADIUS * scale, 0, Math.PI * 2);
+    ctx.arc(half, half, CITY_RESERVATION_HALF_SPAN * 1.75 * scale, 0, Math.PI * 2);
+    ctx.moveTo(half, 14);
+    ctx.lineTo(half, size - 14);
+    ctx.moveTo(14, half);
+    ctx.lineTo(size - 14, half);
+    ctx.stroke();
+
+    // Subtle finite world border frame (4,608 × 4,608 m -> ±2,304 m)
+    const worldEdgeHalfPx = CONTINENT_HARD_LIMIT * scale;
+    ctx.strokeStyle = 'rgba(56, 130, 178, 0.22)';
+    ctx.strokeRect(
+      half - worldEdgeHalfPx,
+      half - worldEdgeHalfPx,
+      worldEdgeHalfPx * 2,
+      worldEdgeHalfPx * 2
+    );
+
+    // 2. Finite organic continent coastline silhouette (North-Up for instant geographic clarity!)
+    ctx.save();
+    ctx.beginPath();
+    const steps = 144;
+    for (let i = 0; i <= steps; i++) {
+      const a = (i / steps) * Math.PI * 2;
+      const r = sampleCoastRadius(a);
+      const x = half + Math.cos(a) * r * scale;
+      const y = half + Math.sin(a) * r * scale;
+      if (i === 0) ctx.moveTo(x, y);
+      else ctx.lineTo(x, y);
+    }
+    ctx.closePath();
+    ctx.fillStyle = '#14241c';
+    ctx.fill();
+    ctx.clip();
+
+    // 3. Soft cardinal region color washes inside the clipped 4,608 m continent
+    const paintBiomeZone = (wx: number, wz: number, rad: number, color: string): void => {
+      const gx = half + wx * scale;
+      const gy = half + wz * scale;
+      const gr = rad * scale;
+      const grad = ctx.createRadialGradient(gx, gy, gr * 0.1, gx, gy, gr);
+      grad.addColorStop(0, color);
+      grad.addColorStop(1, 'rgba(0,0,0,0)');
+      ctx.fillStyle = grad;
+      ctx.fillRect(0, 0, size, size);
+    };
+
+    paintBiomeZone(0, -1260, 1050, 'rgba(182, 212, 232, 0.42)'); // North: Snowy Highlands & Cliffs
+    paintBiomeZone(-1180, 0, 1040, 'rgba(34, 104, 72, 0.42)'); // West: Shadow Forest, Groves & Bamboo
+    paintBiomeZone(880, 0, 740, 'rgba(182, 148, 62, 0.36)'); // East inner: Savanna
+    paintBiomeZone(1420, 0, 860, 'rgba(196, 108, 48, 0.44)'); // Far East: Desert Dunes
+    paintBiomeZone(-260, 1060, 880, 'rgba(36, 118, 104, 0.38)'); // South inland: Misty Wetlands & Deltas
+    paintBiomeZone(140, 1340, 920, 'rgba(212, 180, 114, 0.38)'); // South coast: Coastal Beach
+    paintBiomeZone(FOREST_LAKE_CENTER.x, FOREST_LAKE_CENTER.z, 540, 'rgba(28, 86, 56, 0.44)'); // Forest around Lake
+
+    // 4. Cardinal highways linking Capital Arrival Plaza to the 4 Coastal Ports
+    ctx.strokeStyle = 'rgba(148, 163, 184, 0.36)';
+    ctx.lineWidth = 1.6;
+    ctx.beginPath();
+    for (let i = 0; i < CONTINENT_PORTS.length; i++) {
+      const p = CONTINENT_PORTS[i];
+      ctx.moveTo(half, half);
+      ctx.lineTo(half + p.x * scale, half + p.z * scale);
+    }
+    ctx.stroke();
+
+    // Central 1,152 × 1,152 m reserved Kuroji Imperial City footprint (Module 4 reservation)
+    const cityHalfPx = CITY_RESERVATION_HALF_SPAN * scale;
+    ctx.save();
+    ctx.fillStyle = 'rgba(15, 29, 44, 0.48)';
+    ctx.strokeStyle = 'rgba(56, 189, 248, 0.52)';
+    ctx.lineWidth = 1.2;
+    ctx.setLineDash([4, 3]);
+    ctx.fillRect(half - cityHalfPx, half - cityHalfPx, cityHalfPx * 2, cityHalfPx * 2);
+    ctx.strokeRect(half - cityHalfPx, half - cityHalfPx, cityHalfPx * 2, cityHalfPx * 2);
+    ctx.restore();
+
+    // Inner Arrival Plaza / Core ring (r = 88 m)
+    ctx.fillStyle = 'rgba(15, 29, 44, 0.88)';
+    ctx.strokeStyle = 'rgba(56, 189, 248, 0.82)';
+    ctx.lineWidth = 1.4;
+    ctx.beginPath();
+    ctx.arc(half, half, Math.max(6, CAPITAL_RADIUS * scale), 0, Math.PI * 2);
+    ctx.fill();
+    ctx.stroke();
+
+    // Forest Mirror Lake
+    ctx.fillStyle = '#256c96';
+    ctx.strokeStyle = 'rgba(103, 232, 249, 0.7)';
+    ctx.lineWidth = 1.2;
+    ctx.beginPath();
+    ctx.arc(
+      half + FOREST_LAKE_CENTER.x * scale,
+      half + FOREST_LAKE_CENTER.z * scale,
+      Math.max(6, FOREST_LAKE_RADIUS * scale),
+      0,
+      Math.PI * 2
+    );
+    ctx.fill();
+    ctx.stroke();
+
+    ctx.restore();
+
+    // Coastline crisp outline
+    ctx.beginPath();
+    for (let i = 0; i <= steps; i++) {
+      const a = (i / steps) * Math.PI * 2;
+      const r = sampleCoastRadius(a);
+      const x = half + Math.cos(a) * r * scale;
+      const y = half + Math.sin(a) * r * scale;
+      if (i === 0) ctx.moveTo(x, y);
+      else ctx.lineTo(x, y);
+    }
+    ctx.closePath();
+    ctx.strokeStyle = 'rgba(125, 198, 226, 0.48)';
+    ctx.lineWidth = 1.4;
+    ctx.stroke();
+
+    // Offshore coastal archipelago islets synchronized with TerrainHeightfield.COASTAL_ISLETS
+    ctx.fillStyle = '#1b3026';
+    for (let i = 0; i < COASTAL_ISLETS.length; i++) {
+      const isl = COASTAL_ISLETS[i];
+      ctx.beginPath();
+      ctx.arc(
+        half + isl.x * scale,
+        half + isl.z * scale,
+        Math.max(4.5, isl.r * scale),
+        0,
+        Math.PI * 2
+      );
+      ctx.fill();
+      ctx.stroke();
+    }
+
+    // Cardinal region labels aligned to Module 2 macro biome distribution
+    ctx.font = 'bold 9.5px ui-monospace, SFMono-Regular, Menlo, monospace';
+    ctx.textAlign = 'center';
+    ctx.textBaseline = 'middle';
+    ctx.fillStyle = 'rgba(219, 234, 254, 0.88)';
+    ctx.fillText('N · NEVE & PICOS', half, 24);
+    ctx.fillStyle = 'rgba(253, 230, 138, 0.88)';
+    ctx.fillText('S · PÂNTANOS & PRAIAS', half, size - 22);
+    ctx.fillStyle = 'rgba(253, 186, 116, 0.88)';
+    ctx.fillText('L · SAVANA/DESERTO', size - 66, half - 14);
+    ctx.fillStyle = 'rgba(110, 231, 183, 0.88)';
+    ctx.fillText('O · FLORESTA & BOSQUES', 70, half - 14);
+
+    // Continental markers: Capital (C), Mirror Lake (L), 4 Ports (H), 8 Bridges (B)
+    const drawPin = (wx: number, wz: number, glyph: string, color: string, r = 7.5): void => {
+      const sx = half + wx * scale;
+      const sy = half + wz * scale;
+      ctx.fillStyle = 'rgba(5, 10, 15, 0.92)';
+      ctx.beginPath();
+      ctx.arc(sx, sy, r, 0, Math.PI * 2);
+      ctx.fill();
+      ctx.strokeStyle = color;
+      ctx.lineWidth = 1.2;
+      ctx.stroke();
+      ctx.fillStyle = color;
+      ctx.font = 'bold 9.5px ui-monospace, SFMono-Regular, Menlo, monospace';
+      ctx.fillText(glyph, sx, sy + 0.5);
+    };
+
+    for (let i = 0; i < CONTINENT_BRIDGE_SPOTS.length; i++) {
+      drawPin(CONTINENT_BRIDGE_SPOTS[i].x, CONTINENT_BRIDGE_SPOTS[i].z, 'B', '#f3c969', 6.2);
+    }
+    for (let i = 0; i < CONTINENT_PORTS.length; i++) {
+      drawPin(CONTINENT_PORTS[i].x, CONTINENT_PORTS[i].z, 'H', '#fbbf24', 7.2);
+    }
+    drawPin(FOREST_LAKE_CENTER.x, FOREST_LAKE_CENTER.z, 'L', '#67e8f9', 7.8);
+    drawPin(0, 0, 'C', '#38bdf8', 9.0);
+
+    // Live Player marker (North-up orientation)
+    const px = half + playerX * scale;
+    const pz = half + playerZ * scale;
+    ctx.save();
+    ctx.translate(px, pz);
+    ctx.rotate(Math.atan2(Math.cos(playerYaw), Math.sin(playerYaw)));
+    ctx.beginPath();
+    ctx.moveTo(7.5, 0);
+    ctx.lineTo(-5.5, -4.8);
+    ctx.lineTo(-2.5, 0);
+    ctx.lineTo(-5.5, 4.8);
+    ctx.closePath();
+    ctx.fillStyle = '#ffffff';
+    ctx.fill();
+    ctx.strokeStyle = '#03070b';
+    ctx.lineWidth = 1.4;
+    ctx.stroke();
+    ctx.restore();
   }
 
   private drawNorthIndicator(ctx: CanvasRenderingContext2D, size: number): void {

@@ -371,15 +371,28 @@ describe('Module B: Macro-Region StructurePlanner & Biome Diversity', () => {
       assert.ok(count <= 1, `macro-region ${regKey} exceeded max 1 structure (found ${count})`);
     }
 
-    // Origin region (0,0) always yields a welcoming dry starter landmark on chunk (0,0)
-    const starter = terrain.getChunkPropertySpec(0, 0);
-    assert.ok(starter, 'expected guaranteed starter landmark on chunk (0,0)');
-    assert.ok(starter.padHeight > terrain.waterLevel + 0.5, 'starter landmark must sit above waterLevel');
-    assert.equal(starter.flattenTerrain, true);
+    // Module 1 requirement: central 1,152x1,152m reserved capital (including chunk (0,0)) receives ZERO random rural structures
+    assert.equal(
+      terrain.getChunkPropertySpec(0, 0),
+      null,
+      'reserved central capital chunk (0,0) must not receive random rural structures'
+    );
 
-    // Determinism check
+    // Determinism check on an outer rural continent chunk
+    let sampleRuralSpec = null;
+    for (let cx = 13; cx <= 28 && !sampleRuralSpec; cx++) {
+      for (let cz = -15; cz <= 15 && !sampleRuralSpec; cz++) {
+        sampleRuralSpec = terrain.getChunkPropertySpec(cx, cz);
+      }
+    }
+    assert.ok(sampleRuralSpec, 'expected deterministic rural structures outside the reserved capital');
+    assert.ok(sampleRuralSpec.padHeight > terrain.waterLevel + 0.1, 'rural structure must sit above waterLevel');
+
     const terrainClone = new TerrainHeightfield('KUROJI-7713');
-    assert.deepEqual(terrainClone.getChunkPropertySpec(0, 0), starter);
+    assert.deepEqual(
+      terrainClone.getChunkPropertySpec(sampleRuralSpec.chunkX, sampleRuralSpec.chunkZ),
+      sampleRuralSpec
+    );
   });
 
   it('generates multiple distinct biome-aligned archetypes with rare grand_pagoda_shrine and non-flattening river_crossing', () => {
@@ -455,8 +468,9 @@ describe('Module B: Macro-Region StructurePlanner & Biome Diversity', () => {
     const builtArchetypes = new Set<StructureArchetypeId>();
     const terrain = new TerrainHeightfield('KUROJI-7713');
 
-    for (let cx = -12; cx <= 12 && builtArchetypes.size < 6; cx++) {
-      for (let cz = -12; cz <= 12 && builtArchetypes.size < 6; cz++) {
+    // Scan across outer continent chunks (outside [-12, 11] central capital reservation)
+    for (let cx = -28; cx <= 28 && builtArchetypes.size < 6; cx++) {
+      for (let cz = -28; cz <= 28 && builtArchetypes.size < 6; cz++) {
         const spec = terrain.getChunkPropertySpec(cx, cz);
         if (!spec || builtArchetypes.has(spec.archetype)) continue;
         builtArchetypes.add(spec.archetype);

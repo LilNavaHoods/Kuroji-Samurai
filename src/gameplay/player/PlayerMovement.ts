@@ -69,6 +69,13 @@ export interface PlayerMovementOptions {
   maxWadeableWaterDepth?: number;
   /** Horizontal speed multiplier while wading in shallow water (default 0.85 -> ~15% slower). */
   shallowWaterSpeedScale?: number;
+  /** Optional explicit finite world rectangle bounds (soft non-teleporting containment fallback). */
+  worldBounds?: {
+    minX: number;
+    maxX: number;
+    minZ: number;
+    maxZ: number;
+  };
 }
 
 function normalizeAngle(rad: number): number {
@@ -111,6 +118,12 @@ export class PlayerMovement {
   private readonly maxShallowWaterDepth: number;
   private readonly maxWadeableWaterDepth: number;
   private readonly shallowWaterSpeedScale: number;
+  private readonly worldBounds: {
+    minX: number;
+    maxX: number;
+    minZ: number;
+    maxZ: number;
+  } | null;
 
   private coyoteTimer = 0;
   private jumpBufferTimer = 0;
@@ -157,6 +170,7 @@ export class PlayerMovement {
     this.maxShallowWaterDepth = options.maxShallowWaterDepth ?? 0.75;
     this.maxWadeableWaterDepth = options.maxWadeableWaterDepth ?? 1.2;
     this.shallowWaterSpeedScale = options.shallowWaterSpeedScale ?? 0.85;
+    this.worldBounds = options.worldBounds ? { ...options.worldBounds } : null;
     if (options.minWalkableHeight !== undefined) {
       this.minWalkableHeight = options.minWalkableHeight;
     } else if (Number.isFinite(this.waterLevel)) {
@@ -164,11 +178,25 @@ export class PlayerMovement {
     } else {
       this.minWalkableHeight = Number.NEGATIVE_INFINITY;
     }
-    const groundY = this.terrainSampler(initialPosition.x, initialPosition.z);
+    const initX = this.worldBounds
+      ? clamp(
+          initialPosition.x,
+          this.worldBounds.minX + this.config.playerRadius,
+          this.worldBounds.maxX - this.config.playerRadius
+        )
+      : initialPosition.x;
+    const initZ = this.worldBounds
+      ? clamp(
+          initialPosition.z,
+          this.worldBounds.minZ + this.config.playerRadius,
+          this.worldBounds.maxZ - this.config.playerRadius
+        )
+      : initialPosition.z;
+    const groundY = this.terrainSampler(initX, initZ);
     this.position = {
-      x: initialPosition.x,
+      x: initX,
       y: Math.max(initialPosition.y, groundY),
-      z: initialPosition.z,
+      z: initZ,
     };
     this.coyoteTimer = this.config.coyoteTime ?? 0.12;
   }
@@ -463,8 +491,39 @@ export class PlayerMovement {
       }
     }
 
-    // 8. Clamp to finite world boundary unless infinite open-world streaming is active
-    if (!this.infiniteWorld) {
+    // 7b. Ensure obstacle push-out cannot shove the player into deep ocean water
+    if (Number.isFinite(this.minWalkableHeight)) {
+      const postObsGround = this.terrainSampler(this.position.x, this.position.z);
+      const prevGround = this.terrainSampler(prevX, prevZ);
+      if (postObsGround < this.minWalkableHeight && postObsGround < prevGround) {
+        this.position.x = prevX;
+        this.position.z = prevZ;
+        this.velocity.x = 0;
+        this.velocity.z = 0;
+      }
+    }
+
+    // 8. Soft non-teleporting containment fallback at finite world boundary
+    if (this.worldBounds) {
+      const minX = this.worldBounds.minX + pRadius;
+      const maxX = this.worldBounds.maxX - pRadius;
+      const minZ = this.worldBounds.minZ + pRadius;
+      const maxZ = this.worldBounds.maxZ - pRadius;
+      if (this.position.x < minX) {
+        this.position.x = minX;
+        if (this.velocity.x < 0) this.velocity.x = 0;
+      } else if (this.position.x > maxX) {
+        this.position.x = maxX;
+        if (this.velocity.x > 0) this.velocity.x = 0;
+      }
+      if (this.position.z < minZ) {
+        this.position.z = minZ;
+        if (this.velocity.z < 0) this.velocity.z = 0;
+      } else if (this.position.z > maxZ) {
+        this.position.z = maxZ;
+        if (this.velocity.z > 0) this.velocity.z = 0;
+      }
+    } else if (!this.infiniteWorld) {
       const limit = cfg.worldHalfExtent - pRadius;
       if (this.position.x < -limit) {
         this.position.x = -limit;

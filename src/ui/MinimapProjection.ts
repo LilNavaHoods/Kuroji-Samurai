@@ -1,3 +1,4 @@
+import { BIOME_DEFINITIONS, BiomeId } from '../world/BiomeSystem';
 import type { MinimapSnapshot } from '../world/OpenWorldChunkManager';
 
 export const MINIMAP_COLORS = {
@@ -20,6 +21,17 @@ export const MINIMAP_CELL_FILLS: readonly string[] = [
   MINIMAP_COLORS.road,
   MINIMAP_COLORS.rock,
 ];
+
+export const MINIMAP_BIOME_FILLS: Readonly<Record<BiomeId, string>> = {
+  moonlit_plains: BIOME_DEFINITIONS.moonlit_plains.mapAccentHex,
+  shadow_forest: BIOME_DEFINITIONS.shadow_forest.mapAccentHex,
+  highland_cliffs: BIOME_DEFINITIONS.highland_cliffs.mapAccentHex,
+  misty_wetlands: BIOME_DEFINITIONS.misty_wetlands.mapAccentHex,
+  snowy_highlands: BIOME_DEFINITIONS.snowy_highlands.mapAccentHex,
+  savanna: BIOME_DEFINITIONS.savanna.mapAccentHex,
+  desert: BIOME_DEFINITIONS.desert.mapAccentHex,
+  coastal_beach: BIOME_DEFINITIONS.coastal_beach.mapAccentHex,
+};
 
 const SQRT1_2 = Math.SQRT1_2;
 
@@ -61,13 +73,22 @@ export function projectPlayerYawToCanvasAngle(yaw: number): number {
  */
 export function getStructureMarkerGlyph(archetype: string): string {
   const lower = archetype.toLowerCase();
+  if (lower.includes('capital')) {
+    return 'C';
+  }
+  if (lower.includes('lake') || lower.includes('lago')) {
+    return 'L';
+  }
+  if (lower.includes('harbor') || lower.includes('port')) {
+    return 'H';
+  }
   if (lower.includes('pagoda') || lower.includes('shrine') || lower.includes('sanctuary')) {
     return 'P';
   }
   if (lower.includes('tower') || lower.includes('watch')) {
     return 'T';
   }
-  if (lower.includes('bridge')) {
+  if (lower.includes('bridge') || lower.includes('crossing')) {
     return 'B';
   }
   if (

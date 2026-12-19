@@ -120,6 +120,11 @@ export class WildlifeSystem {
   private readonly foxTailGeo: THREE.BufferGeometry;
   private readonly foxTailTipGeo: THREE.BufferGeometry;
   private readonly crowSilhouetteGeo: THREE.BufferGeometry;
+  private readonly hareGeo: THREE.BufferGeometry;
+  private readonly boarGeo: THREE.BufferGeometry;
+  private readonly heronGeo: THREE.BufferGeometry;
+  private readonly lizardGeo: THREE.BufferGeometry;
+  private readonly seabirdGeo: THREE.BufferGeometry;
 
   private readonly glowGeo = new THREE.OctahedronGeometry(0.11, 0);
   private readonly glowInstanced: THREE.InstancedMesh;
@@ -129,6 +134,9 @@ export class WildlifeSystem {
   private readonly foxTailMat: AsciiSurfaceMaterial;
   private readonly foxTailTipEmberMat: THREE.MeshBasicMaterial;
   private readonly crowMat: AsciiSurfaceMaterial;
+  private readonly hareMat: AsciiSurfaceMaterial;
+  private readonly seabirdMat: AsciiSurfaceMaterial;
+  private readonly lizardMat: AsciiSurfaceMaterial;
   private readonly glowMat = new THREE.MeshBasicMaterial({
     color: 0xffffff,
     toneMapped: false,
@@ -211,6 +219,39 @@ export class WildlifeSystem {
       pbrSet: furPbr,
       normalScale: 1.05,
       side: THREE.DoubleSide,
+    });
+
+    this.hareMat = new AsciiSurfaceMaterial({
+      atlas: surfaceAtlas,
+      lightRegistry: this.lightRegistry,
+      preset: 'wildlifeDarkCoat',
+      pbrSet: furPbr,
+      normalScale: 1.0,
+      baseColor: 0xc8d2db,
+      rimColor: 0xe6f0fa,
+      triplanarScale: 10.5,
+    });
+
+    this.seabirdMat = new AsciiSurfaceMaterial({
+      atlas: surfaceAtlas,
+      lightRegistry: this.lightRegistry,
+      preset: 'wildlifeDarkCoat',
+      pbrSet: furPbr,
+      normalScale: 0.9,
+      baseColor: 0xd0dce8,
+      rimColor: 0xf4f9ff,
+      side: THREE.DoubleSide,
+    });
+
+    this.lizardMat = new AsciiSurfaceMaterial({
+      atlas: surfaceAtlas,
+      lightRegistry: this.lightRegistry,
+      preset: 'spiritFoxAmber',
+      pbrSet: furPbr,
+      normalScale: 1.15,
+      baseColor: 0xa68f5d,
+      rimColor: 0xd8c38c,
+      triplanarScale: 11.2,
     });
 
     // 1. Merged Deer torso + 4 slender legs + short tail (1 DC)
@@ -332,6 +373,99 @@ export class WildlifeSystem {
     cRight.translate(0.26, 0.05, 0);
     this.crowSilhouetteGeo = mergeSimpleGeometries([cBody, cHead, cBeak, cTail, cLeft, cRight]);
 
+    // 5. Hare silhouette (compact hunched body, tall swept ears, round cottontail)
+    const hBody = new THREE.SphereGeometry(0.18, 8, 6);
+    hBody.scale(0.85, 0.8, 1.25);
+    hBody.translate(0, 0.18, 0);
+    const hHead = new THREE.SphereGeometry(0.11, 7, 6);
+    hHead.translate(0, 0.28, 0.19);
+    const hEarL = new THREE.ConeGeometry(0.036, 0.24, 5);
+    hEarL.rotateX(-0.28);
+    hEarL.translate(-0.055, 0.44, 0.14);
+    const hEarR = new THREE.ConeGeometry(0.036, 0.24, 5);
+    hEarR.rotateX(-0.28);
+    hEarR.translate(0.055, 0.44, 0.14);
+    const hTail = new THREE.SphereGeometry(0.065, 6, 5);
+    hTail.translate(0, 0.19, -0.24);
+    this.hareGeo = mergeSimpleGeometries([hBody, hHead, hEarL, hEarR, hTail]);
+
+    // 6. Boar silhouette (stout low barrel body, snout, tusks, dorsal ridge, short legs)
+    const bBody = new THREE.CylinderGeometry(0.28, 0.26, 0.96, 8);
+    bBody.rotateX(Math.PI * 0.5);
+    bBody.scale(0.95, 1.08, 1.0);
+    bBody.translate(0, 0.52, 0);
+    const bRidge = new THREE.BoxGeometry(0.12, 0.18, 0.72);
+    bRidge.translate(0, 0.82, 0.06);
+    const bSnout = new THREE.ConeGeometry(0.18, 0.42, 7);
+    bSnout.rotateX(Math.PI * 0.5);
+    bSnout.translate(0, 0.48, 0.62);
+    const bTuskL = new THREE.ConeGeometry(0.025, 0.16, 4);
+    bTuskL.rotateX(0.45);
+    bTuskL.translate(-0.11, 0.46, 0.72);
+    const bTuskR = new THREE.ConeGeometry(0.025, 0.16, 4);
+    bTuskR.rotateX(0.45);
+    bTuskR.translate(0.11, 0.46, 0.72);
+    const boarParts: THREE.BufferGeometry[] = [bBody, bRidge, bSnout, bTuskL, bTuskR];
+    for (const [lx, lz] of [
+      [-0.18, 0.3],
+      [0.18, 0.3],
+      [-0.18, -0.3],
+      [0.18, -0.3],
+    ]) {
+      const bLeg = new THREE.CylinderGeometry(0.068, 0.052, 0.38, 6);
+      bLeg.translate(lx, 0.19, lz);
+      boarParts.push(bLeg);
+    }
+    this.boarGeo = mergeSimpleGeometries(boarParts);
+
+    // 7. Heron silhouette (stilt legs, slender body, curved neck, dagger beak)
+    const hrBody = new THREE.SphereGeometry(0.18, 8, 6);
+    hrBody.scale(0.8, 0.9, 1.4);
+    hrBody.translate(0, 0.78, 0);
+    const hrNeck = new THREE.CylinderGeometry(0.04, 0.065, 0.62, 6);
+    hrNeck.rotateX(0.28);
+    hrNeck.translate(0, 1.12, 0.22);
+    const hrHead = new THREE.SphereGeometry(0.075, 6, 5);
+    hrHead.translate(0, 1.42, 0.34);
+    const hrBeak = new THREE.ConeGeometry(0.026, 0.28, 5);
+    hrBeak.rotateX(Math.PI * 0.5);
+    hrBeak.translate(0, 1.41, 0.50);
+    const hrLegL = new THREE.CylinderGeometry(0.022, 0.018, 0.76, 5);
+    hrLegL.translate(-0.08, 0.38, 0);
+    const hrLegR = new THREE.CylinderGeometry(0.022, 0.018, 0.76, 5);
+    hrLegR.translate(0.08, 0.38, 0);
+    const hrWingL = new THREE.BoxGeometry(0.06, 0.22, 0.44);
+    hrWingL.translate(-0.15, 0.78, -0.02);
+    const hrWingR = new THREE.BoxGeometry(0.06, 0.22, 0.44);
+    hrWingR.translate(0.15, 0.78, -0.02);
+    this.heronGeo = mergeSimpleGeometries([hrBody, hrNeck, hrHead, hrBeak, hrLegL, hrLegR, hrWingL, hrWingR]);
+
+    // 8. Desert/Savanna Lizard silhouette (flat body, splayed legs, long tapered tail)
+    const lzBody = new THREE.CylinderGeometry(0.08, 0.095, 0.44, 6);
+    lzBody.rotateX(Math.PI * 0.5);
+    lzBody.scale(1.2, 0.55, 1.0);
+    lzBody.translate(0, 0.09, 0);
+    const lzHead = new THREE.ConeGeometry(0.07, 0.18, 5);
+    lzHead.rotateX(Math.PI * 0.5);
+    lzHead.translate(0, 0.10, 0.29);
+    const lzTail = new THREE.ConeGeometry(0.06, 0.46, 5);
+    lzTail.rotateX(-Math.PI * 0.5);
+    lzTail.translate(0, 0.07, -0.44);
+    this.lizardGeo = mergeSimpleGeometries([lzBody, lzHead, lzTail]);
+
+    // 9. Seabird / Gull silhouette (wider soaring wings)
+    const sbBody = new THREE.ConeGeometry(0.11, 0.46, 7);
+    sbBody.rotateX(Math.PI * 0.5);
+    const sbHead = new THREE.SphereGeometry(0.07, 6, 5);
+    sbHead.translate(0, 0.03, 0.22);
+    const sbLeft = new THREE.BoxGeometry(0.68, 0.035, 0.2);
+    sbLeft.rotateZ(0.14);
+    sbLeft.translate(-0.36, 0.05, 0);
+    const sbRight = new THREE.BoxGeometry(0.68, 0.035, 0.2);
+    sbRight.rotateZ(-0.14);
+    sbRight.translate(0.36, 0.05, 0);
+    this.seabirdGeo = mergeSimpleGeometries([sbBody, sbHead, sbLeft, sbRight]);
+
     this.glowInstanced = new THREE.InstancedMesh(this.glowGeo, this.glowMat, MAX_GLOW_INSTANCES);
     this.glowInstanced.count = 0;
     this.glowInstanced.frustumCulled = false;
@@ -357,85 +491,145 @@ export class WildlifeSystem {
     const canAddVertebrate = (): boolean =>
       this.allAnimals.length + chunkAnimals.length < MAX_ACTIVE_VERTEBRATES;
 
-    // Starter chunk (0,0) spawns biome-coherent local wildlife so world feels alive immediately
+    // Starter chunk (0,0) spawns rooftop birds inside the reserved central capital core
     if (chunkX === 0 && chunkZ === 0) {
-      if (biome === 'moonlit_plains' || biome === 'misty_wetlands') {
-        const deerA = this.spawnDeer('deer_0,0_a', chunkKey, -5.8, -6.5, rng());
-        if (deerA && canAddVertebrate()) chunkAnimals.push(deerA);
-        const deerB = this.spawnDeer('deer_0,0_b', chunkKey, -8.2, -8.0, rng());
-        if (deerB && canAddVertebrate()) chunkAnimals.push(deerB);
-      } else if (biome === 'highland_cliffs') {
-        const fox0 = this.spawnFox('fox_0,0_a', chunkKey, -6.5, -7.8, rng());
-        if (fox0 && canAddVertebrate()) chunkAnimals.push(fox0);
-      } else {
-        // shadow_forest: perched crows ready to burst into flight
-        const crowA = this.spawnCrow('crow_0,0_a', chunkKey, -5.5, -8.0, false, rng());
-        if (canAddVertebrate()) chunkAnimals.push(crowA);
-        const crowB = this.spawnCrow('crow_0,0_b', chunkKey, -3.8, -9.2, false, rng());
-        if (canAddVertebrate()) chunkAnimals.push(crowB);
-      }
+      const birdA = this.spawnCrow('crow_0,0_a', chunkKey, -16.5, -17.5, true, rng(), biome);
+      if (canAddVertebrate()) chunkAnimals.push(birdA);
+      const birdB = this.spawnCrow('crow_0,0_b', chunkKey, 16.5, -18.5, true, rng(), biome);
+      if (canAddVertebrate()) chunkAnimals.push(birdB);
     } else {
-      // Strict Biome-Bound Fauna Rules:
-      // 1. `moonlit_plains`: small grazing deer groups (2-3 deer)
-      if (biome === 'moonlit_plains' && rng() < 0.72) {
+      // Regional Continent Biome-Bound Fauna Rules across all 8 canonical biomes:
+      // 1. Plains / Snowy Highlands / Savanna: grazing stags & regional deer herds
+      if (
+        (biome === 'moonlit_plains' || biome === 'snowy_highlands' || biome === 'savanna') &&
+        rng() < 0.72
+      ) {
         const herdX = minX + 12 + rng() * (OPEN_WORLD_CHUNK_SIZE - 24);
         const herdZ = minZ + 12 + rng() * (OPEN_WORLD_CHUNK_SIZE - 24);
-        const herdSize = 2 + (rng() < 0.4 ? 1 : 0);
+        const herdSize = 2 + (rng() < 0.35 ? 1 : 0);
         for (let i = 0; i < herdSize && canAddVertebrate(); i++) {
           const ox = herdX + (rng() - 0.5) * 6.0;
           const oz = herdZ + (rng() - 0.5) * 6.0;
-          const deer = this.spawnDeer(`deer_${chunkKey}_${i}`, chunkKey, ox, oz, rng());
+          const deer = this.spawnDeer(`deer_${chunkKey}_${i}`, chunkKey, ox, oz, rng(), biome);
           if (deer) chunkAnimals.push(deer);
         }
       }
 
-      // 2. `shadow_forest`: perched crow flocks that burst into circling flight when startled
-      if (biome === 'shadow_forest' && rng() < 0.75) {
+      // 2. Shadow Forest / Coastal Beach / Desert / Wetlands: regional birds (crows, gulls, hawks)
+      if (
+        (biome === 'shadow_forest' ||
+          biome === 'coastal_beach' ||
+          biome === 'desert' ||
+          biome === 'misty_wetlands') &&
+        rng() < 0.72
+      ) {
         const roostX = minX + 12 + rng() * (OPEN_WORLD_CHUNK_SIZE - 24);
         const roostZ = minZ + 12 + rng() * (OPEN_WORLD_CHUNK_SIZE - 24);
-        const crowCount = 2 + (rng() < 0.35 ? 1 : 0);
+        const startFly = biome === 'coastal_beach' || biome === 'desert';
+        const crowCount = 2 + (rng() < 0.3 ? 1 : 0);
         for (let i = 0; i < crowCount && canAddVertebrate(); i++) {
           const cx = roostX + (rng() - 0.5) * 5.0;
           const cz = roostZ + (rng() - 0.5) * 5.0;
           chunkAnimals.push(
-            this.spawnCrow(`crow_${chunkKey}_${i}`, chunkKey, cx, cz, false, rng())
+            this.spawnCrow(`crow_${chunkKey}_${i}`, chunkKey, cx, cz, startFly, rng(), biome)
           );
         }
       }
 
-      // 3. `highland_cliffs`: solitary spirit foxes with subtle amber-glowing tails
-      if (biome === 'highland_cliffs' && rng() < 0.68 && canAddVertebrate()) {
+      // 3. Highland Cliffs / Snowy Highlands / Desert / Savanna / Shadow Forest edges: regional foxes
+      if (
+        (biome === 'highland_cliffs' ||
+          biome === 'snowy_highlands' ||
+          biome === 'desert' ||
+          biome === 'savanna' ||
+          biome === 'shadow_forest') &&
+        rng() < 0.62 &&
+        canAddVertebrate()
+      ) {
         const fx = minX + 12 + rng() * (OPEN_WORLD_CHUNK_SIZE - 24);
         const fz = minZ + 12 + rng() * (OPEN_WORLD_CHUNK_SIZE - 24);
-        const fox = this.spawnFox(`fox_${chunkKey}_0`, chunkKey, fx, fz, rng());
+        const fox = this.spawnFox(`fox_${chunkKey}_0`, chunkKey, fx, fz, rng(), biome, false);
         if (fox) chunkAnimals.push(fox);
       }
-    }
 
-    // Special Structure Hook: `ancient_ruins` ALWAYS has a patrolling spirit fox guarding the altar
-    if (propertyArchetype === 'ancient_ruins' && canAddVertebrate()) {
-      const prop = this.heightfield.getChunkPropertySpec(chunkX, chunkZ);
-      if (prop) {
-        const ruinFox = this.spawnFox(
-          `fox_${chunkKey}_ruins`,
-          chunkKey,
-          prop.centerX + 2.8,
-          prop.centerZ + 2.4,
-          rng()
-        );
-        if (ruinFox) chunkAnimals.push(ruinFox);
+      // 4. Module 6 Biome-Specialist Fauna (within exact MAX_ACTIVE_VERTEBRATES cap)
+      if (
+        (biome === 'snowy_highlands' || biome === 'moonlit_plains' || biome === 'shadow_forest' || biome === 'highland_cliffs') &&
+        rng() < 0.48 &&
+        canAddVertebrate()
+      ) {
+        const hx = minX + 10 + rng() * (OPEN_WORLD_CHUNK_SIZE - 20);
+        const hz = minZ + 10 + rng() * (OPEN_WORLD_CHUNK_SIZE - 20);
+        const hare = this.spawnSmallGroundSpecies('hare', `hare_${chunkKey}_0`, chunkKey, hx, hz, rng(), biome);
+        if (hare) chunkAnimals.push(hare);
+      }
+
+      if ((biome === 'shadow_forest' || biome === 'savanna') && rng() < 0.42 && canAddVertebrate()) {
+        const bx = minX + 12 + rng() * (OPEN_WORLD_CHUNK_SIZE - 24);
+        const bz = minZ + 12 + rng() * (OPEN_WORLD_CHUNK_SIZE - 24);
+        const boar = this.spawnSmallGroundSpecies('boar', `boar_${chunkKey}_0`, chunkKey, bx, bz, rng(), biome);
+        if (boar) chunkAnimals.push(boar);
+      }
+
+      if ((biome === 'desert' || biome === 'savanna') && rng() < 0.36 && canAddVertebrate()) {
+        const lx = minX + 12 + rng() * (OPEN_WORLD_CHUNK_SIZE - 24);
+        const lz = minZ + 12 + rng() * (OPEN_WORLD_CHUNK_SIZE - 24);
+        const lizard = this.spawnSmallGroundSpecies('lizard', `lizard_${chunkKey}_0`, chunkKey, lx, lz, rng(), biome);
+        if (lizard) chunkAnimals.push(lizard);
+      }
+
+      if ((biome === 'misty_wetlands' || biome === 'coastal_beach') && rng() < 0.55 && canAddVertebrate()) {
+        const sx = minX + 10 + rng() * (OPEN_WORLD_CHUNK_SIZE - 20);
+        const sz = minZ + 10 + rng() * (OPEN_WORLD_CHUNK_SIZE - 20);
+        if (biome === 'coastal_beach' && rng() < 0.5) {
+          chunkAnimals.push(this.spawnSeabird(`seabird_${chunkKey}_0`, chunkKey, sx, sz, rng(), biome));
+        } else {
+          const heron = this.spawnHeron(`heron_${chunkKey}_0`, chunkKey, sx, sz, rng(), biome);
+          if (heron) chunkAnimals.push(heron);
+        }
       }
     }
 
-    // 4. `misty_wetlands`: rich fireflies & shallow-river koi (batched 1 DC InstancedMesh total!)
-    const glowAttempts = biome === 'misty_wetlands' ? 16 : 6;
-    const maxChunkGlows = biome === 'misty_wetlands' ? 14 : 3;
+    // Special Structure Hook: `ancient_ruins` has a patrolling spirit fox; `hamlet_village` has a friendly domestic companion!
+    if (
+      (propertyArchetype === 'ancient_ruins' || propertyArchetype === 'hamlet_village') &&
+      canAddVertebrate()
+    ) {
+      const prop = this.heightfield.getChunkPropertySpec(chunkX, chunkZ);
+      if (prop) {
+        const isDomestic = propertyArchetype === 'hamlet_village';
+        const specialFox = this.spawnFox(
+          `fox_${chunkKey}_${isDomestic ? 'village' : 'ruins'}`,
+          chunkKey,
+          prop.centerX + (isDomestic ? 1.9 : 2.8),
+          prop.centerZ + (isDomestic ? 2.6 : 2.4),
+          rng(),
+          biome,
+          isDomestic
+        );
+        if (specialFox) chunkAnimals.push(specialFox);
+      }
+    }
+
+    // 4. Fireflies & Koi (wetlands, forest streams, coastal coves)
+    const glowAttempts =
+      biome === 'misty_wetlands'
+        ? 16
+        : biome === 'shadow_forest' || biome === 'coastal_beach'
+          ? 10
+          : 5;
+    const maxChunkGlows =
+      biome === 'misty_wetlands' ? 14 : biome === 'shadow_forest' ? 10 : 4;
     for (let i = 0; i < glowAttempts && chunkGlows.length < maxChunkGlows; i++) {
       const gx = minX + 6 + rng() * (OPEN_WORLD_CHUNK_SIZE - 12);
       const gz = minZ + 6 + rng() * (OPEN_WORLD_CHUNK_SIZE - 12);
       const s = this.heightfield.sampleTerrain(gx, gz);
-      // Outside misty_wetlands, only spawn koi/fireflies when a shallow river passes through the chunk
-      if (biome !== 'misty_wetlands' && !s.isShallowWater && s.height > OPEN_WORLD_WATER_LEVEL + 0.55) {
+      if (
+        biome !== 'misty_wetlands' &&
+        biome !== 'shadow_forest' &&
+        !s.isShallowWater &&
+        s.height > OPEN_WORLD_WATER_LEVEL + 0.55
+      ) {
         continue;
       }
       const species: WildlifeSpecies = s.isWater ? 'koi' : 'firefly';
@@ -496,12 +690,15 @@ export class WildlifeSystem {
     chunkKey: string,
     x: number,
     z: number,
-    phaseSeed: number
+    phaseSeed: number,
+    biome: BiomeId = 'moonlit_plains'
   ): ActiveAnimalVisual | null {
     const sample = this.heightfield.sampleTerrain(x, z);
     if (sample.isWater || sample.padBlend > 0.55) return null;
 
     const root = new THREE.Group();
+    const scale = biome === 'snowy_highlands' ? 1.12 : biome === 'savanna' ? 0.94 : 1.0;
+    root.scale.setScalar(scale);
     const body = new THREE.Mesh(this.deerTorsoLegsGeo, this.deerMat);
     body.userData.skipNormalPass = true;
     root.add(body);
@@ -532,6 +729,7 @@ export class WildlifeSystem {
         stateTimer: 2.5 + phaseSeed * 3.0,
         animPhase: phaseSeed * 6.28,
         soundCooldown: 0,
+        biomeVariant: biome,
       },
       chunkKey,
       group: root,
@@ -545,12 +743,15 @@ export class WildlifeSystem {
     chunkKey: string,
     x: number,
     z: number,
-    phaseSeed: number
+    phaseSeed: number,
+    biome: BiomeId = 'highland_cliffs',
+    domestic = false
   ): ActiveAnimalVisual | null {
     const sample = this.heightfield.sampleTerrain(x, z);
     if (sample.isWater) return null;
 
     const root = new THREE.Group();
+    root.scale.setScalar(domestic ? 0.92 : biome === 'snowy_highlands' ? 1.04 : 1.0);
     const body = new THREE.Mesh(this.foxBodyHeadGeo, this.foxMat);
     body.userData.skipNormalPass = true;
     root.add(body);
@@ -585,6 +786,8 @@ export class WildlifeSystem {
         stateTimer: 3.0,
         animPhase: phaseSeed * 6.28,
         soundCooldown: 0,
+        biomeVariant: biome,
+        domestic,
       },
       chunkKey,
       group: root,
@@ -599,12 +802,15 @@ export class WildlifeSystem {
     x: number,
     z: number,
     startFlying: boolean,
-    phaseSeed: number
+    phaseSeed: number,
+    biome: BiomeId = 'shadow_forest'
   ): ActiveAnimalVisual {
     const groundY = this.heightfield.getHeight(x, z);
-    const baseAltitude = groundY + 6.5 + phaseSeed * 3.0;
+    const baseAltitude =
+      groundY + (biome === 'coastal_beach' || biome === 'desert' ? 8.2 : 6.5) + phaseSeed * 3.0;
 
     const root = new THREE.Group();
+    root.scale.setScalar(biome === 'coastal_beach' ? 1.18 : biome === 'desert' ? 1.24 : 1.0);
     const body = new THREE.Mesh(this.crowSilhouetteGeo, this.crowMat);
     body.userData.skipNormalPass = true;
     root.add(body);
@@ -628,6 +834,143 @@ export class WildlifeSystem {
         stateTimer: startFlying ? 12.0 : 0,
         animPhase: phaseSeed * 6.28,
         soundCooldown: 0,
+        biomeVariant: biome,
+      },
+      chunkKey,
+      group: root,
+      bodyMesh: body,
+    };
+  }
+
+  private spawnSmallGroundSpecies(
+    species: 'hare' | 'boar' | 'lizard',
+    id: string,
+    chunkKey: string,
+    x: number,
+    z: number,
+    phaseSeed: number,
+    biome: BiomeId
+  ): ActiveAnimalVisual | null {
+    const sample = this.heightfield.sampleTerrain(x, z);
+    if (sample.isWater || sample.padBlend > 0.55) return null;
+
+    const geo = species === 'hare' ? this.hareGeo : species === 'boar' ? this.boarGeo : this.lizardGeo;
+    const mat =
+      species === 'hare' && biome === 'snowy_highlands'
+        ? this.hareMat
+        : species === 'lizard'
+          ? this.lizardMat
+          : this.deerMat;
+
+    const root = new THREE.Group();
+    const body = new THREE.Mesh(geo, mat);
+    body.userData.skipNormalPass = true;
+    root.add(body);
+    root.position.set(x, sample.height, z);
+
+    return {
+      entity: {
+        id,
+        species,
+        state: 'graze',
+        x,
+        y: sample.height,
+        z,
+        yaw: phaseSeed * Math.PI * 2,
+        vx: 0,
+        vz: 0,
+        homeX: x,
+        homeZ: z,
+        baseAltitude: sample.height,
+        stateTimer: 2.0 + phaseSeed * 3.0,
+        animPhase: phaseSeed * 6.28,
+        soundCooldown: 0,
+        biomeVariant: biome,
+      },
+      chunkKey,
+      group: root,
+      bodyMesh: body,
+    };
+  }
+
+  private spawnHeron(
+    id: string,
+    chunkKey: string,
+    x: number,
+    z: number,
+    phaseSeed: number,
+    biome: BiomeId
+  ): ActiveAnimalVisual | null {
+    const sample = this.heightfield.sampleTerrain(x, z);
+    if (sample.waterDepth > 0.45) return null;
+
+    const root = new THREE.Group();
+    const body = new THREE.Mesh(this.heronGeo, this.seabirdMat);
+    body.userData.skipNormalPass = true;
+    root.add(body);
+    const y = Math.max(sample.height, OPEN_WORLD_WATER_LEVEL - 0.04);
+    root.position.set(x, y, z);
+
+    return {
+      entity: {
+        id,
+        species: 'heron',
+        state: 'drink',
+        x,
+        y,
+        z,
+        yaw: phaseSeed * Math.PI * 2,
+        vx: 0,
+        vz: 0,
+        homeX: x,
+        homeZ: z,
+        baseAltitude: y + 7.4,
+        stateTimer: 4.0,
+        animPhase: phaseSeed * 6.28,
+        soundCooldown: 0,
+        biomeVariant: biome,
+      },
+      chunkKey,
+      group: root,
+      bodyMesh: body,
+    };
+  }
+
+  private spawnSeabird(
+    id: string,
+    chunkKey: string,
+    x: number,
+    z: number,
+    phaseSeed: number,
+    biome: BiomeId
+  ): ActiveAnimalVisual {
+    const groundY = this.heightfield.getHeight(x, z);
+    const baseAltitude = Math.max(groundY, OPEN_WORLD_WATER_LEVEL) + 8.6 + phaseSeed * 3.2;
+
+    const root = new THREE.Group();
+    const body = new THREE.Mesh(this.seabirdGeo, this.seabirdMat);
+    body.userData.skipNormalPass = true;
+    root.add(body);
+    root.position.set(x, baseAltitude, z);
+
+    return {
+      entity: {
+        id,
+        species: 'seabird',
+        state: 'circle_fly',
+        x,
+        y: baseAltitude,
+        z,
+        yaw: phaseSeed * Math.PI * 2,
+        vx: 0,
+        vz: 0,
+        homeX: x,
+        homeZ: z,
+        baseAltitude,
+        stateTimer: 14.0,
+        animPhase: phaseSeed * 6.28,
+        soundCooldown: 0,
+        biomeVariant: biome,
       },
       chunkKey,
       group: root,
@@ -699,21 +1042,45 @@ export class WildlifeSystem {
         }
       } else if (e.species === 'fox' && animal.tailPivot) {
         animal.tailPivot.rotation.y = Math.sin(elapsedTime * 4.5 + e.animPhase) * 0.28;
-      } else if (e.species === 'crow' && animal.bodyMesh) {
-        const bank =
-          e.state === 'circle_fly' ? Math.sin(elapsedTime * 8.5 + e.animPhase) * 0.28 : 0.0;
-        animal.bodyMesh.rotation.z = bank;
-        animal.bodyMesh.scale.y =
-          e.state === 'circle_fly'
-            ? 0.8 + Math.abs(Math.sin(elapsedTime * 11.5 + e.animPhase)) * 0.7
+      } else if (e.species === 'crow' || e.species === 'seabird' || e.species === 'heron') {
+        if (animal.bodyMesh) {
+          const flying = e.state === 'circle_fly';
+          animal.bodyMesh.rotation.z = flying
+            ? Math.sin(elapsedTime * (e.species === 'seabird' ? 5.8 : 8.5) + e.animPhase) * 0.28
+            : 0.0;
+          animal.bodyMesh.scale.y = flying
+            ? 0.8 + Math.abs(Math.sin(elapsedTime * (e.species === 'seabird' ? 7.4 : 11.5) + e.animPhase)) * 0.65
             : 1.0;
+        }
+      } else if (e.species === 'hare' && animal.bodyMesh) {
+        animal.bodyMesh.position.y =
+          e.state === 'flee'
+            ? Math.abs(Math.sin(e.animPhase)) * 0.26
+            : e.state === 'wander' || e.state === 'return_home'
+              ? Math.abs(Math.sin(e.animPhase)) * 0.14
+              : 0;
+      } else if (e.species === 'boar' && animal.bodyMesh) {
+        animal.bodyMesh.position.y =
+          e.state === 'flee'
+            ? Math.abs(Math.sin(e.animPhase)) * 0.12
+            : e.state === 'wander' || e.state === 'return_home'
+              ? Math.abs(Math.sin(e.animPhase)) * 0.04
+              : 0;
+      } else if (e.species === 'lizard' && animal.bodyMesh) {
+        animal.bodyMesh.rotation.y =
+          e.state === 'flee' || e.state === 'wander'
+            ? Math.sin(e.animPhase * 2.2) * 0.16
+            : 0;
       }
     }
 
     // 2. Update Batched Fireflies & Shallow-River Koi (1 InstancedMesh DC total)
+    const hour = stimulus.hour24 ?? 21.0;
+    const isBrightDay = hour >= 8.0 && hour <= 16.8;
     let placed = 0;
     for (let i = 0; i < this.allGlowEntities.length && placed < MAX_GLOW_INSTANCES; i++) {
       const g = this.allGlowEntities[i];
+      if (g.species === 'firefly' && (isBrightDay || stimulus.isStorming)) continue;
       const distSq = (g.x - stimulus.playerX) ** 2 + (g.z - stimulus.playerZ) ** 2;
       if (distSq > 42 * 42) continue;
 
@@ -744,6 +1111,9 @@ export class WildlifeSystem {
     this.foxMat.wireframe = wireframe;
     this.foxTailMat.wireframe = wireframe;
     this.crowMat.wireframe = wireframe;
+    this.hareMat.wireframe = wireframe;
+    this.seabirdMat.wireframe = wireframe;
+    this.lizardMat.wireframe = wireframe;
   }
 
   public dispose(): void {
@@ -761,12 +1131,20 @@ export class WildlifeSystem {
     this.foxTailGeo.dispose();
     this.foxTailTipGeo.dispose();
     this.crowSilhouetteGeo.dispose();
+    this.hareGeo.dispose();
+    this.boarGeo.dispose();
+    this.heronGeo.dispose();
+    this.lizardGeo.dispose();
+    this.seabirdGeo.dispose();
     this.glowGeo.dispose();
     this.deerMat.dispose();
     this.foxMat.dispose();
     this.foxTailMat.dispose();
     this.foxTailTipEmberMat.dispose();
     this.crowMat.dispose();
+    this.hareMat.dispose();
+    this.seabirdMat.dispose();
+    this.lizardMat.dispose();
     this.glowMat.dispose();
 
     if (this.ownedAtlas) {

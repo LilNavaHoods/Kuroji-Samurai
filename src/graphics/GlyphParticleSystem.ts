@@ -673,6 +673,14 @@ export class AtmosphericParticlesSystem {
     );
   }
 
+  public setWindSlant(windDirX: number, windDirZ: number, windSpeed: number): void {
+    const slantScale = Math.max(0.04, Math.min(0.45, windSpeed * 0.14));
+    (this.rainMat.uniforms.uRainSlant.value as THREE.Vector2).set(
+      -windDirX * slantScale,
+      -windDirZ * slantScale
+    );
+  }
+
   public setWireframe(wireframe: boolean): void {
     this.rainMat.wireframe = wireframe;
     this.sporeMat.wireframe = wireframe;

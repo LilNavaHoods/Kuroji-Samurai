@@ -289,8 +289,12 @@ export function mountAsciiEngine(container: HTMLElement): AsciiEngineHandle {
     setRenderMode(renderer.getRenderMode() === 'WIREFRAME' ? 'RAW_3D' : 'WIREFRAME');
   };
 
-  const applyCalibrationToActiveScene = (partial: Partial<HybridCalibrationState>): void => {
+  const applyCalibrationToActiveScene = (
+    partial: Partial<HybridCalibrationState>,
+    isInitialSync = false
+  ): void => {
     const active = sceneManager.getActiveScene();
+    const preserveDynamicWorld = isInitialSync && active?.id === 'openworld';
 
     if (typeof partial.cellSize === 'number') {
       const cw = Math.max(2.5, Math.min(10.0, partial.cellSize));
@@ -338,8 +342,11 @@ export function mountAsciiEngine(container: HTMLElement): AsciiEngineHandle {
     if (typeof partial.foliageOverlapEnabled === 'boolean') {
       active?.setFoliageOverlapEnabled?.(partial.foliageOverlapEnabled);
     }
-    if (typeof partial.rainIntensity === 'number') {
+    if (!preserveDynamicWorld && typeof partial.rainIntensity === 'number') {
       active?.setRainIntensity?.(partial.rainIntensity);
+    }
+    if (!preserveDynamicWorld && typeof partial.timeScale === 'number') {
+      active?.setTimeScale?.(partial.timeScale);
     }
     if (typeof partial.sceneryBrightness === 'number') {
       active?.setSceneryBrightness?.(partial.sceneryBrightness);
@@ -371,7 +378,7 @@ export function mountAsciiEngine(container: HTMLElement): AsciiEngineHandle {
     if (typeof partial.glitchIntensity === 'number') {
       renderer.setManualGlitchIntensity(partial.glitchIntensity);
     }
-    if (typeof partial.fogDensity === 'number') {
+    if (!preserveDynamicWorld && typeof partial.fogDensity === 'number') {
       active?.setFogDensity?.(partial.fogDensity);
     }
     if (partial.auraPreset) {
@@ -469,6 +476,12 @@ export function mountAsciiEngine(container: HTMLElement): AsciiEngineHandle {
       }
     },
     onSpawnEnemyWave: spawnEnemyWave,
+    onCycleWeather: () => {
+      sceneManager.getActiveScene()?.cycleWeather?.();
+    },
+    onAdvanceHour: (deltaHours) => {
+      sceneManager.getActiveScene()?.advanceHour?.(deltaHours);
+    },
     onDrawerToggle: (open) => {
       survivalHud?.setRightInset(open);
     },
@@ -519,7 +532,7 @@ export function mountAsciiEngine(container: HTMLElement): AsciiEngineHandle {
       renderer.webgl.compile(active.scene, active.camera);
     }
 
-    applyCalibrationToActiveScene(hybridState);
+    applyCalibrationToActiveScene(hybridState, true);
     const currentMode = renderer.getRenderMode();
     active.setRenderMode?.(currentMode);
     lastSyncedSceneId = active.id;

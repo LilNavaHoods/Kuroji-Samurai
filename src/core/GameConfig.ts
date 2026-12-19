@@ -80,6 +80,15 @@ export const ISOMETRIC_YAW_CLASSIC = Math.PI * 0.25;
 export const ISOMETRIC_PITCH_CLASSIC = Math.atan(Math.SQRT1_2);
 export const ISOMETRIC_PITCH_HIGH = 0.74;
 
+/** Full 24h in-game day/night cycle spans exactly 1 real-world hour (3600 seconds). */
+export const REALTIME_DAY_NIGHT_PERIOD_SECONDS = 3600;
+
+export const WORLD_CYCLE_DEFAULTS = {
+  dayNightPeriodSeconds: REALTIME_DAY_NIGHT_PERIOD_SECONDS,
+  defaultTimeScale: 1.0,
+  initialHour: 17.6,
+} as const;
+
 export const GAME_CONFIG = {
   defaultScene: 'openworld' as SceneId,
   player: {

@@ -9,22 +9,28 @@ import { hash2DInt, mulberry32 } from '../world/WorldSeed';
 import {
   evaluateNpcState,
   generateNpcProfile,
+  resolveNpcDailyRoutine,
   type NpcActionKind,
   type NpcAiState,
   type NpcArchetype,
+  type NpcDailyRoutineContext,
   type NpcDialoguePayload,
   type NpcPropertyContext,
+  type NpcRoutinePhase,
   type NpcStateSnapshot,
 } from './npcAi';
 
 export {
   evaluateNpcState,
   generateNpcProfile,
+  resolveNpcDailyRoutine,
   type NpcActionKind,
   type NpcAiState,
   type NpcArchetype,
+  type NpcDailyRoutineContext,
   type NpcDialoguePayload,
   type NpcPropertyContext,
+  type NpcRoutinePhase,
   type NpcStateSnapshot,
 };
 
@@ -667,9 +673,10 @@ export class NpcSystem {
       };
 
       if (archetypeId === 'hamlet_village') {
-        // Hamlet Village: 2 NPCs with distinct routines (courtyard merchant + perimeter guardian)
-        spawnAtLocal('villager_a', 'merchant', -1.8, 2.2, 1.35, 0x1141);
+        // Hamlet Village: 3 NPCs with work/market + night/storm shelter routines
+        spawnAtLocal('villager_a', 'merchant', -1.8, 2.2, 1.45, 0x1141);
         spawnAtLocal('villager_b', 'guardian', 2.4, Math.max(3.2, property.radius - 2.6), 2.5, 0x2a79);
+        spawnAtLocal('villager_c', 'monk', -2.8, -1.6, 1.15, 0x3c91);
       } else if (archetypeId === 'grand_pagoda_shrine') {
         // Grand Pagoda Shrine: 1 Monk tending the shrine & bronze bell
         spawnAtLocal('monk', 'monk', -2.0, 4.4, 1.2, 0x1731);
@@ -703,6 +710,7 @@ export class NpcSystem {
     }
 
     if (chunkX === 0 && chunkZ === 0) {
+      // Characteristic Imperial Capital NPCs on central sidewalks/plaza (clear of vehicle lanes!)
       const starterNpc = this.createNpcInstance(
         'npc_0,0_starter_guide',
         chunkKey,
@@ -714,6 +722,30 @@ export class NpcSystem {
         property
       );
       if (starterNpc) spawned.push(starterNpc);
+
+      const capitalGuard = this.createNpcInstance(
+        'npc_0,0_capital_guard',
+        chunkKey,
+        'guardian',
+        -9.6,
+        -10.2,
+        1.6,
+        seedInt ^ 0x4e19,
+        null
+      );
+      if (capitalGuard) spawned.push(capitalGuard);
+
+      const transitTech = this.createNpcInstance(
+        'npc_0,0_transit_tech',
+        chunkKey,
+        'hermit',
+        -9.6,
+        10.8,
+        1.1,
+        seedInt ^ 0x5923,
+        null
+      );
+      if (transitTech) spawned.push(transitTech);
     } else if (!property && rng() < 0.12) {
       // Sparse lone wandering travelers on wild trails so ~88%+ wilderness truly feels wild
       const wx = chunkX * OPEN_WORLD_CHUNK_SIZE + 10 + rng() * (OPEN_WORLD_CHUNK_SIZE - 20);
@@ -772,7 +804,19 @@ export class NpcSystem {
     const rig = instantiateArticulatedNpcRig(this.res, archetype, 1.0);
     rig.root.position.set(x, sample.height, z);
 
-    const profile = generateNpcProfile(id, archetype, seedInt, sample.biome, property);
+    const shelterX = property ? property.centerX + (x - property.centerX) * 0.45 : x;
+    const shelterZ = property ? property.centerZ + (z - property.centerZ) * 0.45 : z;
+
+    const isCapitalContext =
+      this.heightfield.getCityReservationWeight(x, z) > 0.5 && Math.hypot(x, z) < 92;
+    const profile = generateNpcProfile(
+      id,
+      archetype,
+      seedInt,
+      sample.biome,
+      property,
+      isCapitalContext
+    );
     const snapshot: NpcStateSnapshot = {
       id,
       archetype,
@@ -783,11 +827,16 @@ export class NpcSystem {
       yaw: (seedInt & 7) * 0.78,
       homeX: x,
       homeZ: z,
+      workX: x,
+      workZ: z,
+      shelterX,
+      shelterZ,
       patrolRadius,
       patrolAngle: (seedInt & 15) * 0.4,
       patrolSpeed: 0.34,
       talkTimer: 0,
       stateTimer: 4.0,
+      routinePhase: 'work_market',
     };
 
     return {
@@ -825,7 +874,13 @@ export class NpcSystem {
     npc.snapshot.talkTimer = 0;
   }
 
-  public update(dt: number, elapsedTime: number, playerX: number, playerZ: number): void {
+  public update(
+    dt: number,
+    elapsedTime: number,
+    playerX: number,
+    playerZ: number,
+    routine?: NpcDailyRoutineContext
+  ): void {
     if (this.disposed) return;
 
     if (this.ownsLightRegistry) {
@@ -846,11 +901,11 @@ export class NpcSystem {
       const s = npc.snapshot;
       const distSq = (s.x - playerX) * (s.x - playerX) + (s.z - playerZ) * (s.z - playerZ);
 
-      const isNear = distSq <= 34 * 34;
+      const isNear = distSq <= 40 * 40;
       npc.group.visible = isNear;
       if (!isNear) continue;
 
-      const state = evaluateNpcState(s, playerX, playerZ, dt, getHeight, isWater);
+      const state = evaluateNpcState(s, playerX, playerZ, dt, getHeight, isWater, routine);
       npc.group.position.set(s.x, s.y, s.z);
       npc.group.rotation.y = s.yaw;
 

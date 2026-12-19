@@ -1,4 +1,10 @@
 import { BiomeId, createBiomeWeights } from './BiomeSystem';
+import {
+  getCityReservationWeight,
+  isInsideChunkBounds,
+  sampleCoastSignedDistance,
+  sampleContinentMask,
+} from './WorldLayout';
 import { hash2D, hash2DInt } from './WorldSeed';
 
 export const STRUCTURE_REGION_CHUNKS = 3; // 3×3 chunks = 144×144m macro-regions
@@ -55,6 +61,10 @@ export interface StructureTerrainProbe {
     z: number,
     out: ReturnType<typeof createBiomeWeights>
   ): BiomeId;
+  hydrology?: {
+    isDeepWaterAt(x: number, z: number): boolean;
+    sampleMainLakeSignedDistance(x: number, z: number): number;
+  };
 }
 
 const ARCHETYPE_PROPERTY_TYPE: Readonly<Record<StructureArchetypeId, PropertyType>> = {
@@ -127,11 +137,15 @@ function estimateRawSlope(probe: StructureTerrainProbe, x: number, z: number): n
 }
 
 /**
- * Selects one of the 6 distinct Kuroji archetypes strictly aligned to the biome & rarity rules:
+ * Selects one of the 6 distinct Kuroji archetypes strictly aligned to the 8 canonical biomes & rarity rules:
  * - `moonlit_plains`: `hamlet_village` (primary) or `watchtower_outpost` (plains edge)
- * - `shadow_forest`: `forest_hermit_hut` (primary) or `ancient_ruins`
- * - `highland_cliffs`: `grand_pagoda_shrine` (~15% rare landmark!), `watchtower_outpost`, `ancient_ruins`
+ * - `shadow_forest`: `forest_hermit_hut` (primary), `ancient_ruins`, or rare `grand_pagoda_shrine`
+ * - `highland_cliffs`: `grand_pagoda_shrine` (~18% rare landmark!), `watchtower_outpost`, `ancient_ruins`
  * - `misty_wetlands`: `river_crossing` (over rivers/banks) or `forest_hermit_hut`
+ * - `snowy_highlands`: rare `grand_pagoda_shrine`, `hamlet_village`, or `watchtower_outpost`
+ * - `savanna`: `hamlet_village` or `ancient_ruins`
+ * - `desert`: `ancient_ruins` or `watchtower_outpost`
+ * - `coastal_beach`: `hamlet_village` or `watchtower_outpost`
  */
 export function selectStructureArchetype(
   biome: BiomeId,
@@ -141,29 +155,37 @@ export function selectStructureArchetype(
   if (nearRiver && (biome === 'misty_wetlands' || roll < 0.58)) {
     return 'river_crossing';
   }
-  if (biome === 'misty_wetlands') {
-    return roll < 0.78 ? 'river_crossing' : 'forest_hermit_hut';
+  switch (biome) {
+    case 'misty_wetlands':
+      return roll < 0.72 ? 'river_crossing' : 'forest_hermit_hut';
+    case 'highland_cliffs':
+      if (roll < 0.18) return 'grand_pagoda_shrine';
+      if (roll < 0.58) return 'watchtower_outpost';
+      return 'ancient_ruins';
+    case 'snowy_highlands':
+      if (roll < 0.16) return 'grand_pagoda_shrine';
+      if (roll < 0.55) return 'hamlet_village';
+      return 'watchtower_outpost';
+    case 'desert':
+      return roll < 0.55 ? 'ancient_ruins' : 'watchtower_outpost';
+    case 'savanna':
+      return roll < 0.68 ? 'hamlet_village' : 'ancient_ruins';
+    case 'coastal_beach':
+      return roll < 0.72 ? 'hamlet_village' : 'watchtower_outpost';
+    case 'shadow_forest':
+      if (roll < 0.14) return 'grand_pagoda_shrine';
+      return roll < 0.62 ? 'forest_hermit_hut' : 'ancient_ruins';
+    case 'moonlit_plains':
+      return roll < 0.78 ? 'hamlet_village' : 'watchtower_outpost';
   }
-  if (biome === 'highland_cliffs') {
-    if (roll < 0.15) return 'grand_pagoda_shrine';
-    if (roll < 0.58) return 'watchtower_outpost';
-    return 'ancient_ruins';
-  }
-  if (biome === 'shadow_forest') {
-    return roll < 0.58 ? 'forest_hermit_hut' : 'ancient_ruins';
-  }
-  // moonlit_plains
-  return roll < 0.78 ? 'hamlet_village' : 'watchtower_outpost';
 }
 
 /**
- * Minecraft-style Macro-Region Structure Spacing Planner:
- * - Divides the infinite world into `3×3` chunk macro-regions (`144×144 m`).
- * - Each macro-region deterministically rolls at most **1 structure** with internal chunk + XZ jitter
- *   and terrain suitability validation (avoiding deep water and vertical cliffs), leaving **~88%+** of
- *   chunks as untouched wilderness.
- * - Macro-region `(0, 0)` always guarantees a welcoming point of interest in chunk `(0, 0)` near spawn
- *   without placing clones around the starting area.
+ * Macro-Region Structure Spacing Planner for the Kuroji Continent:
+ * - Divides the continent into `3×3` chunk macro-regions (`144×144 m`).
+ * - Each macro-region deterministically rolls at most **1 village/shrine/ruin** with
+ *   terrain suitability validation (avoiding deep ocean, capital core, Mirror Lake, and cliffs).
+ * - Macro-region `(0, 0)` always guarantees a welcoming Imperial Shrine courtyard in chunk `(0, 0)`.
  */
 export class StructurePlanner {
   private readonly probe: StructureTerrainProbe;
@@ -188,51 +210,65 @@ export class StructurePlanner {
     const seed = this.probe.seed;
     const chunkSize = this.probe.chunkSize;
     const waterLevel = this.probe.waterLevel;
-    const isOriginRegion = rx === 0 && rz === 0;
 
-    // ~14% of non-origin macro-regions remain completely wild (combined with 1-in-9 chunk spacing -> ~90% wild chunks)
-    if (!isOriginRegion) {
-      const regionRoll = hash2D(rx, rz, (seed + 22109) | 0);
-      if (regionRoll > 0.86) {
-        this.storeCache(rKey, null);
-        return null;
-      }
+    // ~14% of macro-regions remain completely wild
+    const regionRoll = hash2D(rx, rz, (seed + 22109) | 0);
+    if (regionRoll > 0.86) {
+      this.storeCache(rKey, null);
+      return null;
     }
 
     // Deterministically pick 1 chunk inside the 3×3 macro-region
     const pickHash = hash2DInt(rx, rz, (seed + 24781) | 0);
-    const localCx = isOriginRegion ? 0 : pickHash % STRUCTURE_REGION_CHUNKS;
-    const localCz = isOriginRegion ? 0 : (pickHash >>> 4) % STRUCTURE_REGION_CHUNKS;
+    const localCx = pickHash % STRUCTURE_REGION_CHUNKS;
+    const localCz = (pickHash >>> 4) % STRUCTURE_REGION_CHUNKS;
     const chunkX = rx * STRUCTURE_REGION_CHUNKS + localCx;
     const chunkZ = rz * STRUCTURE_REGION_CHUNKS + localCz;
+
+    // Never plan structures outside valid 96×96 world chunk bounds [-48, 47]
+    if (!isInsideChunkBounds(chunkX, chunkZ)) {
+      this.storeCache(rKey, null);
+      return null;
+    }
 
     const margin = 13.5;
     const span = chunkSize - margin * 2;
     const jitterX = hash2D(rx, rz, (seed + 27361) | 0);
     const jitterZ = hash2D(rx, rz, (seed + 29837) | 0);
 
-    let centerX = isOriginRegion ? 11.5 : chunkX * chunkSize + margin + jitterX * span;
-    let centerZ = isOriginRegion ? -13.5 : chunkZ * chunkSize + margin + jitterZ * span;
+    let centerX = chunkX * chunkSize + margin + jitterX * span;
+    let centerZ = chunkZ * chunkSize + margin + jitterZ * span;
+
+    // Strictly exclude the central 1,152 × 1,152 m reserved Kuroji Imperial City area,
+    // the Forest Mirror Lake basin, and coastal/oceanic water beyond the continent interior
+    const cityReservation = getCityReservationWeight(centerX, centerZ);
+    const coastSdf = sampleCoastSignedDistance(centerX, centerZ, seed);
+    const continentMask = sampleContinentMask(centerX, centerZ, seed);
+    const lakeSdf = this.probe.hydrology
+      ? this.probe.hydrology.sampleMainLakeSignedDistance(centerX, centerZ)
+      : Math.hypot(centerX - -690.0, centerZ - 680.0) - 26.0;
+    if (
+      cityReservation > 0.04 ||
+      coastSdf < 56.0 ||
+      continentMask < 0.78 ||
+      lakeSdf < 34.0
+    ) {
+      this.storeCache(rKey, null);
+      return null;
+    }
 
     let biome = this.probe.sampleBiomeWeightsInto(centerX, centerZ, this.scratchWeights);
     let rawHeight = this.probe.sampleRawHeight(centerX, centerZ);
     const riverRidge = this.probe.sampleRiverRidge(centerX, centerZ);
-    const isNearRiver = !isOriginRegion && (riverRidge > 0.88 || (rawHeight < waterLevel && waterLevel - rawHeight <= 0.72));
+    const isNearRiver =
+      riverRidge > 0.88 || (rawHeight < waterLevel && waterLevel - rawHeight <= 0.72);
 
     const archetypeRoll = hash2D(rx, rz, (seed + 32411) | 0);
-    let archetype: StructureArchetypeId;
-    if (isOriginRegion) {
-      // Origin region (0,0) always provides a welcoming dry landmark tailored to the seed's starting biome
-      if (biome === 'shadow_forest') {
-        archetype = archetypeRoll < 0.65 ? 'forest_hermit_hut' : 'hamlet_village';
-      } else if (biome === 'highland_cliffs') {
-        archetype = archetypeRoll < 0.35 ? 'grand_pagoda_shrine' : 'watchtower_outpost';
-      } else {
-        archetype = 'hamlet_village';
-      }
-    } else {
-      archetype = selectStructureArchetype(biome, archetypeRoll, isNearRiver);
-    }
+    let archetype: StructureArchetypeId = selectStructureArchetype(
+      biome,
+      archetypeRoll,
+      isNearRiver
+    );
 
     let rotationY = 0;
     let flattenTerrain = true;
@@ -294,9 +330,12 @@ export class StructurePlanner {
       }
     }
 
-    if (archetype !== 'river_crossing' && !isOriginRegion) {
-      // Strictly reject deep/shallow water and overly steep cliffs for dry-land structures
-      if (rawHeight < waterLevel + 0.22) {
+    if (archetype !== 'river_crossing') {
+      // Strictly reject deep/shallow water, deep hydrological basins, and overly steep cliffs
+      if (
+        rawHeight < waterLevel + 0.22 ||
+        this.probe.hydrology?.isDeepWaterAt(centerX, centerZ)
+      ) {
         this.storeCache(rKey, null);
         return null;
       }
@@ -307,16 +346,8 @@ export class StructurePlanner {
         this.storeCache(rKey, null);
         return null;
       }
-    }
-
-    if (archetype !== 'river_crossing') {
-      // Smooth procedural yaw variation (origin structure stays gently oriented toward spawn trail)
-      if (isOriginRegion) {
-        rotationY = 0;
-      } else {
-        const rotSteps = (variantSeed >>> 9) & 7;
-        rotationY = rotSteps * (Math.PI * 0.25);
-      }
+      const rotSteps = (variantSeed >>> 9) & 7;
+      rotationY = rotSteps * (Math.PI * 0.25);
     }
 
     const type = ARCHETYPE_PROPERTY_TYPE[archetype];
@@ -360,6 +391,9 @@ export class StructurePlanner {
    * O(1) cached lookup via its enclosing `3×3` macro-region.
    */
   public getChunkStructure(chunkX: number, chunkZ: number): PropertyPlacementSpec | null {
+    if (!isInsideChunkBounds(chunkX, chunkZ)) {
+      return null;
+    }
     const rx = Math.floor(chunkX / STRUCTURE_REGION_CHUNKS);
     const rz = Math.floor(chunkZ / STRUCTURE_REGION_CHUNKS);
     const regionSpec = this.getRegionStructure(rx, rz);

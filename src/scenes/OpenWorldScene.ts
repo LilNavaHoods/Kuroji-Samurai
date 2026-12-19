@@ -15,7 +15,24 @@ import { ThirdPersonCamera } from '../engine/ThirdPersonCamera';
 import { AllySummonSystem } from '../entities/AllySummonSystem';
 import { BirdFlockingSystem } from '../entities/BirdFlockingSystem';
 import { EnemySystem } from '../entities/EnemySystem';
-import { NpcActionKind, NpcDialoguePayload, NpcSystem } from '../entities/NpcSystem';
+import {
+  NpcActionKind,
+  NpcDailyRoutineContext,
+  NpcDialoguePayload,
+  NpcSystem,
+} from '../entities/NpcSystem';
+import {
+  fillScheduleContextFromWeather,
+  type ScheduleWeatherContext,
+} from '../entities/NpcScheduleSystem';
+import { UrbanPopulationSystem } from '../entities/UrbanPopulationSystem';
+import { TrafficSystem } from '../entities/TrafficSystem';
+import { PublicTransitSystem } from '../entities/PublicTransitSystem';
+import { BoatSystem } from '../entities/BoatSystem';
+import {
+  createPlayerCollisionAdjustment,
+  type MobilityEnvironmentSnapshot,
+} from '../entities/mobilityTypes';
 import { WildlifeSystem } from '../entities/WildlifeSystem';
 import { WolfPackSystem } from '../entities/WolfPackSystem';
 import type { CombatCallbacks, CombatPlayerContext } from '../combat/CombatSystem';
@@ -37,27 +54,46 @@ import {
   getAuraPrimaryColorHex,
   getNextAuraPreset,
 } from '../graphics/EmissiveFxBuilder';
+import { FallingLeavesSystem } from '../graphics/FallingLeavesSystem';
+import { PuddleSystem } from '../graphics/PuddleSystem';
 import { GlyphAtlasGenerator, SurfaceAtlasBundle } from '../graphics/GlyphAtlasGenerator';
 import { DustAndSparksSystem } from '../graphics/DustAndSparksSystem';
 import { FakeShadowCaster, FakeShadowMap } from '../graphics/FakeShadowMap';
 import { AsciiWillOTheWisp, AtmosphericParticlesSystem } from '../graphics/GlyphParticleSystem';
 import { PlayerFollowGrassCarpet } from '../graphics/OrganicFoliageSystem';
 import { ProceduralTextureLibrary } from '../graphics/ProceduralTextureLibrary';
+import { ReflectiveWater } from '../graphics/ReflectiveWater';
 import { RenderMode } from '../graphics/Renderer';
 import { GrassGlyphMode, SpellKey } from '../graphics/asciiMath';
 import { BIOME_DEFINITIONS } from '../world/BiomeSystem';
+import { CoastalBoatsSystem } from '../world/CoastalBoatsSystem';
+import { DayNightController } from '../world/DayNightController';
+import { LakeShoreProps, createOrganicLakeSurfaceGeometry } from '../world/LakeGenerator';
 import {
   ChunkLifecycleEvent,
   MinimapSnapshot,
   OpenWorldChunkManager,
 } from '../world/OpenWorldChunkManager';
 import {
+  CONTINENT_BRIDGE_SPOTS,
+  CONTINENT_PORTS,
   DEEP_WATER_MIN_DEPTH,
+  FOREST_LAKE_CENTER,
+  FOREST_LAKE_RADIUS,
   OPEN_WORLD_WATER_LEVEL,
   SHALLOW_WATER_MAX_DEPTH,
   TerrainHeightfield,
   createTerrainSample,
 } from '../world/TerrainHeightfield';
+import {
+  WEATHER_STATE_LABELS_PT,
+  WeatherSnapshot,
+  WeatherStateId,
+  WeatherSystem,
+} from '../world/WeatherSystem';
+import { WorldClock } from '../world/WorldClock';
+import { CITY_DISTRICT_DEFS } from '../world/city/CityDistrictPlanner';
+import { WORLD_MAX_COORD, WORLD_MIN_COORD, clampWorldCoord } from '../world/WorldLayout';
 import { DEFAULT_WORLD_SEED } from '../world/WorldSeed';
 
 export interface OpenWorldSceneOptions {
@@ -97,6 +133,9 @@ export class OpenWorldScene implements IGameScene {
 
   private readonly eventBus: EventBus<KurojiEventMap>;
   private readonly heightfield: TerrainHeightfield;
+  private readonly worldClock: WorldClock;
+  private readonly dayNight: DayNightController;
+  private readonly weatherSystem: WeatherSystem;
   private readonly atlas: GlyphAtlasGenerator;
   private readonly foliageAtlas: GlyphAtlasGenerator;
   private readonly spellAtlas: GlyphAtlasGenerator;
@@ -105,7 +144,17 @@ export class OpenWorldScene implements IGameScene {
   private readonly lightRegistry: SceneLightRegistry;
   private readonly materialFactory: AsciiMaterialFactory;
   private readonly chunkManager: OpenWorldChunkManager;
+  private readonly coastalBoats: CoastalBoatsSystem;
+  private readonly forestLakeWater: ReflectiveWater;
+  private readonly forestLakeGeo: THREE.BufferGeometry;
+  private readonly lakeShoreProps: LakeShoreProps;
+  private readonly fallingLeaves: FallingLeavesSystem;
+  private readonly puddleSystem: PuddleSystem;
   private readonly npcSystem: NpcSystem;
+  private readonly urbanPopulation: UrbanPopulationSystem;
+  private readonly trafficSystem: TrafficSystem;
+  private readonly publicTransit: PublicTransitSystem;
+  private readonly boatSystem: BoatSystem;
   private readonly wildlifeSystem: WildlifeSystem;
   private readonly birdFlockingSystem: BirdFlockingSystem;
   private readonly wolfPackSystem: WolfPackSystem;
@@ -134,7 +183,7 @@ export class OpenWorldScene implements IGameScene {
 
   private readonly fog: THREE.FogExp2;
   private readonly hemiLight: THREE.HemisphereLight;
-  private readonly moonLight: THREE.DirectionalLight;
+  private readonly primaryLight: THREE.DirectionalLight;
   private readonly fakeShadowMap: FakeShadowMap;
   private readonly dynamicLanterns: DynamicLanternSlot[] = [];
 
@@ -152,7 +201,7 @@ export class OpenWorldScene implements IGameScene {
     opacity: 0.65,
     height: 1.8,
   };
-  private readonly moonDirNormalized = new THREE.Vector3(-22, 34, -18).normalize();
+  private readonly primaryLightDirNormalized = new THREE.Vector3(-22, 34, -18).normalize();
   private fakeShadowUpdateTimer = 0;
   private readonly nearbyLanternsScratch: Array<{
     x: number;
@@ -167,6 +216,37 @@ export class OpenWorldScene implements IGameScene {
   private readonly terrainSampleScratch = createTerrainSample();
   private readonly footstepSampleScratch = createTerrainSample();
   private readonly grassSampleScratch = createTerrainSample();
+  private readonly puddleAccentScratch = new THREE.Color(0x38bdf8);
+  private readonly npcRoutineScratch: NpcDailyRoutineContext = {
+    hour24: 17.6,
+    isStorming: false,
+  };
+  private readonly urbanScheduleScratch: {
+    hour24: number;
+    worldPhase?: number;
+    weatherState?: ScheduleWeatherContext['weatherState'];
+    rainIntensity: number;
+    isRaining: boolean;
+    isStorming: boolean;
+  } = {
+    hour24: 17.6,
+    worldPhase: 0.48,
+    weatherState: 'clear',
+    rainIntensity: 0,
+    isRaining: false,
+    isStorming: false,
+  };
+  private readonly mobilityEnvScratch: MobilityEnvironmentSnapshot = {
+    hour24: 17.6,
+    worldPhase: 0.48,
+    rainIntensity: 0,
+    windSpeed: 1,
+    windDirX: 1,
+    windDirZ: 0,
+    isStorming: false,
+    artificialLightFactor: 0.5,
+  };
+  private readonly vehicleCollisionScratch = createPlayerCollisionAdjustment();
   private readonly combatPlayerScratch: CombatPlayerContext = {
     x: 0,
     y: 0,
@@ -185,14 +265,20 @@ export class OpenWorldScene implements IGameScene {
     playerSprinting: false,
     playerSpeed: 0,
     abilityPulseActive: false,
+    hour24: 17.6,
+    isStorming: false,
   };
   private readonly soundscapeInputScratch: Parameters<AmbientSoundscape['update']>[2] = {
     windSpeed: 1.0,
     rainIntensity: 0.25,
     altitudeY: 0,
-    biome: 'shadow_forest',
+    biome: 'moonlit_plains',
     nearProperty: false,
     nearestWater: null,
+    dayFactor: 0.25,
+    isStorming: false,
+    coastalProximity: 0,
+    inCapital: true,
   };
   private readonly npcInteractionIdCache = new Map<string, string>();
   private readonly lastDatasetValues: Record<string, string> = {};
@@ -209,7 +295,10 @@ export class OpenWorldScene implements IGameScene {
   private activeDialogue: NpcDialoguePayload | null = null;
   private lastPromptKey = '';
   private currentWindSpeed = 1.0;
-  private currentRainIntensity = 0.25;
+  private currentRainIntensity = 0.0;
+  private manualWindScale = 1.0;
+  private manualRainOverride: number | null = null;
+  private manualFogDensityOverride: number | null = null;
   private abilityStimulusTimer = 0;
   private waterCheckTimer = 0;
   private wadeSplashCooldown = 0;
@@ -230,17 +319,67 @@ export class OpenWorldScene implements IGameScene {
     this.fog = new THREE.FogExp2(0x060d14, 0.0155);
     this.scene.fog = this.fog;
 
-    // 1. Deterministic Heightfield
+    // 1. Deterministic Finite Continent Heightfield & Module 5 Time / Astronomy / Weather Triad
     this.heightfield = new TerrainHeightfield(this.worldSeed);
 
-    // 2. Nocturnal Moonlight & Light Registry
-    this.hemiLight = new THREE.HemisphereLight(0x7eb2dc, 0x1c2c26, 0.62);
+    const searchParams =
+      typeof window !== 'undefined' ? new URLSearchParams(window.location.search) : null;
+    const phaseParam = searchParams?.get('phase');
+    const parsedPhase =
+      phaseParam !== null && phaseParam !== undefined ? Number(phaseParam) : Number.NaN;
+    const hourParam = searchParams?.get('hour');
+    const parsedHour = hourParam !== null && hourParam !== undefined ? Number(hourParam) : Number.NaN;
+    const timeScaleParam = searchParams?.get('timeScale');
+    const parsedTimeScale =
+      timeScaleParam !== null && timeScaleParam !== undefined ? Number(timeScaleParam) : Number.NaN;
+
+    const weatherParam = searchParams?.get('weather')?.toLowerCase() ?? '';
+    const weatherAliasMap: Record<string, WeatherStateId> = {
+      clear: 'clear',
+      cloudy: 'cloudy',
+      overcast: 'cloudy',
+      clearing: 'cloudy',
+      rain: 'rain',
+      drizzle: 'rain',
+      heavy_rain: 'heavy_rain',
+      thunderstorm: 'thunderstorm',
+      storm: 'thunderstorm',
+    };
+    const initialWeather: WeatherStateId = weatherAliasMap[weatherParam] ?? 'clear';
+
+    this.worldClock = new WorldClock({
+      initialPhase: Number.isFinite(parsedPhase) ? parsedPhase : undefined,
+      initialHour:
+        !Number.isFinite(parsedPhase) && Number.isFinite(parsedHour) ? parsedHour : 17.6,
+      timeScale: Number.isFinite(parsedTimeScale) ? parsedTimeScale : 1.0,
+    });
+    this.dayNight = new DayNightController();
+    this.weatherSystem = new WeatherSystem({
+      seed: this.heightfield.seed,
+      initialState: initialWeather,
+    });
+    this.dayNight.update(this.worldClock.getPhase(), {
+      cloudCover: this.weatherSystem.snapshot.cloudCover,
+      rainIntensity: this.weatherSystem.snapshot.rainIntensity,
+      stormIntensity: this.weatherSystem.snapshot.stormIntensity,
+      lightningFlash: 0,
+    });
+
+    // 2. Single Synchronized Solar/Lunar Directional Light & Shared Light Registry
+    this.hemiLight = new THREE.HemisphereLight(
+      this.dayNight.state.hemiSkyColor.getHex(),
+      this.dayNight.state.hemiGroundColor.getHex(),
+      this.dayNight.state.hemiIntensity
+    );
     this.scene.add(this.hemiLight);
 
-    this.moonLight = new THREE.DirectionalLight(0xd4ebff, 1.25);
-    this.moonLight.position.set(-22, 34, -18);
-    this.scene.add(this.moonLight);
-    this.scene.add(this.moonLight.target);
+    this.primaryLight = new THREE.DirectionalLight(
+      this.dayNight.state.dirLightColor.getHex(),
+      this.dayNight.state.dirLightIntensity
+    );
+    this.primaryLight.position.copy(this.dayNight.state.dirLightDir).multiplyScalar(42);
+    this.scene.add(this.primaryLight);
+    this.scene.add(this.primaryLight.target);
 
     const maxAniso = options.isSoftwareGl
       ? 1
@@ -252,9 +391,19 @@ export class OpenWorldScene implements IGameScene {
     this.pbrTextures = new ProceduralTextureLibrary({ maxAnisotropy: maxAniso, size: 512 });
 
     this.lightRegistry = new SceneLightRegistry();
-    this.lightRegistry.setDirectionalLight(new THREE.Vector3(-22, 34, -18), 0xd4ebff, 1.25);
-    this.lightRegistry.setHemisphereLight(0x7eb2dc, 0x1c2c26, 0.62);
-    this.lightRegistry.setFog(0x060d14, 0.0155);
+    // WorldClock + DayNightController + WeatherSystem own the 3600 s cycle & storm atmosphere
+    this.lightRegistry.setTemperatureCycleEnabled(false);
+    this.lightRegistry.setDirectionalLight(
+      this.dayNight.state.dirLightDir,
+      this.dayNight.state.dirLightColor,
+      this.dayNight.state.dirLightIntensity
+    );
+    this.lightRegistry.setHemisphereLight(
+      this.dayNight.state.hemiSkyColor,
+      this.dayNight.state.hemiGroundColor,
+      this.dayNight.state.hemiIntensity
+    );
+    this.lightRegistry.setFog(this.dayNight.state.fogColor, this.dayNight.state.fogDensity);
 
     this.fakeShadowMap = new FakeShadowMap(256, 64.0);
     this.lightRegistry.setFakeShadowMap(
@@ -313,6 +462,13 @@ export class OpenWorldScene implements IGameScene {
     });
     this.scene.add(this.npcSystem.group);
 
+    this.urbanPopulation = new UrbanPopulationSystem(this.heightfield, {
+      atlas: this.surfaceBundle.heroAtlas,
+      lightRegistry: this.lightRegistry,
+      pbrTextures: this.pbrTextures,
+    });
+    this.scene.add(this.urbanPopulation.group);
+
     this.wildlifeSystem = new WildlifeSystem(this.heightfield, {
       atlas: this.surfaceBundle.heroAtlas,
       lightRegistry: this.lightRegistry,
@@ -348,7 +504,7 @@ export class OpenWorldScene implements IGameScene {
       spellAtlas: this.spellAtlas,
       lightRegistry: this.lightRegistry,
       pbrTextures: this.pbrTextures,
-      groundHeightSampler: (x, z) => this.heightfield.getHeight(x, z),
+      groundHeightSampler: (x, z) => this.getWalkableHeight(x, z),
       eventBus: this.eventBus,
       maxActiveEnemies: 10,
     });
@@ -475,7 +631,88 @@ export class OpenWorldScene implements IGameScene {
 
     this.interactionSystem = new InteractionSystem(3.2);
 
-    // 4. Infinite Chunk Streamer wired to NPCs, Wildlife & Interactive Property Objects (5×5 chunks on GPU)
+    // 4. Finite Continent Chunk Streamer (with per-chunk Kuroji Imperial City), Bridges/Ports/Boats & Reflective Mirror Lake
+    this.coastalBoats = new CoastalBoatsSystem({
+      heightfield: this.heightfield,
+      lightRegistry: this.lightRegistry,
+      surfaceBundle: this.surfaceBundle,
+      pbrTextures: this.pbrTextures,
+    });
+    // BoatSystem replaces only the simple instanced decorative boats while preserving
+    // all styled bridges, coastal harbors, piers, and walkable decks inside CoastalBoatsSystem.
+    this.coastalBoats.setExternalBoatsActive(true);
+    this.scene.add(this.coastalBoats.group);
+
+    this.trafficSystem = new TrafficSystem(
+      this.heightfield.cityRoads,
+      (x, z) => this.heightfield.getHeight(x, z),
+      {
+        atlas: this.surfaceBundle.stoneAtlas,
+        lightRegistry: this.lightRegistry,
+        pbrTextures: this.pbrTextures,
+        isSoftwareGl: options.isSoftwareGl,
+      }
+    );
+    this.scene.add(this.trafficSystem.group);
+
+    this.publicTransit = new PublicTransitSystem(
+      this.heightfield.cityRoads,
+      (x, z) => this.heightfield.getHeight(x, z),
+      {
+        atlas: this.surfaceBundle.stoneAtlas,
+        heroAtlas: this.surfaceBundle.heroAtlas,
+        lightRegistry: this.lightRegistry,
+        pbrTextures: this.pbrTextures,
+        isSoftwareGl: options.isSoftwareGl,
+      }
+    );
+    this.scene.add(this.publicTransit.group);
+
+    this.boatSystem = new BoatSystem(this.heightfield.hydrology, {
+      atlas: this.surfaceBundle.stoneAtlas,
+      waterAtlas: this.surfaceBundle.waterAtlas,
+      lightRegistry: this.lightRegistry,
+      pbrTextures: this.pbrTextures,
+      isSoftwareGl: options.isSoftwareGl,
+      onWaterRipple: (rx, rz, strength, radius) => {
+        this.chunkManager.triggerWaterRipple(rx, rz, this.lastElapsedTime, strength, radius);
+        if (this.heightfield.hydrology.isInsideMainLake(rx, rz, 3.2)) {
+          this.forestLakeWater.triggerRipple(rx, rz, this.lastElapsedTime, strength, radius);
+        }
+      },
+    });
+    this.scene.add(this.boatSystem.group);
+
+    const mainLake = this.heightfield.hydrology.mainLake;
+    this.forestLakeGeo = createOrganicLakeSurfaceGeometry(mainLake, 6, 72, 2.8);
+    this.forestLakeWater = new ReflectiveWater({
+      radius: mainLake.maxRadius,
+      customGeometry: this.forestLakeGeo,
+      position: new THREE.Vector3(
+        mainLake.centerX,
+        OPEN_WORLD_WATER_LEVEL + 0.045,
+        mainLake.centerZ
+      ),
+      isSoftwareGl: options.isSoftwareGl,
+      maxAnisotropy: maxAniso,
+      enableCelestialReflections: true,
+      reflectionFrameSkip: options.isSoftwareGl ? 2 : 1,
+      reflectionQuality: options.isSoftwareGl ? 'low' : 'high',
+      fogColor: 0x060d14,
+      fogDensity: 0.0155,
+    });
+    this.scene.add(this.forestLakeWater.mesh);
+
+    this.lakeShoreProps = new LakeShoreProps({
+      lake: mainLake,
+      heightfield: this.heightfield,
+      lightRegistry: this.lightRegistry,
+      surfaceBundle: this.surfaceBundle,
+      pbrTextures: this.pbrTextures,
+      isSoftwareGl: options.isSoftwareGl,
+    });
+    this.scene.add(this.lakeShoreProps.group);
+
     this.chunkManager = new OpenWorldChunkManager({
       heightfield: this.heightfield,
       lightRegistry: this.lightRegistry,
@@ -490,11 +727,70 @@ export class OpenWorldScene implements IGameScene {
     });
     this.scene.add(this.chunkManager.group);
 
-    // Spawn player on guaranteed dry firm ground overlooking the starter estate & connecting trail
+    // Spawn player in Imperial Capital (or optional URL inspection landmark `?loc=`)
     const safeSpawn = this.heightfield.getSafeSpawnPoint();
-    const spawnX = safeSpawn.x;
-    const spawnZ = safeSpawn.z;
-    const spawnY = safeSpawn.y;
+    let spawnX = safeSpawn.x;
+    let spawnZ = safeSpawn.z;
+    let spawnYaw = Math.PI * 0.82;
+    const locParam = searchParams?.get('loc')?.toLowerCase() ?? '';
+    if (locParam === 'lake') {
+      spawnX = FOREST_LAKE_CENTER.x;
+      spawnZ = FOREST_LAKE_CENTER.z + FOREST_LAKE_RADIUS - 5.5;
+      spawnYaw = Math.PI;
+    } else if (locParam === 'north') {
+      spawnX = 0;
+      spawnZ = -1260;
+      spawnYaw = Math.PI;
+    } else if (locParam === 'south') {
+      spawnX = 0;
+      spawnZ = 1220;
+      spawnYaw = 0;
+    } else if (locParam === 'east') {
+      spawnX = 1240;
+      spawnZ = 0;
+      spawnYaw = Math.PI * 0.5;
+    } else if (locParam === 'west') {
+      spawnX = -1380;
+      spawnZ = 0;
+      spawnYaw = -Math.PI * 0.5;
+    } else if (locParam === 'cerrado') {
+      spawnX = -860;
+      spawnZ = 0;
+      spawnYaw = -Math.PI * 0.5;
+    } else if (locParam === 'port') {
+      spawnX = CONTINENT_PORTS[0].x;
+      spawnZ = CONTINENT_PORTS[0].z + 4.0;
+      spawnYaw = 0;
+    } else if (locParam === 'bridge') {
+      spawnX = CONTINENT_BRIDGE_SPOTS[0].x;
+      spawnZ = CONTINENT_BRIDGE_SPOTS[0].z + 2.0;
+      spawnYaw = Math.PI;
+    } else if (locParam === 'palace') {
+      spawnX = -72;
+      spawnZ = -48;
+      spawnYaw = Math.PI;
+    } else if (locParam === 'station') {
+      spawnX = 0;
+      spawnZ = 240;
+      spawnYaw = 0;
+    } else if (locParam === 'tower') {
+      spawnX = 240;
+      spawnZ = -120;
+      spawnYaw = Math.PI;
+    } else if (locParam === 'market') {
+      spawnX = -144;
+      spawnZ = 166;
+      spawnYaw = Math.PI;
+    } else if (locParam === 'industrial') {
+      spawnX = -312;
+      spawnZ = 240;
+      spawnYaw = -Math.PI * 0.5;
+    } else if (locParam === 'residential') {
+      spawnX = -216;
+      spawnZ = -168;
+      spawnYaw = 0;
+    }
+    const spawnY = this.getWalkableHeight(spawnX, spawnZ);
     this.chunkManager.warmInitialChunks(spawnX, spawnZ);
 
     // 5. Playable Character, Dynamic Terrain Movement, Survival & 3rd-Person Camera
@@ -519,7 +815,7 @@ export class OpenWorldScene implements IGameScene {
       lightRegistry: this.lightRegistry,
       spellAtlas: this.spellAtlas,
       isSoftwareGl: options.isSoftwareGl,
-      groundHeightSampler: (x, z) => this.heightfield.getHeight(x, z),
+      groundHeightSampler: (x, z) => this.getWalkableHeight(x, z),
       onNovaDetonate: () => {
         this.thirdPersonCamera.addShake(0.28, 0.36);
         this.eventBus.emit('vfx:chromaticPulse', { strength: 0.015, duration: 0.34 });
@@ -535,13 +831,18 @@ export class OpenWorldScene implements IGameScene {
       onPillarImpact: () => {
         this.thirdPersonCamera.addShake(0.08, 0.11);
         const p = this.movement.position;
-        this.dustAndSparks.emitImpactSparks(p.x + Math.sin(this.movement.yaw) * 3.0, p.y + 0.25, p.z + Math.cos(this.movement.yaw) * 3.0, {
-          count: 14,
-          palette: 'cyan',
-          speedMin: 3.6,
-          speedMax: 7.8,
-          upwardBias: 3.6,
-        });
+        this.dustAndSparks.emitImpactSparks(
+          p.x + Math.sin(this.movement.yaw) * 3.0,
+          p.y + 0.25,
+          p.z + Math.cos(this.movement.yaw) * 3.0,
+          {
+            count: 14,
+            palette: 'cyan',
+            speedMin: 3.6,
+            speedMax: 7.8,
+            upwardBias: 3.6,
+          }
+        );
       },
     });
     this.scene.add(this.spellVfx.group);
@@ -551,7 +852,7 @@ export class OpenWorldScene implements IGameScene {
       lightRegistry: this.lightRegistry,
       heroAtlas: this.surfaceBundle.heroAtlas,
       pbrTextures: this.pbrTextures,
-      groundHeightSampler: (x, z) => this.heightfield.getHeight(x, z),
+      groundHeightSampler: (x, z) => this.getWalkableHeight(x, z),
       spellVfx: this.spellVfx,
       enemySystem: this.enemySystem,
       combatCallbacks: this.combatCallbacks,
@@ -563,13 +864,19 @@ export class OpenWorldScene implements IGameScene {
 
     this.movement = new PlayerMovement(
       { x: spawnX, y: spawnY, z: spawnZ },
-      (x, z) => this.heightfield.getHeight(x, z),
+      (x, z) => this.getWalkableHeight(x, z),
       [],
       { walkSpeed: 5.4, runSpeed: 9.2 },
       {
         obstaclesProvider: (x, z) =>
-          this.chunkManager.collectNearbyObstacles(x, z, this.nearbyObstaclesScratch),
-        infiniteWorld: true,
+          this.collectAllNearbyObstacles(x, z, this.nearbyObstaclesScratch),
+        infiniteWorld: false,
+        worldBounds: {
+          minX: WORLD_MIN_COORD,
+          maxX: WORLD_MAX_COORD,
+          minZ: WORLD_MIN_COORD,
+          maxZ: WORLD_MAX_COORD,
+        },
         maxClimbSlope: 1.05,
         waterLevel: OPEN_WORLD_WATER_LEVEL,
         maxShallowWaterDepth: SHALLOW_WATER_MAX_DEPTH,
@@ -578,19 +885,18 @@ export class OpenWorldScene implements IGameScene {
         minWalkableHeight: OPEN_WORLD_WATER_LEVEL - DEEP_WATER_MIN_DEPTH,
       }
     );
-    // Face north-northeast toward the starter estate & hills
-    this.movement.yaw = Math.PI * 0.82;
+    this.movement.yaw = spawnYaw;
 
     const stateMachine = new PlayerStateMachine(this.eventBus);
     this.thirdPersonCamera = new ThirdPersonCamera(
       16 / 9,
-      (x, z) => this.heightfield.getHeight(x, z),
+      (x, z) => this.getWalkableHeight(x, z),
       [],
       options.isSoftwareGl,
       { orthographic: true },
       {
         obstaclesProvider: (x, z) =>
-          this.chunkManager.collectNearbyObstacles(x, z, this.cameraObstaclesScratch),
+          this.collectAllNearbyObstacles(x, z, this.cameraObstaclesScratch),
       }
     );
     this.thirdPersonCamera.resetBehindYaw(this.movement.yaw);
@@ -606,14 +912,30 @@ export class OpenWorldScene implements IGameScene {
       camera: this.thirdPersonCamera,
       survival: this.survival,
       eventBus: this.eventBus,
-      groundHeightSampler: (x, z) => this.heightfield.getHeight(x, z),
+      groundHeightSampler: (x, z) => this.getWalkableHeight(x, z),
       slashFx: this.slashFx,
       spellVfx: this.spellVfx,
       allySummon: this.allySummon,
       zoneResolver: (x, z) => {
+        if (this.heightfield.cityDistricts.isInsideCity(x, z)) {
+          const lm = this.heightfield.cityDistricts.getLandmarkAt(x, z, 8);
+          if (lm) return lm.name.toUpperCase();
+          const distId = this.heightfield.cityDistricts.getDistrictAt(x, z);
+          return CITY_DISTRICT_DEFS[distId].displayName.toUpperCase();
+        }
         const prop = this.chunkManager.getActivePropertyAt(x, z);
         if (prop) return prop.name.toUpperCase();
-        return 'MUNDO ABERTO';
+        if (Math.hypot(x - FOREST_LAKE_CENTER.x, z - FOREST_LAKE_CENTER.z) < FOREST_LAKE_RADIUS + 14) {
+          return 'LAGO ESPELHADO';
+        }
+        for (let i = 0; i < CONTINENT_PORTS.length; i++) {
+          const port = CONTINENT_PORTS[i];
+          if (Math.hypot(x - port.x, z - port.z) < 28) {
+            return port.name.toUpperCase();
+          }
+        }
+        const biome = this.chunkManager.getBiomeAt(x, z);
+        return BIOME_DEFINITIONS[biome].displayName.toUpperCase();
       },
       locationMetadataResolver: (x, _y, z, yaw) => {
         const biome = this.chunkManager.getBiomeAt(x, z);
@@ -623,12 +945,12 @@ export class OpenWorldScene implements IGameScene {
           propertyName: prop ? prop.name : null,
           propertyType: prop ? prop.type : null,
           minimapAscii: this.chunkManager.renderDynamicMinimap(x, z, yaw),
-          minimapLegend: 'P pagode · V vila · T torre · B ponte · ~ água',
+          minimapLegend: 'C capital · L lago · H porto · B ponte · V vila · ~ água',
         };
       },
     });
 
-    // 5b. 1-DC Toroidal Player-Follow Dense Moss-Green Grass Carpet (~38×38m continuous carpet, zero circular bubble)
+    // 5b. 1-DC Toroidal Player-Follow Dense Grass Carpet (excluded from lake, decks & paved capital avenues)
     this.grassCarpet = new PlayerFollowGrassCarpet({
       lightRegistry: this.lightRegistry,
       foliageAtlas: this.foliageAtlas,
@@ -639,6 +961,19 @@ export class OpenWorldScene implements IGameScene {
       tipColorHex: 0x5f864c,
       getHeight: (x, z) => this.heightfield.getHeight(x, z),
       isExcluded: (x, z) => {
+        if (this.heightfield.hydrology.isInsideMainLake(x, z, 2.2)) {
+          return true;
+        }
+        if (this.coastalBoats.getBridgeDeckHeightAt(x, z) !== null) {
+          return true;
+        }
+        if (
+          this.heightfield.cityDistricts.isInsideCity(x, z, -2) &&
+          this.heightfield.cityDistricts.sampleParkWeight(x, z) <= 0.35 &&
+          !this.heightfield.isCapitalZenPark(x, z)
+        ) {
+          return true;
+        }
         const s = this.heightfield.sampleTerrainInto(x, z, this.grassSampleScratch);
         return (
           s.isWater ||
@@ -653,10 +988,10 @@ export class OpenWorldScene implements IGameScene {
     this.lightRegistry.setPlayerWorldPosition(spawnX, spawnY, spawnZ);
     this.scene.add(this.grassCarpet.mesh);
 
-    // 6. Subtle Slanted Character Rain, Spores & Floating Dust Motes / Impact Sparks following the player
+    // 6. Atmospheric Rain, Falling Leaves/Snow, Persistent Post-Rain Puddles & Dust/Sparks
     this.atmosphere = new AtmosphericParticlesSystem({
       foliageAtlas: this.foliageAtlas,
-      rainCount: options.isSoftwareGl ? 160 : 320,
+      rainCount: options.isSoftwareGl ? 180 : 360,
       rainAreaRadius: 24.0,
       rainHeight: 16.0,
       sporeCount: options.isSoftwareGl ? 24 : 48,
@@ -665,15 +1000,43 @@ export class OpenWorldScene implements IGameScene {
       seed: this.heightfield.seed + 1409,
     });
     this.atmosphere.group.position.set(spawnX, spawnY, spawnZ);
-    this.atmosphere.setRainIntensity(0.25);
+    this.atmosphere.setRainIntensity(this.weatherSystem.snapshot.rainIntensity);
+    this.atmosphere.setWindSlant(
+      this.weatherSystem.snapshot.windDirX,
+      this.weatherSystem.snapshot.windDirZ,
+      this.weatherSystem.snapshot.windSpeed
+    );
     this.scene.add(this.atmosphere.group);
+
+    this.fallingLeaves = new FallingLeavesSystem(this.heightfield, options.isSoftwareGl ? 96 : 170, {
+      foliageAtlas: this.foliageAtlas,
+      maxSettledPerChunk: 10,
+      isUrbanConcrete: (x, z) =>
+        this.heightfield.cityDistricts.isInsideCity(x, z, -2) &&
+        this.heightfield.cityDistricts.sampleParkWeight(x, z) <= 0.35 &&
+        !this.heightfield.isCapitalZenPark(x, z),
+    });
+    this.scene.add(this.fallingLeaves.mesh);
+
+    this.puddleSystem = new PuddleSystem({
+      heightfield: this.heightfield,
+      waterAtlas: this.surfaceBundle.waterAtlas,
+      maxVisiblePuddles: options.isSoftwareGl ? 56 : 120,
+      maxCachedChunks: 48,
+      maxPerChunk: 4,
+      isBridgeDeck: (x, z) => this.coastalBoats.getBridgeDeckHeightAt(x, z) !== null,
+    });
+    this.scene.add(this.puddleSystem.mesh);
+    this.chunkManager.forEachLoadedChunk((key, chunkX, chunkZ) => {
+      this.puddleSystem.onChunkLoaded(key, chunkX, chunkZ);
+    });
 
     this.dustAndSparks = new DustAndSparksSystem({
       dustCount: options.isSoftwareGl ? 72 : 148,
       dustHalfExtent: 16.5,
       dustHeightSpan: 6.8,
       maxSparks: options.isSoftwareGl ? 96 : 192,
-      groundHeightSampler: (x, z) => this.heightfield.getHeight(x, z),
+      groundHeightSampler: (x, z) => this.getWalkableHeight(x, z),
       seed: this.heightfield.seed + 4409,
       maxAnisotropy: maxAniso,
     });
@@ -858,12 +1221,47 @@ export class OpenWorldScene implements IGameScene {
       0
     );
     this.thirdPersonCamera.update(0.016, this.movement.position);
-    this.updateDynamicLanterns(spawnX, spawnZ, 0);
+    this.updateDynamicLanterns(spawnX, spawnZ, 0, this.dayNight.state.artificialLightFactor);
     this.setRenderMode('SURFACE_ASCII_3D');
   }
 
+  private getWalkableHeight(x: number, z: number): number {
+    const terrainY = this.heightfield.getHeight(x, z);
+    const deckY = this.coastalBoats.getBridgeDeckHeightAt(x, z);
+    if (deckY !== null && deckY > terrainY) return deckY;
+    return terrainY + this.heightfield.getCitySidewalkOffsetY(x, z);
+  }
+
+  private collectAllNearbyObstacles(
+    x: number,
+    z: number,
+    out: CylinderObstacle[]
+  ): CylinderObstacle[] {
+    this.chunkManager.collectNearbyObstacles(x, z, out);
+    const mainLake = this.heightfield.hydrology.mainLake;
+    const ldx = x - mainLake.centerX;
+    const ldz = z - mainLake.centerZ;
+    const lakeObsR = mainLake.maxRadius + 24;
+    if (ldx * ldx + ldz * ldz < lakeObsR * lakeObsR) {
+      const lakeObs = this.lakeShoreProps.obstacles;
+      for (let i = 0; i < lakeObs.length; i++) {
+        out.push(lakeObs[i]);
+      }
+    }
+    return out;
+  }
+
   private handleChunkLoaded(ev: ChunkLifecycleEvent): void {
+    this.puddleSystem?.onChunkLoaded(ev.key, ev.chunkX, ev.chunkZ);
     this.npcSystem.onChunkLoaded(ev.key, ev.chunkX, ev.chunkZ, ev.property);
+    this.urbanPopulation.onChunkLoaded(
+      ev.key,
+      ev.chunkX,
+      ev.chunkZ,
+      ev.biome,
+      this.heightfield.getChunkPropertySpec(ev.chunkX, ev.chunkZ)
+    );
+    this.trafficSystem.onChunkLoaded(ev.key);
     this.wildlifeSystem.onChunkLoaded(
       ev.key,
       ev.chunkX,
@@ -985,7 +1383,10 @@ export class OpenWorldScene implements IGameScene {
         this.npcInteractionIdCache.delete(npcId);
       }
     }
+    this.puddleSystem?.onChunkUnloaded(chunkKey);
     this.npcSystem.onChunkUnloaded(chunkKey);
+    this.urbanPopulation.onChunkUnloaded(chunkKey);
+    this.trafficSystem.onChunkUnloaded(chunkKey);
     this.wildlifeSystem.onChunkUnloaded(chunkKey);
     this.birdFlockingSystem.onChunkUnloaded(chunkKey);
     this.wolfPackSystem.onChunkUnloaded(chunkKey);
@@ -1089,6 +1490,7 @@ export class OpenWorldScene implements IGameScene {
     this.emissiveFx.setAuraPreset(preset);
     const charmColor = getAuraPrimaryColorHex(preset);
     this.lightRegistry.updatePointLight('owPlayerCharm', undefined, undefined, charmColor);
+    this.forestLakeWater.setAuraColor(charmColor);
     if (typeof document !== 'undefined') {
       document.body.dataset.auraPreset = preset;
     }
@@ -1102,7 +1504,13 @@ export class OpenWorldScene implements IGameScene {
     this.materialFactory.setGlobalRawMode(rawSurface);
     this.materialFactory.setGlobalWireframe(isWire);
     this.chunkManager.setWireframe(isWire);
+    this.coastalBoats.setWireframe(isWire);
+    this.trafficSystem.setWireframe(isWire);
+    this.publicTransit.setWireframe(isWire);
+    this.boatSystem.setWireframe(isWire);
+    this.forestLakeWater.setWireframe(isWire);
     this.npcSystem.setWireframe(isWire);
+    this.urbanPopulation.setWireframe(isWire);
     this.wildlifeSystem.setWireframe(isWire);
     this.birdFlockingSystem.setWireframe(isWire);
     this.wolfPackSystem.setWireframe(isWire);
@@ -1115,6 +1523,8 @@ export class OpenWorldScene implements IGameScene {
     this.companionWisp.setWireframe(isWire);
     this.atmosphere.setWireframe(isWire);
     this.dustAndSparks.setWireframe(isWire);
+    this.puddleSystem.setWireframe(isWire);
+    this.fallingLeaves.setWireframe(isWire);
   }
 
   public setTileDensity(multiplier: number): void {
@@ -1174,15 +1584,22 @@ export class OpenWorldScene implements IGameScene {
   }
 
   public setWindIntensity(intensity: number): void {
-    this.currentWindSpeed = intensity;
-    this.materialFactory.setGlobalWindMultiplier(intensity);
-    this.chunkManager.setWindIntensity(intensity);
-    this.grassCarpet.setWindIntensity(intensity);
+    this.manualWindScale = Math.max(0.1, Math.min(3.5, intensity));
+    this.currentWindSpeed = this.weatherSystem.snapshot.windSpeed * this.manualWindScale;
+    this.materialFactory.setGlobalWindMultiplier(this.currentWindSpeed);
+    this.chunkManager.setWindIntensity(this.currentWindSpeed);
+    this.grassCarpet.setWindIntensity(this.currentWindSpeed);
+    this.atmosphere.setWindSlant(
+      this.weatherSystem.snapshot.windDirX,
+      this.weatherSystem.snapshot.windDirZ,
+      this.currentWindSpeed
+    );
   }
 
   public setRainIntensity(intensity: number): void {
-    this.currentRainIntensity = intensity;
-    this.atmosphere.setRainIntensity(intensity);
+    this.manualRainOverride = Math.max(0, Math.min(1, intensity));
+    this.currentRainIntensity = this.manualRainOverride;
+    this.atmosphere.setRainIntensity(this.currentRainIntensity);
   }
 
   public setSceneryBrightness(brightness: number): void {
@@ -1195,8 +1612,59 @@ export class OpenWorldScene implements IGameScene {
 
   public setFogDensity(density: number): void {
     const clamped = Math.max(0.002, Math.min(0.05, density));
+    this.manualFogDensityOverride = clamped;
     this.fog.density = clamped;
-    this.lightRegistry.setFog(0x060d14, clamped);
+    this.lightRegistry.setFog(this.dayNight.state.fogColor, clamped);
+  }
+
+  public setTimeScale(scale: number): void {
+    this.worldClock.setTimeScale(scale);
+  }
+
+  public pauseWorldClock(): void {
+    this.worldClock.pause();
+  }
+
+  public resumeWorldClock(): void {
+    this.worldClock.resume();
+  }
+
+  public getWorldTimeSnapshot() {
+    return {
+      phase: this.worldClock.getPhase(),
+      hour24: this.worldClock.getHour24(),
+      clockLabel: this.worldClock.getClockLabel(),
+      isDaytime: this.worldClock.isDaytime(),
+      paused: this.worldClock.isPaused(),
+      timeScale: this.worldClock.getTimeScale(),
+      dayCount: this.worldClock.getDayCount(),
+    };
+  }
+
+  public getWeatherSnapshot(): WeatherSnapshot {
+    return this.weatherSystem.snapshot;
+  }
+
+  public cycleWeather(): string {
+    this.manualRainOverride = null;
+    const next = this.weatherSystem.cycleState();
+    const label = WEATHER_STATE_LABELS_PT[next];
+    this.eventBus.emit('interaction:feedback', {
+      message: `Clima alterado: ${label}`,
+    });
+    return next;
+  }
+
+  public setHour(hour24: number): void {
+    this.worldClock.setHour(hour24);
+  }
+
+  public advanceHour(deltaHours: number): void {
+    const nextHour = (this.worldClock.getHour24() + deltaHours + 24) % 24;
+    this.worldClock.setHour(nextHour);
+    this.eventBus.emit('interaction:feedback', {
+      message: `Horário continental: ${this.worldClock.getClockLabel()}`,
+    });
   }
 
   public getMinimapSnapshot(radius = 64): MinimapSnapshot {
@@ -1248,13 +1716,19 @@ export class OpenWorldScene implements IGameScene {
     this.thirdPersonCamera.resize(width, height);
   }
 
-  private updateDynamicLanterns(px: number, pz: number, elapsedTime: number): void {
+  private updateDynamicLanterns(
+    px: number,
+    pz: number,
+    elapsedTime: number,
+    artificialLightFactor = 1.0
+  ): void {
     this.chunkManager.collectNearestLanterns(
       px,
       pz,
       MAX_DYNAMIC_LANTERN_LIGHTS,
       this.nearbyLanternsScratch
     );
+    const lanternScale = 0.22 + 0.78 * Math.max(0, Math.min(1, artificialLightFactor));
 
     for (let i = 0; i < this.dynamicLanterns.length; i++) {
       const slot = this.dynamicLanterns[i];
@@ -1265,7 +1739,7 @@ export class OpenWorldScene implements IGameScene {
           1.0 +
           Math.sin(elapsedTime * 5.2 + slot.phase) * 0.06 +
           Math.sin(elapsedTime * 11.4 + slot.phase * 1.7) * 0.03;
-        const intensity = slot.baseIntensity * flicker;
+        const intensity = slot.baseIntensity * flicker * lanternScale;
         slot.light.intensity = intensity;
         _tmpVec.set(target.x, target.y, target.z);
         this.lightRegistry.updatePointLight(slot.id, _tmpVec, intensity);
@@ -1388,6 +1862,9 @@ export class OpenWorldScene implements IGameScene {
         enemies: this.minimapEnemiesOut,
         allies: this.minimapAlliesOut,
         npcs: this.minimapNpcsOut,
+        clockLabel: this.worldClock.getClockLabel(),
+        weatherLabel: this.weatherSystem.snapshot.label,
+        timeScale: this.worldClock.getTimeScale(),
       };
     } else {
       this.minimapPayloadScratch.snapshot = snapshot;
@@ -1396,6 +1873,9 @@ export class OpenWorldScene implements IGameScene {
       this.minimapPayloadScratch.playerYaw = playerYaw;
       this.minimapPayloadScratch.biomeName = biomeName;
       this.minimapPayloadScratch.propertyName = propertyName;
+      this.minimapPayloadScratch.clockLabel = this.worldClock.getClockLabel();
+      this.minimapPayloadScratch.weatherLabel = this.weatherSystem.snapshot.label;
+      this.minimapPayloadScratch.timeScale = this.worldClock.getTimeScale();
     }
 
     this.eventBus.emit('minimap:snapshot', this.minimapPayloadScratch);
@@ -1430,8 +1910,139 @@ export class OpenWorldScene implements IGameScene {
       this.thirdPersonCamera.update(dt, this.movement.position);
     }
     const pos = this.controller.getPosition();
+
+    // Final soft containment fallback at extreme finite world rectangle [-2304, +2304]
+    // (Primary border is the natural irregular coastline & deep ocean via PlayerMovement.minWalkableHeight)
+    const clampedX = clampWorldCoord(this.movement.position.x, 1.0);
+    const clampedZ = clampWorldCoord(this.movement.position.z, 1.0);
+    if (clampedX !== this.movement.position.x) {
+      this.movement.position.x = clampedX;
+      this.movement.velocity.x = 0;
+    }
+    if (clampedZ !== this.movement.position.z) {
+      this.movement.position.z = clampedZ;
+      this.movement.velocity.z = 0;
+    }
+
     this.lightRegistry.setPlayerWorldPosition(pos.x, pos.y, pos.z);
     const terrainSample = this.heightfield.sampleTerrainInto(pos.x, pos.z, this.terrainSampleScratch);
+
+    // Step authoritative WorldClock (3,600 s cycle), WeatherSystem (independent of clock speed), & DayNightController
+    this.worldClock.advance(dt);
+    const weatherSnap = this.weatherSystem.update(
+      dt,
+      terrainSample.biome,
+      pos.x,
+      pos.z,
+      this.dayNight.state.dayFactor
+    );
+    const effectiveRain =
+      this.manualRainOverride !== null ? this.manualRainOverride : weatherSnap.rainIntensity;
+    const dayNightSnap = this.dayNight.update(this.worldClock.getPhase(), {
+      cloudCover: weatherSnap.cloudCover,
+      rainIntensity: effectiveRain,
+      stormIntensity: weatherSnap.stormIntensity,
+      lightningFlash: weatherSnap.lightningFlash,
+      fogBias: BIOME_DEFINITIONS[terrainSample.biome].fogBias,
+    });
+    const effectiveFogDensity =
+      this.manualFogDensityOverride !== null
+        ? this.manualFogDensityOverride
+        : dayNightSnap.fogDensity;
+    this.currentRainIntensity = effectiveRain;
+    this.currentWindSpeed = weatherSnap.windSpeed * this.manualWindScale;
+
+    // Drive scene atmosphere, single synchronized sun/moon directional light, shadows & wet puddles
+    (this.scene.background as THREE.Color).copy(dayNightSnap.fogColor);
+    this.fog.color.copy(dayNightSnap.fogColor);
+    this.fog.density = effectiveFogDensity;
+    this.primaryLightDirNormalized.copy(dayNightSnap.dirLightDir);
+    this.primaryLight.position.set(
+      pos.x + dayNightSnap.dirLightDir.x * 42,
+      pos.y + dayNightSnap.dirLightDir.y * 42,
+      pos.z + dayNightSnap.dirLightDir.z * 42
+    );
+    this.primaryLight.target.position.set(pos.x, pos.y, pos.z);
+    this.primaryLight.target.updateMatrixWorld();
+    this.primaryLight.intensity = dayNightSnap.dirLightIntensity;
+    this.hemiLight.intensity = dayNightSnap.hemiIntensity;
+    this.lightRegistry.setDirectionalLight(
+      dayNightSnap.dirLightDir,
+      dayNightSnap.dirLightColor,
+      dayNightSnap.dirLightIntensity
+    );
+    this.lightRegistry.setHemisphereLight(
+      dayNightSnap.hemiSkyColor,
+      dayNightSnap.hemiGroundColor,
+      dayNightSnap.hemiIntensity
+    );
+    this.lightRegistry.setFog(dayNightSnap.fogColor, effectiveFogDensity);
+    this.lightRegistry.setGlobalPuddleWetness(weatherSnap.puddleLevel);
+
+    // Sync Kuroji Imperial City artificial lights & village paper lanterns from DayNightController
+    this.chunkManager.setCityArtificialLightLevel(dayNightSnap.artificialLightFactor);
+    this.chunkManager.setLanternEmissiveFactor(dayNightSnap.artificialLightFactor);
+
+    // Update Bridges, Harbors & Module 7 Mobility Systems (Traffic, Monorail/Buses, Boats)
+    this.coastalBoats.update(dt, elapsedTime, this.currentWindSpeed);
+    this.mobilityEnvScratch.hour24 = dayNightSnap.hour24;
+    this.mobilityEnvScratch.worldPhase = this.worldClock.getPhase();
+    this.mobilityEnvScratch.rainIntensity = effectiveRain;
+    this.mobilityEnvScratch.windSpeed = this.currentWindSpeed;
+    this.mobilityEnvScratch.windDirX = weatherSnap.windDirX;
+    this.mobilityEnvScratch.windDirZ = weatherSnap.windDirZ;
+    this.mobilityEnvScratch.isStorming = weatherSnap.isStorming;
+    this.mobilityEnvScratch.artificialLightFactor = dayNightSnap.artificialLightFactor;
+
+    this.trafficSystem.update(dt, elapsedTime, pos.x, pos.z, this.mobilityEnvScratch);
+    this.publicTransit.update(
+      dt,
+      elapsedTime,
+      pos.x,
+      pos.z,
+      this.mobilityEnvScratch,
+      this.trafficSystem
+    );
+    this.boatSystem.update(dt, elapsedTime, pos.x, pos.z, this.mobilityEnvScratch);
+
+    // Safe bounded collision against road vehicles & urban buses (zero knockback, zero vehicle damage)
+    const carHit = this.trafficSystem.resolvePlayerCollision(
+      this.movement.position.x,
+      this.movement.position.y,
+      this.movement.position.z,
+      0.52,
+      this.vehicleCollisionScratch
+    );
+    if (carHit.collided) {
+      this.movement.position.x += carHit.pushX;
+      this.movement.position.z += carHit.pushZ;
+      const vn =
+        this.movement.velocity.x * carHit.normalX +
+        this.movement.velocity.z * carHit.normalZ;
+      if (vn < 0) {
+        this.movement.velocity.x -= carHit.normalX * vn;
+        this.movement.velocity.z -= carHit.normalZ * vn;
+      }
+    } else {
+      const busHit = this.publicTransit.resolveBusPlayerCollision(
+        this.movement.position.x,
+        this.movement.position.y,
+        this.movement.position.z,
+        0.52,
+        this.vehicleCollisionScratch
+      );
+      if (busHit.collided) {
+        this.movement.position.x += busHit.pushX;
+        this.movement.position.z += busHit.pushZ;
+        const vn =
+          this.movement.velocity.x * busHit.normalX +
+          this.movement.velocity.z * busHit.normalZ;
+        if (vn < 0) {
+          this.movement.velocity.x -= busHit.normalX * vn;
+          this.movement.velocity.z -= busHit.normalZ * vn;
+        }
+      }
+    }
 
     const horizSpeedNow = Math.hypot(this.movement.velocity.x, this.movement.velocity.z);
     this.chunkManager.setPlayerWaterState(
@@ -1442,6 +2053,15 @@ export class OpenWorldScene implements IGameScene {
       horizSpeedNow,
       this.player.getWeaponCombatIntensity()
     );
+    this.chunkManager.setWaterEnvironmentState(
+      dayNightSnap.sunDir,
+      dayNightSnap.moonDir,
+      dayNightSnap.dayFactor,
+      effectiveRain,
+      dayNightSnap.skyTopColor,
+      dayNightSnap.skyHorizonColor
+    );
+    this.chunkManager.setWindIntensity(this.currentWindSpeed);
     this.chunkManager.update(
       dt,
       elapsedTime,
@@ -1451,11 +2071,76 @@ export class OpenWorldScene implements IGameScene {
       this.movement.velocity.x,
       this.movement.velocity.z
     );
+
+    // Forest Mirror Lake planar reflection (distance-culled outside 125m for 60 FPS)
+    const mainLake = this.heightfield.hydrology.mainLake;
+    const distToLake = Math.hypot(pos.x - mainLake.centerX, pos.z - mainLake.centerZ);
+    this.forestLakeWater.mesh.visible = distToLake < 125;
+    this.lakeShoreProps.group.visible = distToLake < 155;
+    if (this.forestLakeWater.mesh.visible) {
+      this.forestLakeWater.setSkyState({
+        sunDir: dayNightSnap.sunDir,
+        moonDir: dayNightSnap.moonDir,
+        dayFactor: dayNightSnap.dayFactor,
+        starsVisibility: dayNightSnap.starsVisibility,
+        moonVisibility: dayNightSnap.moonVisibility,
+        rainIntensity: effectiveRain,
+        windStrength: this.currentWindSpeed,
+        skyTopColor: dayNightSnap.skyTopColor,
+        skyHorizonColor: dayNightSnap.skyHorizonColor,
+      });
+      this.forestLakeWater.setPlayerState(
+        pos.x,
+        pos.y,
+        pos.z,
+        this.movement.yaw,
+        horizSpeedNow,
+        this.player.getWeaponCombatIntensity()
+      );
+      this.forestLakeWater.setFog(dayNightSnap.fogColor, effectiveFogDensity);
+      this.forestLakeWater.update(dt, elapsedTime);
+    }
+
+    this.grassCarpet.setWindIntensity(this.currentWindSpeed);
     this.grassCarpet.setPlayerPosition(pos.x, pos.y, pos.z);
     this.grassCarpet.setPlayerVelocity(this.movement.velocity.x, this.movement.velocity.z);
     this.grassCarpet.update(dt, elapsedTime);
+
+    // Update Habitat-Aware ASCII Falling Leaves / Snow Flurries & Chunk-Streamed Post-Rain Puddles
+    this.fallingLeaves.setFog(dayNightSnap.fogColor, effectiveFogDensity);
+    this.fallingLeaves.update(
+      dt,
+      elapsedTime,
+      pos.x,
+      pos.z,
+      terrainSample.biome,
+      weatherSnap.windDirX,
+      weatherSnap.windDirZ,
+      this.currentWindSpeed,
+      effectiveRain
+    );
+    const inCapitalCore = this.heightfield.cityDistricts.isInsideCity(pos.x, pos.z);
+    this.puddleAccentScratch.setHex(inCapitalCore ? 0x38bdf8 : 0x7cb9e8);
+    this.puddleSystem.update(
+      elapsedTime,
+      pos.x,
+      pos.z,
+      weatherSnap.puddleLevel,
+      effectiveRain,
+      dayNightSnap.skyHorizonColor,
+      this.puddleAccentScratch,
+      dayNightSnap.dirLightDir,
+      dayNightSnap.fogColor,
+      effectiveFogDensity
+    );
+
     this.wadeSplashCooldown = Math.max(0, this.wadeSplashCooldown - dt);
-    if ((terrainSample.waterDepth > 0.02 || pos.y <= OPEN_WORLD_WATER_LEVEL + 0.12) && this.movement.grounded) {
+    const onWalkableDeck = this.coastalBoats.getBridgeDeckHeightAt(pos.x, pos.z) !== null;
+    if (
+      !onWalkableDeck &&
+      (terrainSample.waterDepth > 0.02 || pos.y <= OPEN_WORLD_WATER_LEVEL + 0.12) &&
+      this.movement.grounded
+    ) {
       if (horizSpeedNow > 0.35) {
         const isFast = horizSpeedNow > 5.8;
         this.chunkManager.triggerWaterRipple(
@@ -1465,16 +2150,44 @@ export class OpenWorldScene implements IGameScene {
           isFast ? 1.18 : 0.78,
           isFast ? 0.12 : 0.18
         );
+        if (this.heightfield.hydrology.isInsideMainLake(pos.x, pos.z, 3.2)) {
+          this.forestLakeWater.triggerRipple(
+            pos.x,
+            pos.z,
+            elapsedTime,
+            isFast ? 1.25 : 0.85,
+            isFast ? 0.12 : 0.18
+          );
+        }
         if (this.wadeSplashCooldown <= 0) {
           this.interactionSfx?.playFootstep('water', isFast);
           this.wadeSplashCooldown = isFast ? 0.26 : 0.42;
         }
       }
     }
-    this.updateDynamicLanterns(pos.x, pos.z, elapsedTime);
+    this.updateDynamicLanterns(pos.x, pos.z, elapsedTime, dayNightSnap.artificialLightFactor);
 
-    // Update Procedural NPCs & sync their live patrolling positions in InteractionSystem (zero-alloc)
-    this.npcSystem.update(dt, elapsedTime, pos.x, pos.z);
+    // Update Procedural NPCs with Daily/Storm Routines & sync InteractionSystem (zero-alloc)
+    this.npcRoutineScratch.hour24 = dayNightSnap.hour24;
+    this.npcRoutineScratch.isStorming = weatherSnap.isStorming;
+    this.npcSystem.update(dt, elapsedTime, pos.x, pos.z, this.npcRoutineScratch);
+
+    // Update Separate Pooled 3-Tier LOD Urban & Village Population (zero-alloc)
+    fillScheduleContextFromWeather(
+      dayNightSnap.hour24,
+      this.worldClock.getPhase(),
+      weatherSnap,
+      this.urbanScheduleScratch
+    );
+    this.urbanPopulation.update(
+      dt,
+      elapsedTime,
+      pos.x,
+      pos.z,
+      this.urbanScheduleScratch,
+      this.nearbyObstaclesScratch
+    );
+
     const allNpcs = this.npcSystem.getAllNpcs();
     for (let i = 0; i < allNpcs.length; i++) {
       const npc = allNpcs[i];
@@ -1495,7 +2208,7 @@ export class OpenWorldScene implements IGameScene {
       }
     }
 
-    // Update Biome Wildlife AI (Deer graze/alert/flee, Foxes, Crows, Batched Fireflies/Koi)
+    // Update Biome Wildlife AI (with day/night & storm awareness)
     this.abilityStimulusTimer = Math.max(0, this.abilityStimulusTimer - dt);
     const playerState = this.controller.getState();
     const isSprinting = playerState === 'RUNNING';
@@ -1506,6 +2219,8 @@ export class OpenWorldScene implements IGameScene {
     this.wildlifeStimulusScratch.playerSprinting = isSprinting;
     this.wildlifeStimulusScratch.playerSpeed = horizSpeedNow;
     this.wildlifeStimulusScratch.abilityPulseActive = this.abilityStimulusTimer > 0;
+    this.wildlifeStimulusScratch.hour24 = dayNightSnap.hour24;
+    this.wildlifeStimulusScratch.isStorming = weatherSnap.isStorming;
 
     this.wildlifeSystem.update(dt, elapsedTime, this.wildlifeStimulusScratch);
     this.birdFlockingSystem.update(dt, this.wildlifeStimulusScratch);
@@ -1538,19 +2253,29 @@ export class OpenWorldScene implements IGameScene {
       this.eventBus.emit('interaction:promptChanged', { prompt });
     }
 
-    // Drive Dynamic Biome Soundscape (footsteps & landings are now phase-locked via EventBus)
+    // Drive Dynamic Continental Soundscape (urban hum, coastal surf, distance-delayed thunder, day/night crickets)
     if (this.ambientSoundscape && this.audioEngine?.isReady()) {
+      if (weatherSnap.thunderTriggered) {
+        const proximity = 1.0 - Math.min(1.0, weatherSnap.thunderDelaySeconds / 3.2);
+        this.ambientSoundscape.triggerThunderClap(0.68 + proximity * 0.32);
+      }
       this.waterCheckTimer -= dt;
       if (this.waterCheckTimer <= 0) {
         this.waterCheckTimer = 0.65;
         this.cachedNearestWater = this.chunkManager.getNearestWaterDistance(pos.x, pos.z);
       }
+      const coastSdf = this.heightfield.sampleCoastSignedDistance(pos.x, pos.z);
+      const coastalProximity = Math.max(0, Math.min(1, 1 - Math.abs(coastSdf) / 72));
       this.soundscapeInputScratch.windSpeed = this.currentWindSpeed;
-      this.soundscapeInputScratch.rainIntensity = this.currentRainIntensity;
+      this.soundscapeInputScratch.rainIntensity = effectiveRain;
       this.soundscapeInputScratch.altitudeY = pos.y;
       this.soundscapeInputScratch.biome = terrainSample.biome;
       this.soundscapeInputScratch.nearProperty = terrainSample.propertyId !== null;
       this.soundscapeInputScratch.nearestWater = this.cachedNearestWater;
+      this.soundscapeInputScratch.dayFactor = dayNightSnap.dayFactor;
+      this.soundscapeInputScratch.isStorming = weatherSnap.isStorming;
+      this.soundscapeInputScratch.coastalProximity = coastalProximity;
+      this.soundscapeInputScratch.inCapital = inCapitalCore;
       this.ambientSoundscape.update(dt, elapsedTime, this.soundscapeInputScratch);
     }
 
@@ -1620,7 +2345,7 @@ export class OpenWorldScene implements IGameScene {
       this.fakeShadowMap.update(
         pos.x,
         pos.z,
-        this.moonDirNormalized,
+        this.primaryLightDirNormalized,
         this.fakeShadowCastersScratch
       );
       this.lightRegistry.setFakeShadowMap(
@@ -1631,17 +2356,23 @@ export class OpenWorldScene implements IGameScene {
     }
 
     this.lightRegistry.update(dt, elapsedTime);
-    this.moonLight.color.copy(this.lightRegistry.dirLightColor);
+    this.primaryLight.color.copy(this.lightRegistry.dirLightColor);
     this.hemiLight.color.copy(this.lightRegistry.hemiSkyColor);
     this.hemiLight.groundColor.copy(this.lightRegistry.hemiGroundColor);
     this.materialFactory.update(dt, elapsedTime);
 
+    this.atmosphere.setRainIntensity(effectiveRain);
+    this.atmosphere.setWindSlant(
+      weatherSnap.windDirX,
+      weatherSnap.windDirZ,
+      this.currentWindSpeed
+    );
     this.atmosphere.group.position.set(pos.x, pos.y, pos.z);
     this.atmosphere.update(dt, elapsedTime);
     this.dustAndSparks.setFocusPosition(pos.x, pos.y, pos.z);
     this.dustAndSparks.setWindVelocity(
-      this.currentWindSpeed * 0.6,
-      this.currentWindSpeed * 0.28
+      weatherSnap.windDirX * this.currentWindSpeed * 0.65,
+      weatherSnap.windDirZ * this.currentWindSpeed * 0.65
     );
     this.dustAndSparks.update(dt, elapsedTime);
 
@@ -1675,6 +2406,10 @@ export class OpenWorldScene implements IGameScene {
       setDs('playerZ', pos.z.toFixed(1));
       setDs('loadedChunks', String(this.chunkManager.getLoadedChunkCount()));
       setDs('biome', terrainSample.biome);
+      setDs('clock', dayNightSnap.clockLabel);
+      setDs('weather', weatherSnap.state);
+      setDs('puddleLevel', weatherSnap.puddleLevel.toFixed(2));
+      setDs('timeScale', this.worldClock.getTimeScale().toFixed(1));
       const activeProp = this.chunkManager.getActivePropertyAt(pos.x, pos.z);
       setDs(
         'nearbyStructure',
@@ -1683,6 +2418,15 @@ export class OpenWorldScene implements IGameScene {
       setDs('waterDepth', terrainSample.waterDepth.toFixed(2));
       setDs('isShallowWater', terrainSample.isShallowWater ? 'true' : 'false');
       setDs('npcCount', String(allNpcs.length));
+      const urbanCounts = this.urbanPopulation.getPopulationCounts();
+      setDs('urbanAbstractCount', String(urbanCounts.abstract));
+      setDs('urbanNearCount', String(urbanCounts.near));
+      setDs('urbanMidCount', String(urbanCounts.mid));
+      setDs('trafficCount', String(this.trafficSystem.getActiveVehicleCount()));
+      setDs('busCount', String(this.publicTransit.buses.length));
+      setDs('monorailState', this.publicTransit.getScheduleSnapshot().stateLabel);
+      setDs('boatCount', String(this.boatSystem.getBoatCounts().total));
+      setDs('ridingPassengers', String(this.publicTransit.getPassengerCounts().riding));
       setDs(
         'wildlifeCount',
         String(
@@ -1738,6 +2482,7 @@ export class OpenWorldScene implements IGameScene {
 
     this.interactionSystem.clear();
     this.npcSystem.dispose();
+    this.urbanPopulation.dispose();
     this.wildlifeSystem.dispose();
     this.birdFlockingSystem.dispose();
     this.wolfPackSystem.dispose();
@@ -1746,6 +2491,15 @@ export class OpenWorldScene implements IGameScene {
     this.controller.dispose();
     this.player.dispose();
     this.chunkManager.dispose();
+    this.coastalBoats.dispose();
+    this.trafficSystem.dispose();
+    this.publicTransit.dispose();
+    this.boatSystem.dispose();
+    this.lakeShoreProps.dispose();
+    this.forestLakeWater.dispose();
+    this.forestLakeGeo.dispose();
+    this.fallingLeaves.dispose();
+    this.puddleSystem.dispose();
     this.grassCarpet.dispose();
     this.spellVfx.dispose();
     this.emissiveFx.dispose();

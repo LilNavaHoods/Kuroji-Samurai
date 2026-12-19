@@ -50,6 +50,7 @@ export interface HybridCalibrationState {
   ambientVolume: number;
   sfxVolume: number;
   audioMuted: boolean;
+  timeScale: number;
 }
 
 export const DEFAULT_HYBRID_CALIBRATION: HybridCalibrationState = {
@@ -84,6 +85,7 @@ export const DEFAULT_HYBRID_CALIBRATION: HybridCalibrationState = {
   ambientVolume: 0.68,
   sfxVolume: 0.82,
   audioMuted: false,
+  timeScale: 1.0,
 };
 
 export interface StudioPresetDefinition {
@@ -191,6 +193,8 @@ export interface StudioWorkbenchActions {
   onSelectPlayerModelMode?: (mode: PlayerModelMode) => void;
   onUploadPlayerGlb?: (file: File) => void;
   onSpawnEnemyWave?: () => void;
+  onCycleWeather?: () => void;
+  onAdvanceHour?: (deltaHours: number) => void;
   onDrawerToggle?: (open: boolean) => void;
 }
 
@@ -705,6 +709,8 @@ export class StudioWorkbench {
     seedWrap.append(seedLbl, seedControls);
     secWorld.append(seedWrap);
 
+    addSlider(secWorld, 'timeScale', 'Velocidade Relógio (1h real = 1×)', 1, 60, 1, (v) => `${Math.round(v)}×`);
+
     const utilGrid = document.createElement('div');
     utilGrid.className = 'grid grid-cols-2 gap-1.5';
 
@@ -724,6 +730,8 @@ export class StudioWorkbench {
     };
 
     utilGrid.append(
+      makeActionBtn('Alternar Clima', 'btn-cycle-weather', () => this.actions.onCycleWeather?.()),
+      makeActionBtn('+3h Ciclo Solar', 'btn-advance-hour', () => this.actions.onAdvanceHour?.(3)),
       makeActionBtn('Invocar Onda [K]', 'btn-spawn-wave', () => this.actions.onSpawnEnemyWave?.(), true),
       makeActionBtn('Habilidade [E]', 'btn-ability', () => this.actions.onTriggerAbility(), true),
       makeActionBtn('Reset Câmera [Home]', 'btn-reset-cam', () => this.actions.onResetHeroCamera()),

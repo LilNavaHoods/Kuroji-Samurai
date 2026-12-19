@@ -15,6 +15,12 @@ export interface NpcPropertyContext {
 export type NpcArchetype = 'monk' | 'guardian' | 'merchant' | 'hermit';
 export type NpcAiState = 'idle' | 'patrol_property' | 'greet_player' | 'talk';
 export type NpcActionKind = 'bless_stamina' | 'light_lanterns' | 'mark_landmark';
+export type NpcRoutinePhase = 'work_market' | 'evening_gather' | 'shelter_night' | 'storm_shelter';
+
+export interface NpcDailyRoutineContext {
+  hour24: number;
+  isStorming: boolean;
+}
 
 export interface NpcDialoguePayload {
   npcId: string;
@@ -45,6 +51,11 @@ export interface NpcStateSnapshot {
   patrolSpeed: number;
   talkTimer: number;
   stateTimer: number;
+  routinePhase?: NpcRoutinePhase;
+  workX?: number;
+  workZ?: number;
+  shelterX?: number;
+  shelterZ?: number;
 }
 
 const ARCHETYPE_ROLES: Readonly<Record<NpcArchetype, string>> = {
@@ -52,6 +63,13 @@ const ARCHETYPE_ROLES: Readonly<Record<NpcArchetype, string>> = {
   guardian: 'Guardião de Propriedade',
   merchant: 'Mercador Viajante',
   hermit: 'Eremita das Colinas',
+};
+
+const CAPITAL_ARCHETYPE_ROLES: Readonly<Record<NpcArchetype, string>> = {
+  monk: 'Cronista do Santuário Neo-Imperial',
+  guardian: 'Guarda Imperial Cibernético',
+  merchant: 'Mercador de Neo-Kuroji',
+  hermit: 'Técnico do Monotrilho',
 };
 
 const NPC_FIRST_NAMES: Readonly<Record<NpcArchetype, readonly string[]>> = {
@@ -84,6 +102,25 @@ const ARCHETYPE_GREETINGS: Readonly<Record<NpcArchetype, readonly string[]>> = {
   ],
 };
 
+const CAPITAL_GREETINGS: Readonly<Record<NpcArchetype, readonly string[]>> = {
+  monk: [
+    'Entre o néon imperial e a tinta ancestral, a Capital pulsa sem descanso.',
+    'Mesmo sob o monotrilho elevado, o silêncio do santuário permanece.',
+  ],
+  guardian: [
+    'Sinal verde na avenida sul — pedestres sempre pelas calçadas elevadas.',
+    'Patrulha do anel central ativa. As quatro rodovias levam até os portos do continente.',
+  ],
+  merchant: [
+    'Tenho rotas atualizadas para o Lago Espelho ao sudoeste e para os quatro portos costeiros.',
+    'Quando a tempestade cai sobre Neo-Kuroji, as poças refletem todo o horizonte de néon.',
+  ],
+  hermit: [
+    'Os dois trens do monotrilho circular operam em sincronia com o relógio solar de 1 hora.',
+    'Calibrei os sinais das avenidas norte-sul e leste-oeste; o tráfego flui sem colapsos.',
+  ],
+};
+
 function normalizeAngle(rad: number): number {
   let a = rad;
   while (a > Math.PI) a -= Math.PI * 2;
@@ -91,15 +128,28 @@ function normalizeAngle(rad: number): number {
   return a;
 }
 
+/**
+ * Pure daily routine phase resolver synchronized with the 1-hour real-time clock & storm state.
+ */
+export function resolveNpcDailyRoutine(hour24: number, isStorming: boolean): NpcRoutinePhase {
+  if (isStorming) return 'storm_shelter';
+  const h = ((hour24 % 24) + 24) % 24;
+  if (h >= 6.5 && h < 18.5) return 'work_market';
+  if (h >= 18.5 && h < 21.5) return 'evening_gather';
+  return 'shelter_night';
+}
+
 export function generateNpcProfile(
   npcId: string,
   archetype: NpcArchetype,
   seedInt: number,
   biome: BiomeId,
-  property: NpcPropertyContext | null
+  property: NpcPropertyContext | null,
+  isCapitalContext = false
 ): NpcDialoguePayload {
+  const isCapital = isCapitalContext;
   const names = NPC_FIRST_NAMES[archetype];
-  const greetings = ARCHETYPE_GREETINGS[archetype];
+  const greetings = isCapital ? CAPITAL_GREETINGS[archetype] : ARCHETYPE_GREETINGS[archetype];
   const name = names[Math.abs(seedInt) % names.length];
   const greeting = greetings[Math.abs(seedInt >>> 4) % greetings.length];
   const biomeName = BIOME_DEFINITIONS[biome].displayName;
@@ -108,7 +158,29 @@ export function generateNpcProfile(
   let actionLabel: string;
   let actionKind: NpcActionKind;
 
-  if (archetype === 'monk') {
+  if (isCapital) {
+    if (archetype === 'guardian') {
+      lore =
+        'Ao norte ficam as terras altas nevadas e picos; ao oeste, florestas e bambuzais; ao leste, savana e deserto; ao sul, pântanos e praias.';
+      actionLabel = 'Acender Lanternas do Setor';
+      actionKind = 'light_lanterns';
+    } else if (archetype === 'hermit') {
+      lore =
+        'O monotrilho orbital liga os distritos internos de Neo-Kuroji. Siga a trilha sudoeste para alcançar o Lago Espelho na floresta densa.';
+      actionLabel = 'Receber Calibração (+Energia)';
+      actionKind = 'bless_stamina';
+    } else if (archetype === 'merchant') {
+      lore =
+        'Pressione [M] para observar o continente inteiro, os quatro portos e as oito pontes sobre riachos e rias.';
+      actionLabel = 'Marcar Ponto no Minimapa (+Fome)';
+      actionKind = 'mark_landmark';
+    } else {
+      lore =
+        'A Capital Imperial repousa no coração do continente, unindo tecnologia cibernética e santuários antigos.';
+      actionLabel = 'Receber Bênção (+Vigor & Stamina)';
+      actionKind = 'bless_stamina';
+    }
+  } else if (archetype === 'monk') {
     lore = property
       ? `${property.name} pertence à ${property.faction}. Toque o sino do altar ou receba uma bênção para renovar seu vigor.`
       : `Estas trilhas cruzam ${biomeName}. Os santuários no topo das colinas oferecem descanso e clareza.`;
@@ -135,7 +207,7 @@ export function generateNpcProfile(
   return {
     npcId,
     name,
-    roleTitle: ARCHETYPE_ROLES[archetype],
+    roleTitle: isCapital ? CAPITAL_ARCHETYPE_ROLES[archetype] : ARCHETYPE_ROLES[archetype],
     archetype,
     greeting,
     lore,
@@ -153,12 +225,18 @@ export function evaluateNpcState(
   playerZ: number,
   dt: number,
   sampleHeight: (x: number, z: number) => number,
-  isWaterAt: (x: number, z: number) => boolean
+  isWaterAt: (x: number, z: number) => boolean,
+  routine?: NpcDailyRoutineContext
 ): NpcAiState {
   const safeDt = Math.max(0, Math.min(dt, 0.05));
   const dx = playerX - npc.x;
   const dz = playerZ - npc.z;
   const distToPlayer = Math.hypot(dx, dz);
+
+  const phase: NpcRoutinePhase = routine
+    ? resolveNpcDailyRoutine(routine.hour24, routine.isStorming)
+    : 'work_market';
+  npc.routinePhase = phase;
 
   if (npc.talkTimer > 0) {
     npc.talkTimer = Math.max(0, npc.talkTimer - safeDt);
@@ -181,12 +259,50 @@ export function evaluateNpcState(
     return npc.state;
   }
 
+  // Sheltering at night or during torrential storms (guardians keep a tighter lantern perimeter watch)
+  const seekingShelter =
+    phase === 'storm_shelter' || (phase === 'shelter_night' && npc.archetype !== 'guardian');
+  if (seekingShelter && npc.shelterX !== undefined && npc.shelterZ !== undefined) {
+    const sdx = npc.shelterX - npc.x;
+    const sdz = npc.shelterZ - npc.z;
+    const sDist = Math.hypot(sdx, sdz);
+    if (sDist > 0.35) {
+      npc.state = 'patrol_property';
+      const move = Math.min(sDist, (phase === 'storm_shelter' ? 1.85 : 1.15) * safeDt);
+      const nextX = npc.x + (sdx / sDist) * move;
+      const nextZ = npc.z + (sdz / sDist) * move;
+      if (!isWaterAt(nextX, nextZ)) {
+        npc.x = nextX;
+        npc.z = nextZ;
+        const desiredYaw = Math.atan2(sdx, sdz);
+        npc.yaw = normalizeAngle(
+          npc.yaw + normalizeAngle(desiredYaw - npc.yaw) * Math.min(1, safeDt * 5.0)
+        );
+      }
+    } else {
+      npc.state = 'idle';
+    }
+    npc.y = sampleHeight(npc.x, npc.z);
+    return npc.state;
+  }
+
+  const effectiveRadius =
+    phase === 'evening_gather'
+      ? npc.patrolRadius * 0.55
+      : phase === 'shelter_night'
+        ? npc.patrolRadius * 0.65
+        : npc.patrolRadius;
+  const anchorX =
+    phase === 'work_market' && npc.workX !== undefined ? npc.workX : npc.homeX;
+  const anchorZ =
+    phase === 'work_market' && npc.workZ !== undefined ? npc.workZ : npc.homeZ;
+
   npc.stateTimer -= safeDt;
   if (npc.state === 'greet_player' || npc.state === 'talk') {
-    npc.state = npc.patrolRadius > 0.6 ? 'patrol_property' : 'idle';
+    npc.state = effectiveRadius > 0.6 ? 'patrol_property' : 'idle';
     npc.stateTimer = 4.0;
   } else if (npc.stateTimer <= 0) {
-    if (npc.state === 'idle' && npc.patrolRadius > 0.6) {
+    if (npc.state === 'idle' && effectiveRadius > 0.6) {
       npc.state = 'patrol_property';
       npc.stateTimer = 5.5 + Math.abs(Math.sin(npc.patrolAngle * 3.1)) * 4.0;
     } else {
@@ -195,10 +311,10 @@ export function evaluateNpcState(
     }
   }
 
-  if (npc.state === 'patrol_property' && npc.patrolRadius > 0.6) {
+  if (npc.state === 'patrol_property' && effectiveRadius > 0.6) {
     npc.patrolAngle += npc.patrolSpeed * safeDt;
-    const targetX = npc.homeX + Math.cos(npc.patrolAngle) * npc.patrolRadius;
-    const targetZ = npc.homeZ + Math.sin(npc.patrolAngle) * npc.patrolRadius;
+    const targetX = anchorX + Math.cos(npc.patrolAngle) * effectiveRadius;
+    const targetZ = anchorZ + Math.sin(npc.patrolAngle) * effectiveRadius;
     const stepDx = targetX - npc.x;
     const stepDz = targetZ - npc.z;
     const stepDist = Math.hypot(stepDx, stepDz);

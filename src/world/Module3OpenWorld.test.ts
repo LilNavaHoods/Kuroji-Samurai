@@ -73,15 +73,16 @@ test('Module 03 sampleMinimapTopographyInto populates reusable 32x32 Uint8Array 
   assert.ok(counts[MINIMAP_CELL_GRASS] > 0, 'expected grass cells near spawn');
   assert.ok(counts[MINIMAP_CELL_ROAD] > 0, 'expected trail/road cells near spawn');
 
-  // Sampling a wide 240m radius across the continent must capture all 4 classes (grass, water, road, rock)
-  const wideRadius = sampleMinimapTopographyInto(heightfield, 0, 0, 240, grid, scratch);
-  assert.equal(wideRadius, 240);
+  // Sampling a wide continent-scale radius across the 4,608m world must capture all 4 classes
+  // (Module 1: central ±576m is reserved dry capital plateau, so rivers/ocean lie beyond 576m)
+  const wideRadius = sampleMinimapTopographyInto(heightfield, 0, 0, 1600, grid, scratch);
+  assert.equal(wideRadius, 1600);
   const wideCounts = [0, 0, 0, 0];
   for (let i = 0; i < grid.length; i++) {
     wideCounts[grid[i]]++;
   }
-  assert.ok(wideCounts[MINIMAP_CELL_GRASS] > 0, 'expected grass across 240m radius');
-  assert.ok(wideCounts[MINIMAP_CELL_WATER] > 0, 'expected rivers/water across 240m radius');
-  assert.ok(wideCounts[MINIMAP_CELL_ROAD] > 0, 'expected roads across 240m radius');
-  assert.ok(wideCounts[MINIMAP_CELL_ROCK] > 0, 'expected rocks/cliffs/stone pads across 240m radius');
+  assert.ok(wideCounts[MINIMAP_CELL_GRASS] > 0, 'expected grass across 1600m radius');
+  assert.ok(wideCounts[MINIMAP_CELL_WATER] > 0, 'expected rivers/ocean water across 1600m radius');
+  assert.ok(wideCounts[MINIMAP_CELL_ROAD] > 0, 'expected roads across 1600m radius');
+  assert.ok(wideCounts[MINIMAP_CELL_ROCK] > 0, 'expected rocks/cliffs/stone pads across 1600m radius');
 });

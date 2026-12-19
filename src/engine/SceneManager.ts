@@ -45,6 +45,10 @@ export interface IGameScene {
   getZoomCellScale?: () => number;
   toggleHeroHat?: () => boolean;
   isHeroHatVisible?: () => boolean;
+  setTimeScale?: (scale: number) => void;
+  cycleWeather?: () => void;
+  setHour?: (hour24: number) => void;
+  advanceHour?: (deltaHours: number) => void;
 }
 
 export type SceneFactory = () => IGameScene;

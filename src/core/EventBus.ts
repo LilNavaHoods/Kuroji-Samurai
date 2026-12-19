@@ -98,6 +98,9 @@ export interface MinimapEventPayload {
   enemies: readonly MinimapEntityPoint[];
   allies: readonly MinimapEntityPoint[];
   npcs: readonly MinimapEntityPoint[];
+  clockLabel?: string;
+  weatherLabel?: string;
+  timeScale?: number;
 }
 
 export type KurojiEventMap = {

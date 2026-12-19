@@ -199,11 +199,13 @@ export class BirdFlockingSystem {
     const spawnChance =
       biome === 'shadow_forest'
         ? 0.72
-        : biome === 'highland_cliffs'
+        : biome === 'highland_cliffs' || biome === 'snowy_highlands'
           ? 0.36
-          : biome === 'misty_wetlands'
-            ? 0.32
-            : 0.18;
+          : biome === 'misty_wetlands' || biome === 'coastal_beach'
+            ? 0.34
+            : biome === 'savanna'
+              ? 0.24
+              : 0.16;
     if (!isStarter && rng() > spawnChance) return;
 
     const minX = chunkX * OPEN_WORLD_CHUNK_SIZE;

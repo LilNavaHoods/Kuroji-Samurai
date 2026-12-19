@@ -111,7 +111,7 @@ test('Continuous continent: >= 75% of 20x20 samples across 600x600m are traversa
   }
 });
 
-test('BiomeSystem classifies all 4 continuous biomes coherently with normalized weights and all 4 appear in the world', () => {
+test('BiomeSystem classifies all 8 continuous biomes coherently with normalized weights and all 8 appear in the world', () => {
   // Direct unit classification checks
   assert.equal(classifyBiome(0.25, -0.55, 0.05, 0.55, 0.0), 'moonlit_plains');
   assert.equal(classifyBiome(-0.35, 0.60, 0.10, 0.05, 0.0), 'shadow_forest');
@@ -123,16 +123,16 @@ test('BiomeSystem classifies all 4 continuous biomes coherently with normalized 
   const weights = createBiomeWeights();
   const sampleScratch = createTerrainSample();
 
-  for (let x = -600; x <= 600; x += 30) {
-    for (let z = -600; z <= 600; z += 30) {
+  // Module 1 scale: sweep across the 4,608m continent so all biomes are sampled
+  for (let x = -1800; x <= 1800; x += 90) {
+    for (let z = -1800; z <= 1800; z += 90) {
       const s = field.sampleTerrainInto(x, z, sampleScratch);
       seen.add(s.biome);
       field.sampleBiomeWeightsInto(x, z, weights);
-      const sum =
-        weights.moonlit_plains +
-        weights.shadow_forest +
-        weights.highland_cliffs +
-        weights.misty_wetlands;
+      let sum = 0;
+      for (const id of ALL_BIOME_IDS) {
+        sum += weights[id];
+      }
       assert.ok(Math.abs(sum - 1.0) < 1e-5, `biome weights must sum to 1, got ${sum}`);
     }
   }
@@ -150,7 +150,8 @@ test('Sinuous rivers carve shallow wadeable channels (0.15m - 0.55m depth) throu
   const scratch = createTerrainSample();
   let shallowRiverHits = 0;
 
-  for (let x = -360; x <= 360; x += 6) {
+  // Scan outside the reserved ±576m central capital plateau where continental rivers flow
+  for (let x = 640; x <= 1360; x += 6) {
     for (let z = -360; z <= 360; z += 6) {
       const s = field.sampleTerrainInto(x, z, scratch);
       if (s.isShallowWater && s.waterDepth >= 0.12 && s.waterDepth <= SHALLOW_WATER_MAX_DEPTH) {
@@ -167,24 +168,36 @@ test('Sinuous rivers carve shallow wadeable channels (0.15m - 0.55m depth) throu
 
 test('Property flattening pads guarantee completely flat interiors and smooth transitions across borders', () => {
   const field = new TerrainHeightfield('KUROJI-7713');
-  const starterProp = field.getChunkPropertySpec(0, 0);
-  assert.ok(starterProp, 'spawn chunk (0,0) must contain a guaranteed starter property');
+  // Module 1: central reserved capital (including chunk (0,0)) receives no random rural structures;
+  // locate a deterministic flattening rural property outside [-12, 11]
+  assert.equal(field.getChunkPropertySpec(0, 0), null, 'reserved central chunk (0,0) must stay free of rural properties');
+
+  let prop = null;
+  for (let cx = 13; cx <= 28 && !prop; cx++) {
+    for (let cz = -16; cz <= 16 && !prop; cz++) {
+      const candidate = field.getChunkPropertySpec(cx, cz);
+      if (candidate && candidate.flattenTerrain) {
+        prop = candidate;
+      }
+    }
+  }
+  assert.ok(prop, 'expected at least one flattening rural property outside reserved capital');
   assert.ok(
-    starterProp.padHeight > OPEN_WORLD_WATER_LEVEL + 0.5,
-    'starter property pad must sit safely above water level'
+    prop.padHeight > OPEN_WORLD_WATER_LEVEL + 0.5,
+    'rural property pad must sit safely above water level'
   );
 
   let minInterior = Infinity;
   let maxInterior = -Infinity;
   for (let i = 0; i < 16; i++) {
     const angle = (i / 16) * Math.PI * 2;
-    const r = starterProp.innerRadius * (i % 2 === 0 ? 0.35 : 0.92);
-    const sx = starterProp.centerX + Math.cos(angle) * r;
-    const sz = starterProp.centerZ + Math.sin(angle) * r;
+    const r = prop.innerRadius * (i % 2 === 0 ? 0.35 : 0.92);
+    const sx = prop.centerX + Math.cos(angle) * r;
+    const sz = prop.centerZ + Math.sin(angle) * r;
     const sample = field.sampleTerrain(sx, sz);
     minInterior = Math.min(minInterior, sample.height);
     maxInterior = Math.max(maxInterior, sample.height);
-    assert.equal(sample.propertyId, starterProp.id);
+    assert.equal(sample.propertyId, prop.id);
     assert.equal(sample.surfaceType, 'stone');
     assert.ok(sample.padBlend >= 0.99);
   }
@@ -193,12 +206,12 @@ test('Property flattening pads guarantee completely flat interiors and smooth tr
     `expected flat interior pad, got variance ${maxInterior - minInterior}`
   );
 
-  let prevH = field.getHeight(starterProp.centerX + starterProp.innerRadius, starterProp.centerZ);
+  let prevH = field.getHeight(prop.centerX + prop.innerRadius, prop.centerZ);
   const steps = 20;
-  const dr = (starterProp.outerRadius - starterProp.innerRadius) / steps;
+  const dr = (prop.outerRadius - prop.innerRadius) / steps;
   for (let s = 1; s <= steps; s++) {
-    const r = starterProp.innerRadius + s * dr;
-    const h = field.getHeight(starterProp.centerX + r, starterProp.centerZ);
+    const r = prop.innerRadius + s * dr;
+    const h = field.getHeight(prop.centerX + r, prop.centerZ);
     const stepSlope = Math.abs(h - prevH) / dr;
     assert.ok(
       stepSlope < 1.8,
@@ -214,8 +227,9 @@ test('TerrainHeightfield produces genuine multi-meter relief, valid unit normals
   let maxH = -Infinity;
   const out = createTerrainSample();
 
-  for (let x = -240; x <= 240; x += 10) {
-    for (let z = -240; z <= 240; z += 10) {
+  // Sample across the 4,608m continent (beyond the flat central reserved capital plateau)
+  for (let x = -1440; x <= 1440; x += 60) {
+    for (let z = -1440; z <= 1440; z += 60) {
       const s = field.sampleTerrainInto(x, z, out);
       assert.equal(s, out, 'sampleTerrainInto must reuse caller buffer with zero allocation');
       minH = Math.min(minH, s.height);
@@ -356,28 +370,23 @@ test('Chunk borders have exact height & normal continuity (zero seams, zero NaNs
   }
 });
 
-test('Procedural roadWeight connects spawn to starter estate and connects neighboring estates seamlessly', () => {
+test('Procedural roadWeight connects spawn arrival avenue and connects neighboring estates seamlessly across chunk borders', () => {
   const field = new TerrainHeightfield('KUROJI-7713');
-  const starter = field.getChunkPropertySpec(0, 0);
-  assert.ok(starter);
 
-  const gateX = starter.centerX;
-  const gateZ = starter.centerZ + (starter.innerRadius - 0.8);
-  let maxMaskNearMid = 0;
-  for (let offset = -5; offset <= 5; offset += 0.5) {
-    const mx = gateX * 0.5 + offset;
-    const mz = (2.0 + gateZ) * 0.5;
-    maxMaskNearMid = Math.max(maxMaskNearMid, field.sampleRoadMask(mx, mz));
-  }
+  // Arrival plaza at spawn (0, 2) sits cleanly on the main North-South imperial avenue
+  const spawnRoad = field.sampleRoadMask(0, 2.0);
   assert.ok(
-    maxMaskNearMid > 0.75,
-    `expected continuous trail connecting spawn to starter estate, maxRoadMask=${maxMaskNearMid.toFixed(2)}`
+    spawnRoad > 0.75,
+    `expected continuous imperial avenue at spawn (0, 2), got roadMask=${spawnRoad.toFixed(2)}`
   );
 
-  for (let z = -48; z <= 48; z += 4) {
-    const a = field.sampleRoadMask(OPEN_WORLD_CHUNK_SIZE - 1e-3, z);
-    const b = field.sampleRoadMask(OPEN_WORLD_CHUNK_SIZE + 1e-3, z);
-    assert.ok(Math.abs(a - b) < 0.05, `roadMask discontinuity across x=48 at z=${z}: ${a} vs ${b}`);
+  // Road mask stays continuous across both inner and outer chunk boundaries
+  for (const bx of [OPEN_WORLD_CHUNK_SIZE, OPEN_WORLD_CHUNK_SIZE * 15]) {
+    for (let z = -96; z <= 96; z += 4) {
+      const a = field.sampleRoadMask(bx - 1e-3, z);
+      const b = field.sampleRoadMask(bx + 1e-3, z);
+      assert.ok(Math.abs(a - b) < 0.05, `roadMask discontinuity across x=${bx} at z=${z}: ${a} vs ${b}`);
+    }
   }
 });
 
@@ -396,15 +405,14 @@ test('All arbitrary WorldSeeds guarantee dry safe spawn above water level and di
       `spawn must be dry above water for seed ${seed}, got y=${spawn.y.toFixed(2)}`
     );
     assert.equal(spawnSample.isWater, false, `spawn must not be water for seed ${seed}`);
-
-    const starter = field.getChunkPropertySpec(0, 0);
-    assert.ok(starter, `seed ${seed} must have a starter estate`);
-    assert.ok(
-      starter.padHeight > OPEN_WORLD_WATER_LEVEL + 0.5,
-      `starter estate must be dry for seed ${seed}`
+    assert.equal(
+      field.getChunkPropertySpec(0, 0),
+      null,
+      `seed ${seed} must keep central reserved capital chunk (0,0) free of random rural structures`
     );
 
-    sampledHeights.add(field.getHeight(74, -58).toFixed(2));
+    // Sample wild continent elevation outside the flat central reserved capital plateau
+    sampledHeights.add(field.getHeight(840, -760).toFixed(2));
   }
 
   assert.ok(
@@ -449,15 +457,14 @@ test('Running straight across 3+ chunks (>144m) on real heightfield traverses co
     `expected uninterrupted straight-line sprint >= 144m (3 chunks), reached only ${distTravelled.toFixed(1)}m`
   );
 
-  // Locate a real procedurally-carved shallow river point and verify bank-to-bank wading traversal
+  // Locate a real procedurally-carved shallow river outside the ±576m reserved capital and verify bank-to-bank wading traversal
   const scratch = createTerrainSample();
   let riverX = NaN;
   let riverZ = NaN;
-  for (let x = -240; x <= 240 && Number.isNaN(riverX); x += 4) {
-    for (let z = -240; z <= 240; z += 4) {
+  for (let x = 660; x <= 1320 && Number.isNaN(riverX); x += 4) {
+    for (let z = -360; z <= 360; z += 4) {
       const s = field.sampleTerrainInto(x, z, scratch);
       if (s.isShallowWater && s.waterDepth >= 0.18 && s.waterDepth <= 0.55) {
-        // Ensure dry banks exist along +-X within 16m
         const bankL = field.sampleTerrain(x - 16, z);
         const bankR = field.sampleTerrain(x + 16, z);
         if (!bankL.isWater && !bankR.isWater) {

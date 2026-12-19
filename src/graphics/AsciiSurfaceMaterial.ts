@@ -67,6 +67,7 @@ export class SceneLightRegistry {
   private foldContrast = 1.0;
   private crimsonArmorGlow = 1.0;
   private indigoArmorGlow = 1.0;
+  private globalPuddleWetness = 0.0;
   public readonly playerWorldPos = new THREE.Vector3(0, -100, 0);
 
   private readonly fallbackShadowTexture: THREE.DataTexture;
@@ -389,6 +390,17 @@ export class SceneLightRegistry {
   public setGlobalAsciiConvert(amount: number): void {
     const clamped = Math.max(0, Math.min(1, amount));
     this.trackedMaterials.forEach((mat) => mat.setAsciiConvert(clamped));
+  }
+
+  public getGlobalPuddleWetness(): number {
+    return this.globalPuddleWetness;
+  }
+
+  public setGlobalPuddleWetness(level: number): void {
+    const clamped = Math.max(0, Math.min(1, level));
+    if (Math.abs(clamped - this.globalPuddleWetness) < 0.002) return;
+    this.globalPuddleWetness = clamped;
+    this.trackedMaterials.forEach((mat) => mat.setWetnessBoost(clamped));
   }
 
   public dispose(): void {
@@ -1359,6 +1371,8 @@ export class AsciiSurfaceMaterial extends THREE.ShaderMaterial {
   private readonly lightRegistry: SceneLightRegistry;
   private readonly surfaceRole: SurfaceRole;
   private readonly baseLumScale: number;
+  private readonly baseWetSpecularity: number;
+  private readonly baseWetPuddleReflect: number;
   private disposed = false;
 
   constructor(options: AsciiSurfaceMaterialOptions) {
@@ -1505,8 +1519,11 @@ export class AsciiSurfaceMaterial extends THREE.ShaderMaterial {
     this.lightRegistry = options.lightRegistry;
     this.surfaceRole = role;
     this.baseLumScale = baseLumScale;
+    this.baseWetSpecularity = options.wetSpecularity ?? presetConfig.wetSpecularity ?? 0.25;
+    this.baseWetPuddleReflect = options.wetPuddleReflect ?? presetConfig.wetPuddleReflect ?? 0.0;
     this.userData.usesSceneDepthOcclusion = true;
     this.lightRegistry.attachMaterial(this);
+    this.setWetnessBoost(this.lightRegistry.getGlobalPuddleWetness());
     this.lightRegistry.applyToUniforms(this.uniforms);
   }
 
@@ -1589,6 +1606,13 @@ export class AsciiSurfaceMaterial extends THREE.ShaderMaterial {
     if (typeof color === 'number') uCol.setHex(color);
     else uCol.copy(color);
     this.uniforms.uFogDensity.value = Math.max(0, density);
+  }
+
+  public setWetnessBoost(level: number): void {
+    if (this.surfaceRole !== 'scenery') return;
+    const w = Math.max(0, Math.min(1, level));
+    this.uniforms.uWetSpecularity.value = Math.min(1.18, this.baseWetSpecularity + w * 0.56);
+    this.uniforms.uWetPuddleReflect.value = Math.min(1.25, this.baseWetPuddleReflect + w * 0.78);
   }
 
   public setCameraFade(enabled: boolean, radius?: number): void {

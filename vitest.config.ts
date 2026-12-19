@@ -1,3 +1,4 @@
+import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { defineConfig } from 'vitest/config';
@@ -7,6 +8,15 @@ const nodeTestShimPath = path.resolve(rootDir, 'src/test/nodeTestVitestShim.ts')
 
 export default defineConfig({
   plugins: [
+    {
+      name: 'kuroji-glsl-raw-loader',
+      enforce: 'pre',
+      load(id) {
+        if (!id.endsWith('.glsl')) return null;
+        const source = fs.readFileSync(id, 'utf8');
+        return `export default ${JSON.stringify(source)};`;
+      },
+    },
     {
       name: 'kuroji-node-test-to-vitest-shim',
       enforce: 'pre',

@@ -21,7 +21,14 @@ import {
   pushWaterRipple,
 } from '../graphics/asciiMath';
 import { CylinderObstacle } from '../gameplay/player/PlayerMovement';
-import { BIOME_DEFINITIONS, BiomeId, createBiomeWeights } from './BiomeSystem';
+import {
+  ALL_BIOME_IDS,
+  BIOME_DEFINITIONS,
+  BiomeId,
+  createBiomeWeights,
+  sampleDesertOasisWeight,
+  sampleShadowForestVariant,
+} from './BiomeSystem';
 import {
   BellSpec,
   GateSpec,
@@ -30,12 +37,21 @@ import {
   buildChunkStructures,
 } from './BuildingGenerator';
 import {
+  CONTINENT_PORTS,
   OPEN_WORLD_CHUNK_SIZE,
   OPEN_WORLD_WATER_LEVEL,
   TerrainHeightfield,
   createTerrainSample,
 } from './TerrainHeightfield';
+import { CITY_LANDMARKS } from './city/CityDistrictPlanner';
+import { ImperialCityGenerator } from './city/ImperialCityGenerator';
 import { hash2DInt, mulberry32 } from './WorldSeed';
+import {
+  collectBoundedChunkCoords,
+  getCityReservationWeight,
+  isInsideChunkBounds,
+  worldToChunkIndex,
+} from './WorldLayout';
 import {
   MINIMAP_GRID_SIZE,
   clampOpenWorldActiveRadius,
@@ -330,6 +346,13 @@ const OPEN_WORLD_WATER_FRAG = /* glsl */ `
   uniform vec2 uPlayerFacing;
   uniform float uPlayerSpeed;
   uniform float uPlayerGlow;
+  uniform float uWindStrength;
+  uniform float uDayFactor;
+  uniform float uRainIntensity;
+  uniform vec3 uSunDir;
+  uniform vec3 uMoonDir;
+  uniform vec3 uSkyTopColor;
+  uniform vec3 uSkyHorizonColor;
 
   varying vec3 vWorldPos;
   varying float vWaterDepth;
@@ -386,16 +409,47 @@ const OPEN_WORLD_WATER_FRAG = /* glsl */ `
     // Discard water pixels strictly under dry banks so shallow foam hugs true shoreline contour
     if (vWaterDepth < -0.06) discard;
 
-    // 1. Strict Monospace Character Grid Quantization over Pure #000000 Black Mirror
+    // 1. Strict Monospace Character Grid Quantization over Depth-Graded Obsidian Mirror
     vec2 cellScale = vec2(7.6, 5.1);
     vec2 charGrid = vWorldPos.xz * cellScale;
     vec2 cellId = floor(charGrid);
     vec2 cellUv = fract(charGrid);
     vec2 cellWorldXZ = (cellId + 0.5) / cellScale;
 
-    float w1 = vnoise(cellWorldXZ * 0.52 + vec2(uTime * 0.24, uTime * 0.16));
-    float w2 = vnoise(cellWorldXZ * 1.25 - vec2(uTime * 0.18, -uTime * 0.26));
-    vec3 waterCol = vec3(0.0);
+    float windFlow = clamp(0.6 + uWindStrength * 0.45, 0.4, 2.0);
+    float w1 = vnoise(cellWorldXZ * 0.52 + vec2(uTime * 0.24 * windFlow, uTime * 0.18 * windFlow));
+    float w2 = vnoise(cellWorldXZ * 1.25 - vec2(uTime * 0.18 * windFlow, -uTime * 0.26));
+
+    // Economical depth tinting + Fresnel sky sheen (no planar Reflector cost on rivers/deltas/ocean)
+    float depthT = smoothstep(0.02, 1.85, max(0.0, vWaterDepth));
+    vec3 viewDir = normalize(cameraPosition - vWorldPos);
+    float fresnel = pow(1.0 - clamp(viewDir.y, 0.0, 1.0), 2.6);
+    vec3 shallowCol = vec3(0.04, 0.09, 0.11);
+    vec3 deepCol = vec3(0.008, 0.022, 0.045);
+    vec3 waterCol = mix(shallowCol, deepCol, depthT);
+
+    vec3 approxSky = mix(uSkyHorizonColor, uSkyTopColor, 0.45);
+    waterCol += approxSky * (0.14 + 0.30 * fresnel);
+
+    // Subtle directional current & surface swell ASCII glyphs (':', '-', '=', '~')
+    float flowWave = 0.5 + 0.5 * sin(cellId.x * 0.45 + cellId.y * 0.9 - uTime * (1.8 + windFlow * 0.7) + w1 * 4.5);
+    float currentVis = smoothstep(0.62, 0.94, flowWave) * (0.18 + 0.24 * w2 + 0.16 * fresnel);
+    if (currentVis > 0.08) {
+      float curIdx = currentVis > 0.36 ? 3.0 : currentVis > 0.22 ? 2.0 : 1.0;
+      float curMask = sampleWaterGlyph(curIdx, cellUv);
+      vec3 curTint = mix(vec3(0.14, 0.30, 0.40), vec3(0.32, 0.56, 0.72), fresnel);
+      waterCol = mix(waterCol, curTint, curMask * currentVis * 0.72);
+    }
+
+    // Approximate specular celestial shimmer (Sun during day, Moon at night)
+    vec3 activeLightDir = normalize(uDayFactor > 0.35 ? uSunDir : uMoonDir);
+    vec3 halfVec = normalize(activeLightDir + viewDir);
+    float specWave = pow(max(dot(normalize(vec3((w1 - 0.5) * 0.16, 1.0, (w2 - 0.5) * 0.16)), halfVec), 0.0), 42.0);
+    if (specWave > 0.14) {
+      float sGlyph = sampleWaterGlyph(specWave > 0.55 ? 9.0 : 4.0, cellUv);
+      vec3 sTint = uDayFactor > 0.35 ? vec3(1.0, 0.88, 0.58) : vec3(0.76, 0.90, 1.0);
+      waterCol += sTint * sGlyph * specWave * 0.58;
+    }
 
     // 1b. Inverted Vertical Character Reflection Directly Below Protagonist (H G X a e o + = - :)
     if (uPlayerPos.y > -50.0) {
@@ -463,9 +517,10 @@ const OPEN_WORLD_WATER_FRAG = /* glsl */ `
 
     float rA = evalRainRing(cellWorldXZ, 0.34, 0.44, 3.1);
     float rB = evalRainRing(cellWorldXZ + vec2(4.2, -3.1), 0.56, 0.56, 17.7);
-    float rainGlint = clamp((rA + rB * 0.75) * smoothstep(0.04, 0.35, vWaterDepth), 0.0, 1.0);
+    float rainBoost = 0.22 + uRainIntensity * 0.78;
+    float rainGlint = clamp((rA + rB * 0.75) * smoothstep(0.04, 0.35, vWaterDepth) * rainBoost, 0.0, 1.0);
 
-    float combinedRipples = clamp(footRippleEnergy * 1.45 + rainGlint * 0.22, 0.0, 1.0);
+    float combinedRipples = clamp(footRippleEnergy * 1.45 + rainGlint * 0.36, 0.0, 1.0);
     if (combinedRipples > 0.08) {
       float ripStep = floor(clamp(combinedRipples, 0.0, 0.99) * 5.0);
       float ripIdx = ripStep < 0.5 ? 1.0 : ripStep < 1.5 ? 2.0 : ripStep < 2.5 ? 3.0 : ripStep < 3.5 ? 9.0 : 10.0;
@@ -476,12 +531,12 @@ const OPEN_WORLD_WATER_FRAG = /* glsl */ `
 
     // 3. Narrow glyph-only shoreline edge where water meets terrain bank
     float shoreNoise = (w2 - 0.5) * 0.06;
-    float shoreBand = (1.0 - smoothstep(0.0, 0.12, vWaterDepth + shoreNoise)) * smoothstep(-0.04, 0.02, vWaterDepth);
+    float shoreBand = (1.0 - smoothstep(0.0, 0.16, vWaterDepth + shoreNoise)) * smoothstep(-0.04, 0.02, vWaterDepth);
     float shoreWave = 0.5 + 0.5 * sin(vWaterDepth * 30.0 - uTime * 2.2 + w1 * 3.8);
     float foam = shoreBand * smoothstep(0.45, 0.88, shoreWave);
     if (foam > 0.10) {
       float foamGlyph = sampleWaterGlyph(foam > 0.58 ? 2.0 : 1.0, cellUv);
-      waterCol = mix(waterCol, vec3(0.24, 0.38, 0.46), foam * foamGlyph * 0.42);
+      waterCol = mix(waterCol, vec3(0.32, 0.50, 0.58), foam * foamGlyph * 0.52);
     }
 
     float fogFactor = 1.0 - exp(-uFogDensity * uFogDensity * vViewDist * vViewDist);
@@ -533,6 +588,7 @@ export class OpenWorldChunkManager {
   private readonly rockMaterial: AsciiSurfaceMaterial;
   private readonly reedShrubMaterial: THREE.ShaderMaterial;
   private readonly cinematicProps: CinematicPropsSystem;
+  private readonly imperialCity: ImperialCityGenerator;
   private readonly pooledFountains: FountainSpec[] = [];
   private readonly pooledBraziers: BrazierSpec[] = [];
   private readonly pooledBanners: BannerSpec[] = [];
@@ -640,6 +696,13 @@ export class OpenWorldChunkManager {
         uPlayerFacing: { value: new THREE.Vector2(0, 1) },
         uPlayerSpeed: { value: 0 },
         uPlayerGlow: { value: 0 },
+        uWindStrength: { value: 1.0 },
+        uDayFactor: { value: 0.0 },
+        uRainIntensity: { value: 0.0 },
+        uSunDir: { value: new THREE.Vector3(0.45, 0.65, -0.55).normalize() },
+        uMoonDir: { value: new THREE.Vector3(-0.4, 0.68, 0.42).normalize() },
+        uSkyTopColor: { value: new THREE.Color(0x040914) },
+        uSkyHorizonColor: { value: new THREE.Color(0x0d1b2c) },
       },
     });
     this.rippleUniformVecs = this.waterMaterial.uniforms.uRipples.value as THREE.Vector4[];
@@ -770,6 +833,15 @@ export class OpenWorldChunkManager {
       maxBrazierLights: 0,
     });
     this.group.add(this.cinematicProps.group);
+
+    this.imperialCity = new ImperialCityGenerator({
+      planner: this.heightfield.cityDistricts,
+      roadNetwork: this.heightfield.cityRoads,
+      lightRegistry: this.lightRegistry,
+      surfaceBundle: this.surfaceBundle,
+      pbrTextures: this.pbrTextures,
+      isSoftwareGl: this.isSoftwareGl,
+    });
   }
 
   private rebuildCinematicProps(): void {
@@ -785,20 +857,20 @@ export class OpenWorldChunkManager {
   }
 
   /**
-   * Synchronously builds the initial 3×3 neighborhood around spawn so Frame 1 is complete.
+   * Synchronously builds the initial valid neighborhood around spawn (clamped to `[-48, 47]`)
+   * so Frame 1 is complete without ever requesting chunks outside the finite continent.
    */
   public warmInitialChunks(worldX: number, worldZ: number): void {
-    const cx = Math.floor(worldX / OPEN_WORLD_CHUNK_SIZE);
-    const cz = Math.floor(worldZ / OPEN_WORLD_CHUNK_SIZE);
+    const cx = worldToChunkIndex(worldX);
+    const cz = worldToChunkIndex(worldZ);
     this.lastCenterCx = cx;
     this.lastCenterCz = cz;
 
-    for (let dz = -this.activeRadius; dz <= this.activeRadius; dz++) {
-      for (let dx = -this.activeRadius; dx <= this.activeRadius; dx++) {
-        const key = `${cx + dx},${cz + dz}`;
-        if (!this.chunks.has(key)) {
-          this.buildAndAttachChunk(cx + dx, cz + dz, key);
-        }
+    const validWindow = collectBoundedChunkCoords(cx, cz, this.activeRadius);
+    for (let i = 0; i < validWindow.length; i++) {
+      const item = validWindow[i];
+      if (!this.chunks.has(item.key)) {
+        this.buildAndAttachChunk(item.cx, item.cz, item.key);
       }
     }
   }
@@ -836,8 +908,8 @@ export class OpenWorldChunkManager {
     }
     this.cinematicProps.update(dt, elapsedTime);
 
-    const cx = Math.floor(playerX / OPEN_WORLD_CHUNK_SIZE);
-    const cz = Math.floor(playerZ / OPEN_WORLD_CHUNK_SIZE);
+    const cx = worldToChunkIndex(playerX);
+    const cz = worldToChunkIndex(playerZ);
 
     if (cx !== this.lastCenterCx || cz !== this.lastCenterCz) {
       this.lastCenterCx = cx;
@@ -845,19 +917,23 @@ export class OpenWorldChunkManager {
       this.reconcileChunkGrid(cx, cz);
     }
 
-    // Amortized streaming: build at most 1 queued chunk per frame to guarantee 60 FPS smoothness
-    if (this.pendingBuildQueue.length > 0) {
+    // Amortized streaming: discard any invalid/out-of-bounds/stale queue entries cleanly
+    // and build at most 1 valid in-bounds chunk per frame to guarantee 60 FPS smoothness
+    let builtThisFrame = false;
+    while (this.pendingBuildQueue.length > 0 && !builtThisFrame) {
       const next = this.pendingBuildQueue.shift();
-      if (next) {
-        this.pendingKeys.delete(next.key);
-        if (
-          Math.abs(next.cx - cx) <= this.activeRadius &&
-          Math.abs(next.cz - cz) <= this.activeRadius &&
-          !this.chunks.has(next.key)
-        ) {
-          this.buildAndAttachChunk(next.cx, next.cz, next.key);
-        }
+      if (!next) break;
+      this.pendingKeys.delete(next.key);
+      if (
+        !isInsideChunkBounds(next.cx, next.cz) ||
+        Math.abs(next.cx - cx) > this.activeRadius ||
+        Math.abs(next.cz - cz) > this.activeRadius ||
+        this.chunks.has(next.key)
+      ) {
+        continue;
       }
+      this.buildAndAttachChunk(next.cx, next.cz, next.key);
+      builtThisFrame = true;
     }
 
     // Update Layer-2 foliage wind, animated property gates & swinging shrine bells
@@ -892,10 +968,11 @@ export class OpenWorldChunkManager {
   }
 
   private reconcileChunkGrid(centerCx: number, centerCz: number): void {
-    // Unload distant chunks strictly beyond activeRadius
+    // Unload chunks strictly beyond activeRadius or outside valid finite-world bounds [-48, 47]
     let unloadedAny = false;
     for (const [key, chunk] of this.chunks.entries()) {
       if (
+        !isInsideChunkBounds(chunk.chunkX, chunk.chunkZ) ||
         Math.abs(chunk.chunkX - centerCx) > this.activeRadius ||
         Math.abs(chunk.chunkZ - centerCz) > this.activeRadius
       ) {
@@ -908,22 +985,33 @@ export class OpenWorldChunkManager {
       this.rebuildCinematicProps();
     }
 
-    // Enqueue missing chunks sorted nearest-first around the player
-    const toAdd: Array<{ cx: number; cz: number; key: string; distSq: number }> = [];
-    for (let dz = -this.activeRadius; dz <= this.activeRadius; dz++) {
-      for (let dx = -this.activeRadius; dx <= this.activeRadius; dx++) {
-        const ncx = centerCx + dx;
-        const ncz = centerCz + dz;
-        const key = `${ncx},${ncz}`;
-        if (!this.chunks.has(key) && !this.pendingKeys.has(key)) {
-          toAdd.push({ cx: ncx, cz: ncz, key, distSq: dx * dx + dz * dz });
+    // Prune stale or out-of-bounds entries from pendingBuildQueue
+    if (this.pendingBuildQueue.length > 0) {
+      let writeIdx = 0;
+      for (let i = 0; i < this.pendingBuildQueue.length; i++) {
+        const entry = this.pendingBuildQueue[i];
+        const stillValid =
+          isInsideChunkBounds(entry.cx, entry.cz) &&
+          Math.abs(entry.cx - centerCx) <= this.activeRadius &&
+          Math.abs(entry.cz - centerCz) <= this.activeRadius &&
+          !this.chunks.has(entry.key);
+        if (stillValid) {
+          this.pendingBuildQueue[writeIdx++] = entry;
+        } else {
+          this.pendingKeys.delete(entry.key);
         }
       }
+      this.pendingBuildQueue.length = writeIdx;
     }
-    toAdd.sort((a, b) => a.distSq - b.distSq);
-    for (const item of toAdd) {
-      this.pendingKeys.add(item.key);
-      this.pendingBuildQueue.push({ cx: item.cx, cz: item.cz, key: item.key });
+
+    // Enqueue missing valid in-bounds chunks sorted nearest-first around the player
+    const validWindow = collectBoundedChunkCoords(centerCx, centerCz, this.activeRadius);
+    for (let i = 0; i < validWindow.length; i++) {
+      const item = validWindow[i];
+      if (!this.chunks.has(item.key) && !this.pendingKeys.has(item.key)) {
+        this.pendingKeys.add(item.key);
+        this.pendingBuildQueue.push({ cx: item.cx, cz: item.cz, key: item.key });
+      }
     }
   }
 
@@ -956,6 +1044,9 @@ export class OpenWorldChunkManager {
   }
 
   private buildAndAttachChunk(chunkX: number, chunkZ: number, key: string): void {
+    if (!isInsideChunkBounds(chunkX, chunkZ) || this.chunks.has(key)) {
+      return;
+    }
     const chunkGroup = new THREE.Group();
     const disposableGeometries: THREE.BufferGeometry[] = [];
     const instancedMeshes: THREE.InstancedMesh[] = [];
@@ -974,7 +1065,6 @@ export class OpenWorldChunkManager {
     const centerZ = minZ + size * 0.5;
 
     const centerSample = this.heightfield.sampleTerrain(centerX, centerZ);
-    const biomeDef = BIOME_DEFINITIONS[centerSample.biome];
 
     // 1. Zero-Seam Elevated PBR Terrain Mesh (24×24 subdivisions -> exact analytical world-space normals & UVs!)
     const segs = 24;
@@ -988,11 +1078,6 @@ export class OpenWorldChunkManager {
     const colorArray = new Float32Array(posAttr.count * 3);
     let hasWater = false;
 
-    const plainsDef = BIOME_DEFINITIONS.moonlit_plains;
-    const forestDef = BIOME_DEFINITIONS.shadow_forest;
-    const cliffsDef = BIOME_DEFINITIONS.highland_cliffs;
-    const wetlandsDef = BIOME_DEFINITIONS.misty_wetlands;
-
     for (let i = 0; i < posAttr.count; i++) {
       const vx = posAttr.getX(i);
       const vz = posAttr.getZ(i);
@@ -1000,87 +1085,162 @@ export class OpenWorldChunkManager {
       this.heightfield.sampleBiomeWeightsInto(vx, vz, _weightsScratch);
 
       posAttr.setY(i, sample.height);
-      // World-space finite-difference normal guarantees 0.000 normal discontinuity across chunk edges!
       normAttr.setXYZ(i, sample.normal.x, sample.normal.y, sample.normal.z);
-      // Continuous world-space UVs so PBR soil/moss/rock textures tile seamlessly across borders!
       uvAttr.setXY(i, vx * 0.14, vz * 0.14);
 
       if (sample.height < OPEN_WORLD_WATER_LEVEL) hasWater = true;
 
-      // Smooth continuous biome albedo blending across all 4 biomes
-      const wP = _weightsScratch.moonlit_plains;
-      const wF = _weightsScratch.shadow_forest;
-      const wC = _weightsScratch.highland_cliffs;
-      const wW = _weightsScratch.misty_wetlands;
+      // Smooth continuous biome albedo blending across ALL 8 canonical continent biomes
+      let r = 0;
+      let g = 0;
+      let b = 0;
+      let rockR = 0;
+      let rockG = 0;
+      let rockB = 0;
+      let accentR = 0;
+      let accentG = 0;
+      let accentB = 0;
+      for (let bi = 0; bi < ALL_BIOME_IDS.length; bi++) {
+        const bId = ALL_BIOME_IDS[bi];
+        const w = _weightsScratch[bId];
+        if (w <= 0.0005) continue;
+        const bDef = BIOME_DEFINITIONS[bId];
+        r += bDef.groundColor[0] * w;
+        g += bDef.groundColor[1] * w;
+        b += bDef.groundColor[2] * w;
+        rockR += bDef.slopeRockColor[0] * w;
+        rockG += bDef.slopeRockColor[1] * w;
+        rockB += bDef.slopeRockColor[2] * w;
+        accentR += bDef.surfaceAccentColor[0] * w;
+        accentG += bDef.surfaceAccentColor[1] * w;
+        accentB += bDef.surfaceAccentColor[2] * w;
+      }
+      r *= 1.15;
+      g *= 1.15;
+      b *= 1.15;
+      rockR *= 1.2;
+      rockG *= 1.2;
+      rockB *= 1.2;
 
-      let r =
-        (plainsDef.groundColor[0] * wP +
-          forestDef.groundColor[0] * wF +
-          cliffsDef.groundColor[0] * wC +
-          wetlandsDef.groundColor[0] * wW) *
-        1.15;
-      let g =
-        (plainsDef.groundColor[1] * wP +
-          forestDef.groundColor[1] * wF +
-          cliffsDef.groundColor[1] * wC +
-          wetlandsDef.groundColor[1] * wW) *
-        1.15;
-      let b =
-        (plainsDef.groundColor[2] * wP +
-          forestDef.groundColor[2] * wF +
-          cliffsDef.groundColor[2] * wC +
-          wetlandsDef.groundColor[2] * wW) *
-        1.15;
-
-      const rockR =
-        (plainsDef.slopeRockColor[0] * wP +
-          forestDef.slopeRockColor[0] * wF +
-          cliffsDef.slopeRockColor[0] * wC +
-          wetlandsDef.slopeRockColor[0] * wW) *
-        1.2;
-      const rockG =
-        (plainsDef.slopeRockColor[1] * wP +
-          forestDef.slopeRockColor[1] * wF +
-          cliffsDef.slopeRockColor[1] * wC +
-          wetlandsDef.slopeRockColor[1] * wW) *
-        1.2;
-      const rockB =
-        (plainsDef.slopeRockColor[2] * wP +
-          forestDef.slopeRockColor[2] * wF +
-          cliffsDef.slopeRockColor[2] * wC +
-          wetlandsDef.slopeRockColor[2] * wW) *
-        1.2;
+      const wCliffs = _weightsScratch.highland_cliffs + _weightsScratch.snowy_highlands * 0.35;
+      const wSnow = _weightsScratch.snowy_highlands;
+      const wForest = _weightsScratch.shadow_forest;
+      const wSavanna = _weightsScratch.savanna;
+      const wDesert = _weightsScratch.desert;
+      const wWetlands = _weightsScratch.misty_wetlands;
+      const wBeach = _weightsScratch.coastal_beach;
+      const capReserve = getCityReservationWeight(vx, vz);
+      const isCoreCapital =
+        capReserve > 0.25 && this.heightfield.cityDistricts.isInsideCity(vx, vz, -6);
 
       if (sample.isWater) {
-        // Shallow gravelly riverbed vs. dark submerged deep basin
-        const depthT = Math.min(1, sample.waterDepth / 1.1);
-        r = 0.14 + (0.06 - 0.14) * depthT;
-        g = 0.20 + (0.12 - 0.20) * depthT;
-        b = 0.24 + (0.19 - 0.24) * depthT;
+        const depthT = Math.min(1, sample.waterDepth / 1.4);
+        r = 0.14 + (0.04 - 0.14) * depthT;
+        g = 0.20 + (0.10 - 0.20) * depthT;
+        b = 0.24 + (0.17 - 0.24) * depthT;
       } else if (sample.padBlend > 0.72) {
-        // Leveled estate courtyard gravel/stone plaza
         const t = Math.min(1, (sample.padBlend - 0.72) / 0.24);
         r = r + (0.36 - r) * t;
         g = g + (0.41 - g) * t;
         b = b + (0.48 - b) * t;
-      } else {
-        // Damp shoreline pebble band just above water level
-        const shoreDist = sample.height - OPEN_WORLD_WATER_LEVEL;
-        if (shoreDist < 0.55) {
-          const shoreT = 1.0 - Math.max(0, shoreDist / 0.55);
-          r = r + (0.20 - r) * shoreT * 0.65;
-          g = g + (0.25 - g) * shoreT * 0.65;
-          b = b + (0.28 - b) * shoreT * 0.65;
+      } else if (
+        isCoreCapital &&
+        this.heightfield.cityDistricts.sampleParkWeight(vx, vz) <= 0.35 &&
+        !this.heightfield.isCapitalZenPark(vx, vz)
+      ) {
+        // Kuroji Imperial City urban ground tint beneath asphalt/sidewalks/buildings
+        if (sample.roadWeight > 0.55) {
+          const asphaltT = Math.min(1, (sample.roadWeight - 0.55) / 0.35) * capReserve;
+          r = r + (0.10 - r) * asphaltT;
+          g = g + (0.13 - g) * asphaltT;
+          b = b + (0.18 - b) * asphaltT;
+        } else if (sample.roadWeight > 0.18) {
+          const curbT = capReserve * 0.85;
+          r = r + (0.28 - r) * curbT;
+          g = g + (0.33 - g) * curbT;
+          b = b + (0.41 - b) * curbT;
+        } else {
+          r = r + (0.19 - r) * capReserve * 0.8;
+          g = g + (0.23 - g) * capReserve * 0.8;
+          b = b + (0.30 - b) * capReserve * 0.8;
         }
-        // Compacted warm earth/gravel trail along roadWeight
+      } else {
+        // Ecological sub-variant floor tint inside shadow_forest (bosques/bambuzais/clareiras)
+        if (wForest > 0.25) {
+          const variant = sampleShadowForestVariant(vx, vz, this.heightfield.seed);
+          const vMix = Math.min(1, (wForest - 0.25) / 0.5);
+          if (variant === 'bamboo_grove') {
+            r = r + (0.13 - r) * vMix * 0.55;
+            g = g + (0.27 - g) * vMix * 0.55;
+            b = b + (0.17 - b) * vMix * 0.55;
+          } else if (variant === 'temperate_woodland') {
+            r = r + (0.23 - r) * vMix * 0.52;
+            g = g + (0.22 - g) * vMix * 0.52;
+            b = b + (0.15 - b) * vMix * 0.52;
+          } else if (variant === 'sacred_clearing') {
+            r = r + (0.19 - r) * vMix * 0.55;
+            g = g + (0.31 - g) * vMix * 0.55;
+            b = b + (0.22 - b) * vMix * 0.55;
+          }
+        }
+        // Savanna reddish-ochre earth patches
+        if (wSavanna > 0.2) {
+          const soilPatch = 0.5 + 0.5 * Math.sin(vx * 0.055 + vz * 0.041);
+          const savMix = wSavanna * soilPatch * 0.42;
+          r = r + (accentR - r) * savMix;
+          g = g + (accentG - g) * savMix;
+          b = b + (accentB - b) * savMix;
+        }
+        // Desert sunlit dune crests & cool oasis moisture tint
+        if (wDesert > 0.2) {
+          const oasis = sampleDesertOasisWeight(vx, vz, this.heightfield.seed);
+          if (oasis > 0.08) {
+            const oMix = oasis * wDesert * 0.72;
+            r = r + (0.18 - r) * oMix;
+            g = g + (0.34 - g) * oMix;
+            b = b + (0.22 - b) * oMix;
+          } else {
+            const crest = Math.min(1, Math.max(0, (sample.height - 1.4) * 0.22));
+            const dMix = crest * wDesert * 0.55;
+            r = r + (accentR - r) * dMix;
+            g = g + (accentG - g) * dMix;
+            b = b + (accentB - b) * dMix;
+          }
+        }
+        // Accumulated snow on flatter slopes & higher elevations in snowy_highlands
+        if (wSnow > 0.12) {
+          const flatMask = Math.max(0, 1.0 - Math.max(0, sample.slope - 0.18) / 0.36);
+          const altMask = Math.min(1, Math.max(0, (sample.height - 0.2) * 0.26 + 0.45));
+          const snowCover = wSnow * flatMask * altMask;
+          r = r + (accentR - r) * snowCover * 0.85;
+          g = g + (accentG - g) * snowCover * 0.85;
+          b = b + (accentB - b) * snowCover * 0.85;
+        }
+        // Shoreline wet/dry sand & stylized foam edge (strongest in coastal_beach & wetlands)
+        const shoreDist = sample.height - OPEN_WORLD_WATER_LEVEL;
+        if (shoreDist < 0.85) {
+          const shoreT = 1.0 - Math.max(0, shoreDist / 0.85);
+          if (shoreDist < 0.14 && wBeach > 0.25) {
+            const foamT = (1.0 - Math.max(0, shoreDist / 0.14)) * wBeach * 0.58;
+            r = r + (0.72 - r) * foamT;
+            g = g + (0.80 - g) * foamT;
+            b = b + (0.86 - b) * foamT;
+          } else {
+            const sandR = 0.20 + wBeach * 0.24 - wWetlands * 0.08;
+            const sandG = 0.24 + wBeach * 0.15 - wWetlands * 0.06;
+            const sandB = 0.26 + wBeach * 0.01 - wWetlands * 0.05;
+            r = r + (sandR - r) * shoreT * 0.68;
+            g = g + (sandG - g) * shoreT * 0.68;
+            b = b + (sandB - b) * shoreT * 0.68;
+          }
+        }
         if (sample.roadWeight > 0.25 && shoreDist > 0.16) {
           const roadT = Math.min(1, (sample.roadWeight - 0.25) / 0.55);
           r = r + (0.44 - r) * roadT;
           g = g + (0.37 - g) * roadT;
           b = b + (0.30 - b) * roadT;
         }
-        // Steep rocky strata on ridges & highland cliff faces
-        const rockSlopeThreshold = 0.28 - wC * 0.08;
+        const rockSlopeThreshold = 0.28 - wCliffs * 0.08;
         if (sample.slope > rockSlopeThreshold) {
           const t = Math.min(1, (sample.slope - rockSlopeThreshold) / 0.30);
           r = r + (rockR - r) * t;
@@ -1089,9 +1249,9 @@ export class OpenWorldChunkManager {
         }
       }
 
-      colorArray[i * 3] = Math.min(1, r);
-      colorArray[i * 3 + 1] = Math.min(1, g);
-      colorArray[i * 3 + 2] = Math.min(1, b);
+      colorArray[i * 3] = Math.min(1, Math.max(0, r));
+      colorArray[i * 3 + 1] = Math.min(1, Math.max(0, g));
+      colorArray[i * 3 + 2] = Math.min(1, Math.max(0, b));
     }
 
     posAttr.needsUpdate = true;
@@ -1106,6 +1266,7 @@ export class OpenWorldChunkManager {
     chunkGroup.add(terrainMesh);
 
     // 2. Water Plane strictly instantiated ONLY on chunks containing submerged vertices (< waterLevel)
+    // Exclude vertices inside the Forest Mirror Lake basin because `ReflectiveWater` renders the planar mirror lake there.
     if (hasWater) {
       const wSegs = 20;
       const waterGeo = new THREE.PlaneGeometry(size, size, wSegs, wSegs);
@@ -1117,6 +1278,10 @@ export class OpenWorldChunkManager {
       for (let i = 0; i < wPos.count; i++) {
         const wx = wPos.getX(i);
         const wz = wPos.getZ(i);
+        if (this.heightfield.hydrology.isInsideMainLake(wx, wz, 0.6)) {
+          depthArray[i] = -1.0; // Discarded in fragment shader so organic ReflectiveWater renders cleanly
+          continue;
+        }
         const depth = OPEN_WORLD_WATER_LEVEL - this.heightfield.getHeight(wx, wz);
         depthArray[i] = depth;
         if (depth > 0) anyWaterVertBelow = true;
@@ -1183,10 +1348,47 @@ export class OpenWorldChunkManager {
     const allLanternSpecs: LanternSpec[] = structures.lanternSpecs.slice();
     const markers: ChunkRoadsideMarker[] = [];
 
-    // 3a-extra. Layer-3 Roadside Guiding Landmarks (1-2 lit stone lanterns or stone-ring campfires per chunk)
+    // 3a. Kuroji Imperial City per-chunk urban geometry (roads, sidewalks, buildings, landmarks)
+    const isCityChunk = this.heightfield.cityDistricts.intersectsChunk(chunkX, chunkZ);
+    if (isCityChunk) {
+      const cityResult = this.imperialCity.buildChunk(
+        chunkX,
+        chunkZ,
+        (x, z) => this.heightfield.getHeight(x, z),
+        'near'
+      );
+      if (cityResult) {
+        chunkGroup.add(cityResult.group);
+        for (let i = 0; i < cityResult.disposableGeometries.length; i++) {
+          disposableGeometries.push(cityResult.disposableGeometries[i]);
+        }
+        for (let i = 0; i < cityResult.instancedMeshes.length; i++) {
+          instancedMeshes.push(cityResult.instancedMeshes[i]);
+        }
+        for (let i = 0; i < cityResult.obstacles.length; i++) {
+          obstacles.push(cityResult.obstacles[i]);
+        }
+        for (let i = 0; i < cityResult.shadowCasters.length; i++) {
+          shadowCasters.push(cityResult.shadowCasters[i]);
+        }
+        for (let i = 0; i < cityResult.lanternPositions.length; i++) {
+          const lp = cityResult.lanternPositions[i];
+          allLanternSpecs.push({
+            id: `city_lamp_${chunkX}_${chunkZ}_${i}`,
+            x: lp.x,
+            y: lp.y,
+            z: lp.z,
+            lit: true,
+            propertyId: null,
+          });
+        }
+      }
+    }
+
+    // 3a-extra. Layer-3 Roadside Guiding Landmarks (wilderness chunks outside Kuroji Imperial City)
     const roadLanternMatrices: THREE.Matrix4[] = [];
     const campfireMatrices: THREE.Matrix4[] = [];
-    const targetMarkerCount = 1 + Math.floor(chunkRng() * 2);
+    const targetMarkerCount = isCityChunk ? 0 : 1 + Math.floor(chunkRng() * 2);
     for (let attempt = 0; attempt < 36 && markers.length < targetMarkerCount; attempt++) {
       const mx = minX + 4.0 + chunkRng() * (size - 8.0);
       const mz = minZ + 4.0 + chunkRng() * (size - 8.0);
@@ -1388,34 +1590,94 @@ export class OpenWorldChunkManager {
     let minCanopyY = Infinity;
     let maxCanopyY = -Infinity;
 
-    // Sample chunk center biome weights to compute blended prop budgets smoothly across borders
+    // Sample chunk center biome weights to compute blended prop budgets & foliage colors across all 8 biomes
     this.heightfield.sampleBiomeWeightsInto(centerX, centerZ, _weightsScratch);
-    const blendedTreeBudget = Math.round(
-      plainsDef.treeCount * _weightsScratch.moonlit_plains +
-        forestDef.treeCount * _weightsScratch.shadow_forest +
-        cliffsDef.treeCount * _weightsScratch.highland_cliffs +
-        wetlandsDef.treeCount * _weightsScratch.misty_wetlands
-    );
-    const blendedRockBudget = Math.round(
-      plainsDef.rockCount * _weightsScratch.moonlit_plains +
-        forestDef.rockCount * _weightsScratch.shadow_forest +
-        cliffsDef.rockCount * _weightsScratch.highland_cliffs +
-        wetlandsDef.rockCount * _weightsScratch.misty_wetlands
-    );
-    const blendedGrassBudget = Math.round(
-      plainsDef.grassTuftCount * _weightsScratch.moonlit_plains +
-        forestDef.grassTuftCount * _weightsScratch.shadow_forest +
-        cliffsDef.grassTuftCount * _weightsScratch.highland_cliffs +
-        wetlandsDef.grassTuftCount * _weightsScratch.misty_wetlands
-    );
+    const chunkDesertWeight = _weightsScratch.desert;
+    const chunkSavannaWeight = _weightsScratch.savanna;
+    const chunkSnowWeight = _weightsScratch.snowy_highlands;
+    let treeBudgetAcc = 0;
+    let rockBudgetAcc = 0;
+    let grassBudgetAcc = 0;
+    let shrubDensityAcc = 0;
+    let grassBaseR = 0;
+    let grassBaseG = 0;
+    let grassBaseB = 0;
+    let grassTipR = 0;
+    let grassTipG = 0;
+    let grassTipB = 0;
+    let canopyBaseR = 0;
+    let canopyBaseG = 0;
+    let canopyBaseB = 0;
+    let canopyTipR = 0;
+    let canopyTipG = 0;
+    let canopyTipB = 0;
+    let chunkShrubR = 0;
+    let chunkShrubG = 0;
+    let chunkShrubB = 0;
+    for (let bi = 0; bi < ALL_BIOME_IDS.length; bi++) {
+      const bId = ALL_BIOME_IDS[bi];
+      const w = _weightsScratch[bId];
+      if (w <= 0.0005) continue;
+      const bDef = BIOME_DEFINITIONS[bId];
+      treeBudgetAcc += bDef.treeCount * w;
+      rockBudgetAcc += bDef.rockCount * w;
+      grassBudgetAcc += bDef.grassTuftCount * w;
+      shrubDensityAcc += bDef.shrubDensity * w;
+      grassBaseR += ((bDef.grassBaseHex >> 16) & 255) * w;
+      grassBaseG += ((bDef.grassBaseHex >> 8) & 255) * w;
+      grassBaseB += (bDef.grassBaseHex & 255) * w;
+      grassTipR += ((bDef.grassTipHex >> 16) & 255) * w;
+      grassTipG += ((bDef.grassTipHex >> 8) & 255) * w;
+      grassTipB += (bDef.grassTipHex & 255) * w;
+      canopyBaseR += ((bDef.canopyBaseHex >> 16) & 255) * w;
+      canopyBaseG += ((bDef.canopyBaseHex >> 8) & 255) * w;
+      canopyBaseB += (bDef.canopyBaseHex & 255) * w;
+      canopyTipR += ((bDef.canopyTipHex >> 16) & 255) * w;
+      canopyTipG += ((bDef.canopyTipHex >> 8) & 255) * w;
+      canopyTipB += (bDef.canopyTipHex & 255) * w;
+      chunkShrubR += bDef.shrubColor[0] * w;
+      chunkShrubG += bDef.shrubColor[1] * w;
+      chunkShrubB += bDef.shrubColor[2] * w;
+    }
+    const blendedGrassBaseHex =
+      ((Math.round(grassBaseR) & 255) << 16) |
+      ((Math.round(grassBaseG) & 255) << 8) |
+      (Math.round(grassBaseB) & 255);
+    const blendedGrassTipHex =
+      ((Math.round(grassTipR) & 255) << 16) |
+      ((Math.round(grassTipG) & 255) << 8) |
+      (Math.round(grassTipB) & 255);
+    const blendedCanopyBaseHex =
+      ((Math.round(canopyBaseR) & 255) << 16) |
+      ((Math.round(canopyBaseG) & 255) << 8) |
+      (Math.round(canopyBaseB) & 255);
+    const blendedCanopyTipHex =
+      ((Math.round(canopyTipR) & 255) << 16) |
+      ((Math.round(canopyTipG) & 255) << 8) |
+      (Math.round(canopyTipB) & 255);
+    const blendedTreeBudget = Math.round(treeBudgetAcc);
+    const blendedRockBudget = Math.round(rockBudgetAcc);
+    const blendedGrassBudget = Math.round(grassBudgetAcc);
+    const chunkForestVariant = sampleShadowForestVariant(centerX, centerZ, this.heightfield.seed);
+    const hasWarmWoodlandTint =
+      _weightsScratch.shadow_forest > 0.45 && chunkForestVariant === 'temperate_woodland';
+    const finalCanopyTipHex = hasWarmWoodlandTint ? 0x9e6e58 : blendedCanopyTipHex;
 
-    const maxTrees = Math.max(4, blendedTreeBudget);
+    const maxTrees = Math.max(0, blendedTreeBudget);
     for (let i = 0; i < maxTrees * 3 && treeMatrices.length < maxTrees; i++) {
       const tx = minX + 2.5 + chunkRng() * (size - 5.0);
       const tz = minZ + 2.5 + chunkRng() * (size - 5.0);
-      // Keep spawn area, initial camera behind hero, and sightline to starter estate unobstructed
       if (Math.hypot(tx, tz - 3.5) < 12.0) continue;
       if (Math.hypot(tx - 6.0, tz + 6.0) < 6.5) continue;
+      // Inside Kuroji Imperial City only permit curated trees inside urban parks/gardens
+      if (
+        this.heightfield.cityDistricts.isInsideCity(tx, tz, -4) &&
+        this.heightfield.cityDistricts.sampleParkWeight(tx, tz) <= 0.35 &&
+        !this.heightfield.isCapitalZenPark(tx, tz)
+      ) {
+        continue;
+      }
+
       const sample = this.heightfield.sampleTerrainInto(tx, tz, _sampleScratch);
       if (
         sample.isWater ||
@@ -1428,25 +1690,46 @@ export class OpenWorldChunkManager {
         continue;
       }
 
-      // Smoothly modulate local tree spawn acceptance & vertical silhouette by local biome weights
       this.heightfield.sampleBiomeWeightsInto(tx, tz, _weightsScratch);
-      const localTreeAffinity =
-        (plainsDef.treeCount * _weightsScratch.moonlit_plains +
-          forestDef.treeCount * _weightsScratch.shadow_forest +
-          cliffsDef.treeCount * _weightsScratch.highland_cliffs +
-          wetlandsDef.treeCount * _weightsScratch.misty_wetlands) /
-        26.0;
+      let localTreeCount = 0;
+      let trunkHeightBias = 0;
+      let canopySpreadBias = 0;
+      for (let bi = 0; bi < ALL_BIOME_IDS.length; bi++) {
+        const bId = ALL_BIOME_IDS[bi];
+        const w = _weightsScratch[bId];
+        if (w <= 0.0005) continue;
+        localTreeCount += BIOME_DEFINITIONS[bId].treeCount * w;
+        trunkHeightBias += BIOME_DEFINITIONS[bId].trunkHeightScale * w;
+        canopySpreadBias += BIOME_DEFINITIONS[bId].canopySpreadScale * w;
+      }
+      // Inside desert, only allow sparse trees inside oasis pockets
+      if (_weightsScratch.desert > 0.55) {
+        const oasisW = sampleDesertOasisWeight(tx, tz, this.heightfield.seed);
+        if (oasisW < 0.25 && chunkRng() > 0.18) continue;
+      }
+      const localVariant =
+        _weightsScratch.shadow_forest > 0.4
+          ? sampleShadowForestVariant(tx, tz, this.heightfield.seed)
+          : 'dense_forest';
+      // Keep sunlit sacred clearings inside shadow_forest noticeably more open
+      if (_weightsScratch.shadow_forest > 0.45 && localVariant === 'sacred_clearing' && chunkRng() > 0.28) {
+        continue;
+      }
+      const localTreeAffinity = localTreeCount / 26.0;
       if (chunkRng() > Math.min(1, localTreeAffinity * 1.15 + 0.14)) continue;
 
-      const trunkHeightBias =
-        plainsDef.trunkHeightScale * _weightsScratch.moonlit_plains +
-        forestDef.trunkHeightScale * _weightsScratch.shadow_forest +
-        cliffsDef.trunkHeightScale * _weightsScratch.highland_cliffs +
-        wetlandsDef.trunkHeightScale * _weightsScratch.misty_wetlands;
-      const isBambooLike = _weightsScratch.shadow_forest > 0.45 && chunkRng() < 0.55;
+      const isBambooLike =
+        (_weightsScratch.shadow_forest > 0.45 && localVariant === 'bamboo_grove') ||
+        (_weightsScratch.shadow_forest > 0.45 && chunkRng() < 0.35);
+      const isConifer = _weightsScratch.snowy_highlands > 0.42;
 
-      const scaleY = (0.78 + chunkRng() * 0.62) * trunkHeightBias * (isBambooLike ? 1.14 : 1.0);
-      const scaleXZ = (0.78 + chunkRng() * 0.42) * (isBambooLike ? 0.68 : 1.0);
+      const scaleY =
+        (0.78 + chunkRng() * 0.62) *
+        trunkHeightBias *
+        (isBambooLike ? 1.24 : isConifer ? 1.16 : 1.0);
+      const scaleXZ =
+        (0.78 + chunkRng() * 0.42) *
+        (isBambooLike ? 0.58 : isConifer ? 0.82 : 1.0);
       _dummy.position.set(tx, sample.height - 0.16, tz);
       _dummy.rotation.set(
         (chunkRng() - 0.5) * 0.08,
@@ -1461,7 +1744,7 @@ export class OpenWorldChunkManager {
       shadowCasters.push({
         x: tx,
         z: tz,
-        radius: 2.0 * Math.max(0.75, scaleXZ),
+        radius: 2.0 * Math.max(0.75, scaleXZ) * canopySpreadBias,
         opacity: 0.60,
         height: 4.35 * scaleY,
       });
@@ -1471,21 +1754,22 @@ export class OpenWorldChunkManager {
       minCanopyY = Math.min(minCanopyY, midY - 0.45);
       maxCanopyY = Math.max(maxCanopyY, topY + 0.55);
 
+      const spreadR = canopySpreadBias * (isBambooLike ? 0.72 : 1.0);
       canopyPads.push({
         x: tx,
         y: topY,
         z: tz,
-        rx: 1.48 * Math.max(0.75, scaleXZ),
-        ry: 0.48 * scaleY,
-        rz: 1.48 * Math.max(0.75, scaleXZ),
+        rx: (isConifer ? 0.85 : 1.48) * Math.max(0.75, scaleXZ) * spreadR,
+        ry: (isConifer ? 0.72 : 0.48) * scaleY,
+        rz: (isConifer ? 0.85 : 1.48) * Math.max(0.75, scaleXZ) * spreadR,
       });
       canopyPads.push({
-        x: tx + (chunkRng() - 0.5) * 1.15,
+        x: tx + (chunkRng() - 0.5) * (isConifer ? 0.25 : 1.15),
         y: midY,
-        z: tz + (chunkRng() - 0.5) * 1.15,
-        rx: 1.78 * Math.max(0.75, scaleXZ),
-        ry: 0.42 * scaleY,
-        rz: 1.78 * Math.max(0.75, scaleXZ),
+        z: tz + (chunkRng() - 0.5) * (isConifer ? 0.25 : 1.15),
+        rx: (isConifer ? 1.55 : 1.78) * Math.max(0.75, scaleXZ) * spreadR,
+        ry: (isConifer ? 0.56 : 0.42) * scaleY,
+        rz: (isConifer ? 1.55 : 1.78) * Math.max(0.75, scaleXZ) * spreadR,
       });
     }
 
@@ -1501,12 +1785,19 @@ export class OpenWorldChunkManager {
       instancedMeshes.push(trunkMesh);
     }
 
-    // Biome rocks: craggy tall outcrops in highland_cliffs, mossy boulders in shadow_forest, sparse stones in plains
-    const maxRocks = Math.max(5, blendedRockBudget);
+    // Biome rocks across all 10 biomes (skip inner capital street grid)
+    const maxRocks = Math.max(2, blendedRockBudget);
     for (let i = 0; i < maxRocks * 2 && rockMatrices.length < maxRocks; i++) {
       const rx = minX + 2.0 + chunkRng() * (size - 4.0);
       const rz = minZ + 2.0 + chunkRng() * (size - 4.0);
       if (Math.hypot(rx, rz - 2) < 4.5) continue;
+      if (
+        this.heightfield.cityDistricts.isInsideCity(rx, rz, -4) &&
+        this.heightfield.cityDistricts.sampleParkWeight(rx, rz) <= 0.4 &&
+        !this.heightfield.isCapitalZenPark(rx, rz)
+      ) {
+        continue;
+      }
       const sample = this.heightfield.sampleTerrainInto(rx, rz, _sampleScratch);
       if (
         sample.isDeepWater ||
@@ -1518,15 +1809,16 @@ export class OpenWorldChunkManager {
       }
 
       this.heightfield.sampleBiomeWeightsInto(rx, rz, _weightsScratch);
-      const rockBias =
-        plainsDef.rockScaleBias * _weightsScratch.moonlit_plains +
-        forestDef.rockScaleBias * _weightsScratch.shadow_forest +
-        cliffsDef.rockScaleBias * _weightsScratch.highland_cliffs +
-        wetlandsDef.rockScaleBias * _weightsScratch.misty_wetlands;
+      let rockBias = 0;
+      for (let bi = 0; bi < ALL_BIOME_IDS.length; bi++) {
+        const bId = ALL_BIOME_IDS[bi];
+        const w = _weightsScratch[bId];
+        if (w <= 0.0005) continue;
+        rockBias += BIOME_DEFINITIONS[bId].rockScaleBias * w;
+      }
 
       const isShallowSteppingStone = sample.isShallowWater && sample.waterDepth <= 0.55;
       if (isShallowSteppingStone) {
-        // Low flat stepping stone protruding gently above shallow river surface (non-blocking)
         const flatS = 0.65 + chunkRng() * 0.45;
         _dummy.position.set(rx, OPEN_WORLD_WATER_LEVEL - 0.04, rz);
         _dummy.rotation.set(0, chunkRng() * Math.PI * 2, 0);
@@ -1536,13 +1828,16 @@ export class OpenWorldChunkManager {
         rockIsMossy.push(true);
       } else {
         const s = (0.55 + chunkRng() * 1.05) * rockBias;
-        const heightScale = _weightsScratch.highland_cliffs > 0.4 ? 1.15 : 0.68;
+        const heightScale =
+          _weightsScratch.highland_cliffs > 0.35 || _weightsScratch.desert > 0.4 ? 1.18 : 0.68;
         _dummy.position.set(rx, sample.height + s * 0.14, rz);
         _dummy.rotation.set(chunkRng() * Math.PI, chunkRng() * Math.PI, chunkRng() * Math.PI);
         _dummy.scale.set(s * (0.9 + chunkRng() * 0.4), s * heightScale, s * (0.9 + chunkRng() * 0.4));
         _dummy.updateMatrix();
         rockMatrices.push(_dummy.matrix.clone());
-        rockIsMossy.push(_weightsScratch.shadow_forest > 0.38 || _weightsScratch.misty_wetlands > 0.38);
+        rockIsMossy.push(
+          _weightsScratch.shadow_forest > 0.38 || _weightsScratch.misty_wetlands > 0.38
+        );
         obstacles.push({ x: rx, z: rz, radius: s * 0.68 });
         if (s > 0.72) {
           shadowCasters.push({
@@ -1579,12 +1874,20 @@ export class OpenWorldChunkManager {
     if (rockMatrices.length > 0) {
       const rockMesh = new THREE.InstancedMesh(this.rockGeo, this.rockMaterial, rockMatrices.length);
       rockMesh.userData.skipNormalPass = true;
+      const isWarmArid = chunkDesertWeight + chunkSavannaWeight > 0.48;
+      const isFrosty = chunkSnowWeight > 0.42;
       for (let i = 0; i < rockMatrices.length; i++) {
         rockMesh.setMatrixAt(i, rockMatrices[i]);
         const shade = 0.78 + (i % 5) * 0.08;
         if (rockIsMossy[i]) {
           // Mossy forest / wetland stone tint
           _tmpColor.setRGB(shade * 0.86, shade * 1.06, shade * 0.98);
+        } else if (isWarmArid) {
+          // Warm terracotta / ochre desert & savanna rock tint
+          _tmpColor.setRGB(shade * 1.12, shade * 0.88, shade * 0.72);
+        } else if (isFrosty) {
+          // Cold frosted alpine granite tint
+          _tmpColor.setRGB(shade * 0.96, shade * 1.06, shade * 1.18);
         } else {
           // Crisp nocturnal highland granite tint
           _tmpColor.setRGB(shade * 0.96, shade * 1.02, shade * 1.12);
@@ -1607,6 +1910,13 @@ export class OpenWorldChunkManager {
       for (let gx = minX + 1.0; gx < maxX - 0.9 && reedShrubMatrices.length < maxReedShrubs; gx += reedStep) {
         const jx = gx + (chunkRng() - 0.5) * 1.5;
         const jz = gz + (chunkRng() - 0.5) * 1.5;
+        if (
+          this.heightfield.cityDistricts.isInsideCity(jx, jz, -4) &&
+          this.heightfield.cityDistricts.sampleParkWeight(jx, jz) <= 0.35 &&
+          !this.heightfield.isCapitalZenPark(jx, jz)
+        ) {
+          continue;
+        }
         const s = this.heightfield.sampleTerrainInto(jx, jz, _sampleScratch);
         if (s.padBlend > 0.35 || s.propertyId !== null) continue;
 
@@ -1627,7 +1937,11 @@ export class OpenWorldChunkManager {
           s.slope < 0.42;
 
         if (!isRiverbankReed && !isRoadsideShrub && !isMeadowFlora) continue;
-        const spawnProb = isRiverbankReed ? 0.78 : isRoadsideShrub ? 0.55 : 0.42;
+        const spawnProb = isRiverbankReed
+          ? 0.78
+          : isRoadsideShrub
+            ? Math.min(0.85, 0.32 + shrubDensityAcc * 0.55)
+            : Math.min(0.75, 0.14 + shrubDensityAcc * 0.65);
         if (chunkRng() > spawnProb) continue;
 
         const isBlossom = isMeadowFlora && chunkRng() > 0.46;
@@ -1663,16 +1977,20 @@ export class OpenWorldChunkManager {
           // Luminous river-bank jade/teal reeds
           _tmpColor.setRGB(0.24 * v, 0.56 * v, 0.48 * v);
         } else if (kind === 2) {
-          // Vibrant wildflower cluster hues (sakura pink, marigold, bellflower, spider-lily, jasmine)
+          // Vibrant wildflower cluster hues (muted slightly in arid/snowy biomes)
           const palettePick = i % 5;
-          if (palettePick === 0) _tmpColor.setRGB(0.92 * v, 0.48 * v, 0.66 * v);
+          if (chunkDesertWeight > 0.45) {
+            _tmpColor.setRGB(0.62 * v, 0.54 * v, 0.28 * v);
+          } else if (chunkSnowWeight > 0.45) {
+            _tmpColor.setRGB(0.72 * v, 0.84 * v, 0.94 * v);
+          } else if (palettePick === 0) _tmpColor.setRGB(0.92 * v, 0.48 * v, 0.66 * v);
           else if (palettePick === 1) _tmpColor.setRGB(0.94 * v, 0.74 * v, 0.24 * v);
           else if (palettePick === 2) _tmpColor.setRGB(0.46 * v, 0.74 * v, 0.96 * v);
           else if (palettePick === 3) _tmpColor.setRGB(0.92 * v, 0.36 * v, 0.32 * v);
           else _tmpColor.setRGB(0.88 * v, 0.94 * v, 0.84 * v);
         } else {
-          // Lush meadow fern & moss shrubs
-          _tmpColor.setRGB(0.32 * v, 0.62 * v, 0.36 * v);
+          // Blended biome fern/shrub/xerophyte/coastal flora tint
+          _tmpColor.setRGB(chunkShrubR * v, chunkShrubG * v, chunkShrubB * v);
         }
         reedMesh.setColorAt(i, _tmpColor);
       }
@@ -1683,10 +2001,10 @@ export class OpenWorldChunkManager {
       instancedMeshes.push(reedMesh);
     }
 
-    // 4c. Layer-2 Trail Stepping Stones along road centerlines (roadWeight > 0.55, spacing 1.8m–2.4m)
+    // 4c. Layer-2 Trail Stepping Stones along rural road centerlines (skip urban city chunks)
     const trailStoneMatrices: THREE.Matrix4[] = [];
     const trailStep = 2.1;
-    for (let gz = minZ + 1.0; gz < maxZ - 1.0; gz += trailStep) {
+    for (let gz = minZ + 1.0; !isCityChunk && gz < maxZ - 1.0; gz += trailStep) {
       for (let gx = minX + 1.0; gx < maxX - 1.0; gx += trailStep) {
         const jx = gx + (chunkRng() - 0.5) * 0.55;
         const jz = gz + (chunkRng() - 0.5) * 0.55;
@@ -1733,7 +2051,7 @@ export class OpenWorldChunkManager {
       instancedMeshes.push(trailStoneMesh);
     }
 
-    // 5. Layer-1 Local Chunk 3D Overlapping `I` Grass Field strictly cleared of roads, courtyards & water
+    // 5. Layer-1 Local Chunk 3D Overlapping `I` Grass Field strictly cleared of roads, courtyards, water & paved capital streets
     const chunkGrassCount = this.isSoftwareGl
       ? Math.round(blendedGrassBudget * 2.4)
       : Math.round(blendedGrassBudget * 5.0);
@@ -1744,12 +2062,18 @@ export class OpenWorldChunkManager {
       seed: hash2DInt(chunkX, chunkZ, (this.heightfield.seed + 5511) | 0),
       areaBounds: { minX: minX + 0.5, maxX: maxX - 0.5, minZ: minZ + 0.5, maxZ: maxZ - 0.5 },
       maxDrawDistance: 150.0,
-      baseColorHex: biomeDef.grassBaseHex,
-      tipColorHex: biomeDef.grassTipHex,
+      baseColorHex: blendedGrassBaseHex,
+      tipColorHex: blendedGrassTipHex,
       getHeight: (x, z) => this.heightfield.getHeight(x, z),
       isExcluded: (x, z) => {
+        if (
+          this.heightfield.cityDistricts.isInsideCity(x, z, -4) &&
+          this.heightfield.cityDistricts.sampleParkWeight(x, z) <= 0.35 &&
+          !this.heightfield.isCapitalZenPark(x, z)
+        ) {
+          return true;
+        }
         const s = this.heightfield.sampleTerrainInto(x, z, _sampleScratch);
-        // Allow riverbank reeds/grass slightly closer to shallow riverbanks in misty_wetlands
         const minWaterClearance = s.biome === 'misty_wetlands' ? 0.04 : 0.18;
         return (
           s.isWater ||
@@ -1775,8 +2099,8 @@ export class OpenWorldChunkManager {
         seed: hash2DInt(chunkX, chunkZ, (this.heightfield.seed + 9923) | 0),
         minHeightY: Number.isFinite(minCanopyY) ? minCanopyY : 2.0,
         heightSpanY: Math.max(1.5, maxCanopyY - minCanopyY),
-        baseColorHex: biomeDef.canopyBaseHex,
-        tipColorHex: biomeDef.canopyTipHex,
+        baseColorHex: blendedCanopyBaseHex,
+        tipColorHex: finalCanopyTipHex,
         glyphScale: 0.42,
         maxDrawDistance: 105.0,
       });
@@ -2263,6 +2587,47 @@ export class OpenWorldChunkManager {
       }
     }
 
+    // Continental landmarks: Kuroji Imperial City landmarks, Forest Mirror Lake, Ports & Bridges within view radius
+    if (playerX * playerX + playerZ * playerZ <= structLimitSq) {
+      this.pushMinimapStructure(0, 0, 'imperial_capital', 'Capital Imperial');
+    }
+    for (let i = 0; i < CITY_LANDMARKS.length; i++) {
+      const lm = CITY_LANDMARKS[i];
+      const dx = lm.x - playerX;
+      const dz = lm.z - playerZ;
+      if (dx * dx + dz * dz <= structLimitSq) {
+        this.pushMinimapStructure(lm.x, lm.z, lm.id, lm.name);
+      }
+    }
+    const mainLake = this.heightfield.hydrology.mainLake;
+    const lakeDx = mainLake.centerX - playerX;
+    const lakeDz = mainLake.centerZ - playerZ;
+    if (lakeDx * lakeDx + lakeDz * lakeDz <= structLimitSq) {
+      this.pushMinimapStructure(
+        mainLake.centerX,
+        mainLake.centerZ,
+        'mirror_lake',
+        'Lago Espelho'
+      );
+    }
+    for (let i = 0; i < CONTINENT_PORTS.length; i++) {
+      const p = CONTINENT_PORTS[i];
+      const dx = p.x - playerX;
+      const dz = p.z - playerZ;
+      if (dx * dx + dz * dz <= structLimitSq) {
+        this.pushMinimapStructure(p.x, p.z, 'harbor_port', p.name);
+      }
+    }
+    const hydroBridges = this.heightfield.hydrology.getBridges();
+    for (let i = 0; i < hydroBridges.length; i++) {
+      const b = hydroBridges[i];
+      const dx = b.x - playerX;
+      const dz = b.z - playerZ;
+      if (dx * dx + dz * dz <= structLimitSq) {
+        this.pushMinimapStructure(b.x, b.z, 'river_crossing', b.name);
+      }
+    }
+
     if (this.markedLandmark) {
       this.pushMinimapLandmark(this.markedLandmark.x, this.markedLandmark.z, 'marked');
     }
@@ -2273,14 +2638,35 @@ export class OpenWorldChunkManager {
     return this.minimapSnapshotScratch;
   }
 
+  public setWaterEnvironmentState(
+    sunDir: THREE.Vector3,
+    moonDir: THREE.Vector3,
+    dayFactor: number,
+    rainIntensity: number,
+    skyTopColor: THREE.Color,
+    skyHorizonColor: THREE.Color
+  ): void {
+    (this.waterMaterial.uniforms.uSunDir.value as THREE.Vector3).copy(sunDir);
+    (this.waterMaterial.uniforms.uMoonDir.value as THREE.Vector3).copy(moonDir);
+    this.waterMaterial.uniforms.uDayFactor.value = Math.max(0, Math.min(1, dayFactor));
+    this.waterMaterial.uniforms.uRainIntensity.value = Math.max(0, Math.min(1, rainIntensity));
+    (this.waterMaterial.uniforms.uSkyTopColor.value as THREE.Color).copy(skyTopColor);
+    (this.waterMaterial.uniforms.uSkyHorizonColor.value as THREE.Color).copy(skyHorizonColor);
+  }
+
   public setWindIntensity(intensity: number): void {
     this.windIntensity = Math.max(0, Math.min(3.0, intensity));
+    this.waterMaterial.uniforms.uWindStrength.value = this.windIntensity;
     this.reedShrubMaterial.uniforms.uWindStrength.value = this.windIntensity;
     this.cinematicProps.setWindStrength(this.windIntensity * 0.72);
     for (const chunk of this.chunks.values()) {
       chunk.grassField?.setWindIntensity(this.windIntensity);
       chunk.canopyCloud?.setWindIntensity(this.windIntensity);
     }
+  }
+
+  public setCityArtificialLightLevel(level: number): void {
+    this.imperialCity.setArtificialLightLevel(level);
   }
 
   public setWireframe(wireframe: boolean): void {
@@ -2292,6 +2678,7 @@ export class OpenWorldChunkManager {
     this.roofSlateMaterial.wireframe = wireframe;
     this.emissiveFx.setWireframe(wireframe);
     this.cinematicProps.setWireframe(wireframe);
+    this.imperialCity.setWireframe(wireframe);
     this.barkMaterial.wireframe = wireframe;
     this.rockMaterial.wireframe = wireframe;
     this.reedShrubMaterial.wireframe = wireframe;
@@ -2303,6 +2690,27 @@ export class OpenWorldChunkManager {
 
   public getBiomeAt(worldX: number, worldZ: number): BiomeId {
     return this.heightfield.sampleTerrainInto(worldX, worldZ, this.terrainSampleScratch).biome;
+  }
+
+  public getLoadedChunkKeys(): string[] {
+    return Array.from(this.chunks.keys());
+  }
+
+  public forEachLoadedChunk(
+    cb: (key: string, chunkX: number, chunkZ: number) => void
+  ): void {
+    for (const chunk of this.chunks.values()) {
+      cb(chunk.key, chunk.chunkX, chunk.chunkZ);
+    }
+  }
+
+  public setLanternEmissiveFactor(factor: number): void {
+    const clamped = Math.max(0, Math.min(1, factor));
+    this.lanternLitMaterial.emissiveIntensity = 0.25 + clamped * 2.15;
+  }
+
+  public getPendingQueueLength(): number {
+    return this.pendingBuildQueue.length;
   }
 
   public triggerWaterRipple(
@@ -2374,6 +2782,7 @@ export class OpenWorldChunkManager {
     this.roofSlateMaterial.dispose();
     this.emissiveFx.dispose();
     this.cinematicProps.dispose();
+    this.imperialCity.dispose();
     this.lanternLitMaterial.dispose();
     this.lanternUnlitMaterial.dispose();
     this.bellBronzeMaterial.dispose();

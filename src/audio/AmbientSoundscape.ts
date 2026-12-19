@@ -8,6 +8,10 @@ export interface AmbientSoundscapeState {
   biome: BiomeId;
   nearProperty: boolean;
   nearestWater: { dist: number; x: number; z: number } | null;
+  dayFactor?: number;
+  isStorming?: boolean;
+  coastalProximity?: number;
+  inCapital?: boolean;
 }
 
 const PENTATONIC_CHIME_HZ = [1046.5, 1174.66, 1318.51, 1567.98, 1760.0, 2093.0];
@@ -15,11 +19,11 @@ const PENTATONIC_CHIME_HZ = [1046.5, 1174.66, 1318.51, 1567.98, 1760.0, 2093.0];
 /**
  * Dynamic Biome & Weather Procedural Soundscape (100% Web Audio API):
  * - Ambient Background Hum: Warm nocturnal sub-harmonic drone bed (A1 55Hz + E2 82.4Hz + slow LFO)
- *   modulated dynamically by biome, altitude, and shrine/property proximity.
- * - Wind layer: Pink noise through a bandpass filter modulated by `windSpeed` & altitude `Y`.
- * - Rain layer: High-band filtered hiss + subtle stochastic raindrop micro-clicks tracking `rainIntensity`.
- * - Biome ambience: Pulsing nocturnal crickets (forest/valley), spatial water murmur (`PannerNode`)
- *   near valley lakes/rivers, and sparse pentatonic *furin* wind chimes near shrines/properties.
+ *   shifting seamlessly to subtle urban cyberpunk resonance inside the reserved capital (`inCapital`).
+ * - Wind layer: Pink noise through a bandpass filter modulated by `windSpeed`, snow/desert biome & altitude `Y`.
+ * - Rain & Storm layer: High-band filtered hiss, stochastic raindrop micro-clicks, and synthesized rolling thunderclaps.
+ * - Spatial Water & Surf: Coastal wave swells at beaches/ports + spatial water murmur near Mirror Lake & streams.
+ * - Biome ambience: Nocturnal crickets (hushed at bright noon / snow / desert / capital) + pentatonic *furin* chimes.
  */
 export class AmbientSoundscape {
   private readonly engine: ProceduralAudioEngine;
@@ -40,7 +44,7 @@ export class AmbientSoundscape {
   private waterPanner: PannerNode | null = null;
   private waterGain: GainNode | null = null;
 
-  // Nocturnal ambient background hum bed
+  // Nocturnal ambient / cyberpunk urban background hum bed
   private humOscLow: OscillatorNode | null = null;
   private humOscFifth: OscillatorNode | null = null;
   private humLfo: OscillatorNode | null = null;
@@ -62,6 +66,47 @@ export class AmbientSoundscape {
 
   public isInitialized(): boolean {
     return this.initialized;
+  }
+
+  /**
+   * Triggers a synthesized rolling thunderclap (sharp initial crack + deep lowpass rumble decay).
+   */
+  public triggerThunderClap(intensity = 1.0): void {
+    if (this.disposed || !this.engine.isReady()) return;
+    const ctx = this.engine.getContext();
+    const bus = this.engine.getAmbientBus();
+    const pink = this.engine.getPinkNoiseBuffer();
+    if (!ctx || !bus || !pink) return;
+
+    const now = ctx.currentTime;
+    const clamped = Math.max(0.25, Math.min(1.5, intensity));
+
+    const noise = ctx.createBufferSource();
+    noise.buffer = pink;
+    noise.loop = true;
+
+    const lp = ctx.createBiquadFilter();
+    lp.type = 'lowpass';
+    lp.frequency.setValueAtTime(620, now);
+    lp.frequency.exponentialRampToValueAtTime(95, now + 2.4);
+    lp.Q.value = 1.1;
+
+    const gain = ctx.createGain();
+    gain.gain.setValueAtTime(0.0001, now);
+    gain.gain.linearRampToValueAtTime(0.26 * clamped, now + 0.06);
+    gain.gain.exponentialRampToValueAtTime(0.11 * clamped, now + 0.55);
+    gain.gain.exponentialRampToValueAtTime(0.0001, now + 2.9);
+
+    noise.connect(lp);
+    lp.connect(gain);
+    gain.connect(bus);
+    noise.onended = () => {
+      noise.disconnect();
+      lp.disconnect();
+      gain.disconnect();
+    };
+    noise.start(now);
+    noise.stop(now + 3.0);
   }
 
   private startBeds(): void {
@@ -92,7 +137,7 @@ export class AmbientSoundscape {
     this.windGain.connect(ambientBus);
     this.windSource.start();
 
-    // 2. Nocturnal Rain Bed (High-bandpass filtered noise)
+    // 2. Rain / Storm Bed (High-bandpass filtered noise)
     this.rainSource = ctx.createBufferSource();
     this.rainSource.buffer = white;
     this.rainSource.loop = true;
@@ -110,7 +155,7 @@ export class AmbientSoundscape {
     this.rainGain.connect(ambientBus);
     this.rainSource.start();
 
-    // 3. Spatial Valley Water Murmur (Bandpass Pink Noise via 3D PannerNode)
+    // 3. Spatial Valley Water / Coastal Surf Murmur (Bandpass Pink Noise via 3D PannerNode)
     this.waterSource = ctx.createBufferSource();
     this.waterSource.buffer = pink;
     this.waterSource.loop = true;
@@ -133,7 +178,7 @@ export class AmbientSoundscape {
     }
     this.waterSource.start();
 
-    // 4. Nocturnal Ambient Background Hum (Warm dual-harmonic lowpass drone + slow breathing LFO)
+    // 4. Nocturnal / Urban Cyberpunk Ambient Background Hum
     this.humOscLow = ctx.createOscillator();
     this.humOscLow.type = 'sine';
     this.humOscLow.frequency.value = 55.0; // A1 grounded shrine resonance
@@ -178,40 +223,70 @@ export class AmbientSoundscape {
     if (!ctx) return;
     const now = ctx.currentTime;
 
-    // 1. Modulate Wind filter frequency & gain by windSpeed + player altitude Y + gentle gust LFO
+    const isCapital = Boolean(state.inCapital);
+    const isSnow = state.biome === 'snowy_highlands' || state.biome === 'highland_cliffs';
+    const isDesert = state.biome === 'desert' || state.biome === 'savanna';
+    const isBeach = state.biome === 'coastal_beach';
+    const dayFactor = state.dayFactor ?? 0.25;
+
+    // 1. Modulate Wind filter frequency & gain by windSpeed + biome + altitude Y + gust LFO
     const altBoost = Math.max(0, Math.min(1, state.altitudeY / 7.5));
     const gust = 0.85 + 0.25 * Math.sin(elapsedTime * 0.42) + 0.12 * Math.sin(elapsedTime * 1.17);
-    const windFreq = 185 + state.windSpeed * 165 + altBoost * 190 + gust * 45;
-    const windVol = Math.min(0.42, (0.06 + state.windSpeed * 0.095 + altBoost * 0.08) * gust);
-    this.windFilter?.frequency.setTargetAtTime(windFreq, now, 0.14);
+    const biomeFreqOffset = isSnow ? 140 : isDesert ? 85 : isCapital ? -40 : 0;
+    const windFreq = 185 + state.windSpeed * 165 + altBoost * 190 + gust * 45 + biomeFreqOffset;
+    const windVol = Math.min(
+      0.46,
+      (0.06 + state.windSpeed * 0.095 + altBoost * 0.08 + (state.isStorming ? 0.08 : 0)) * gust
+    );
+    this.windFilter?.frequency.setTargetAtTime(Math.max(110, windFreq), now, 0.14);
     this.windGain?.gain.setTargetAtTime(windVol, now, 0.14);
 
-    // 2. Modulate Ambient Background Hum by biome, altitude, and sanctuary proximity
-    const humBaseGain = state.nearProperty
-      ? 0.072
-      : state.biome === 'shadow_forest'
-        ? 0.062
-        : 0.048;
-    const humBreath = 0.9 + 0.1 * Math.sin(elapsedTime * 0.31);
-    const humTargetGain = Math.max(0.028, humBaseGain * (1.0 - altBoost * 0.22) * humBreath);
-    const humTargetCutoff = state.nearProperty ? 195 : state.biome === 'shadow_forest' ? 148 : 172;
+    // 2. Modulate Ambient Background Hum (shifts to cyberpunk synth-urban hum in Imperial Capital)
+    const targetLowHz = isCapital ? 61.74 : 55.0; // B1 urban transformer hum vs A1 shrine
+    const targetFifthHz = isCapital ? 92.5 : 82.41;
+    this.humOscLow?.frequency.setTargetAtTime(targetLowHz, now, 0.6);
+    this.humOscFifth?.frequency.setTargetAtTime(targetFifthHz, now, 0.6);
+
+    const humBaseGain = isCapital
+      ? 0.068
+      : state.nearProperty
+        ? 0.072
+        : state.biome === 'shadow_forest'
+          ? 0.062
+          : 0.046;
+    const humBreath = 0.9 + 0.1 * Math.sin(elapsedTime * (isCapital ? 0.62 : 0.31));
+    const humTargetGain = Math.max(0.024, humBaseGain * (1.0 - altBoost * 0.2) * humBreath);
+    const humTargetCutoff = isCapital
+      ? 235
+      : state.nearProperty
+        ? 195
+        : state.biome === 'shadow_forest'
+          ? 148
+          : 172;
     this.humGain?.gain.setTargetAtTime(humTargetGain, now, 0.35);
     this.humFilter?.frequency.setTargetAtTime(humTargetCutoff, now, 0.35);
 
-    // 3. Modulate Rain bed & stochastic micro-droplets by rainIntensity
+    // 3. Modulate Rain / Torrential Storm bed & stochastic micro-droplets by rainIntensity
     const rainNorm = Math.max(0, Math.min(2.0, state.rainIntensity));
-    this.rainGain?.gain.setTargetAtTime(rainNorm * 0.075, now, 0.12);
+    this.rainFilter?.frequency.setTargetAtTime(state.isStorming ? 1850 : 2450, now, 0.25);
+    this.rainGain?.gain.setTargetAtTime(rainNorm * (state.isStorming ? 0.115 : 0.075), now, 0.12);
     if (rainNorm > 0.15) {
       this.dropletCooldown -= dt * rainNorm;
       if (this.dropletCooldown <= 0) {
-        this.dropletCooldown = 0.16 + Math.random() * 0.32;
+        this.dropletCooldown = 0.14 + Math.random() * 0.3;
         this.triggerRainDroplet(ctx, rainNorm);
       }
     }
 
-    // 4. Modulate Spatial Water Murmur near valleys/lakes
-    if (state.nearestWater && state.nearestWater.dist < 22) {
-      const proximity = Math.max(0, 1 - state.nearestWater.dist / 22);
+    // 4. Modulate Spatial Water Murmur & Coastal Ocean Wave Surf Swells
+    const coastalProx = Math.max(0, Math.min(1, state.coastalProximity ?? (isBeach ? 0.85 : 0)));
+    const surfSwell = 0.58 + 0.42 * Math.sin(elapsedTime * 0.72);
+    if (coastalProx > 0.08) {
+      this.waterFilter?.frequency.setTargetAtTime(340 + surfSwell * 220, now, 0.25);
+      this.waterGain?.gain.setTargetAtTime(coastalProx * 0.28 * surfSwell, now, 0.22);
+    } else if (state.nearestWater && state.nearestWater.dist < 24) {
+      const proximity = Math.max(0, 1 - state.nearestWater.dist / 24);
+      this.waterFilter?.frequency.setTargetAtTime(540, now, 0.25);
       this.waterGain?.gain.setTargetAtTime(proximity * 0.24, now, 0.2);
       if (this.waterPanner?.positionX) {
         this.waterPanner.positionX.setTargetAtTime(state.nearestWater.x, now, 0.2);
@@ -222,18 +297,27 @@ export class AmbientSoundscape {
       this.waterGain?.gain.setTargetAtTime(0.0, now, 0.25);
     }
 
-    // 5. Nocturnal Crickets in shadow_forest / misty_wetlands / moonlit_plains
-    if (state.biome !== 'highland_cliffs') {
+    // 5. Nocturnal Crickets (forest/wetlands/groves/plains when dusk/night and not storming)
+    const allowCrickets =
+      !isSnow &&
+      !isDesert &&
+      !isCapital &&
+      !isBeach &&
+      !state.isStorming &&
+      dayFactor < 0.65;
+    if (allowCrickets) {
       this.cricketCooldown -= dt;
       if (this.cricketCooldown <= 0) {
         this.cricketCooldown =
-          state.biome === 'shadow_forest' ? 1.8 + Math.random() * 2.4 : 2.8 + Math.random() * 3.4;
+          state.biome === 'shadow_forest' || state.biome === 'misty_wetlands'
+            ? 1.8 + Math.random() * 2.4
+            : 2.8 + Math.random() * 3.4;
         this.triggerCricketChirp(ctx);
       }
     }
 
-    // 6. Sparse Pentatonic Wind Chimes (furin) near shrines, highland cliffs & properties
-    if (state.nearProperty || state.biome === 'highland_cliffs') {
+    // 6. Sparse Pentatonic Wind Chimes (furin) near shrines, villages, forest clearings & highland cliffs
+    if (state.nearProperty || state.biome === 'highland_cliffs' || state.biome === 'snowy_highlands') {
       this.chimeCooldown -= dt * (0.7 + state.windSpeed * 0.5);
       if (this.chimeCooldown <= 0) {
         this.chimeCooldown = 4.2 + Math.random() * 5.2;
